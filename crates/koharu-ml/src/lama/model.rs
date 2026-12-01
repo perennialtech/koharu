@@ -1,11 +1,13 @@
-//! Inference-only port of LaMa's FFC generator.
+//! Inference-only port of LaMa-Halo (`HaloDetectorUNet` + Big-LaMa FFC generator).
 //!
-//! Original implementation:
+//! Backbone:
 //! https://github.com/advimman/lama/blob/786f5936b27fb3dacd2b1ad799e4de968ea697e7/saicinpainting/training/modules/ffc.py#L49-L369
+//! Pre-masking halo detector and deterministic monochrome lock:
+//! `koharu-lab/projects/manga-inpaint/src/koharu_manga_inpaint/lama_halo_torch.py`
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, ensure};
 use koharu_torch::{
     Device, Kind, Tensor,
     nn::{self, Module, ModuleT},
@@ -13,35 +15,242 @@ use koharu_torch::{
 
 use super::config::FFCResNetGeneratorConfig;
 
+const HALO_RING_RADIUS: i64 = 6;
+
 #[derive(Debug)]
 pub struct Model {
-    vs: nn::VarStore,
+    /// Kept strictly in FP32 so hard 0.5 pre-mask thresholding matches ONNX/PyTorch.
+    halo_vs: nn::VarStore,
+    backbone_vs: nn::VarStore,
+    halo_net: HaloDetectorUNet,
     generator: FFCResNetGenerator,
+    diamond6: Tensor,
 }
 
 impl Model {
     pub fn new(config: &FFCResNetGeneratorConfig, device: Device) -> Self {
-        let mut vs = nn::VarStore::new(device);
-        crate::backend::set_precision(&mut vs);
-        let generator = FFCResNetGenerator::new(&vs.root(), config);
-        vs.freeze();
-        Self { vs, generator }
+        let mut halo_vs = nn::VarStore::new(device);
+        let mut backbone_vs = nn::VarStore::new(device);
+        crate::backend::set_precision(&mut backbone_vs);
+        let halo_net = HaloDetectorUNet::new(&(halo_vs.root() / "halo_net"));
+        let generator = FFCResNetGenerator::new(&(backbone_vs.root() / "backbone"), config);
+        halo_vs.freeze();
+        backbone_vs.freeze();
+        let diamond6 = diamond_kernel(HALO_RING_RADIUS, device);
+        Self {
+            halo_vs,
+            backbone_vs,
+            halo_net,
+            generator,
+            diamond6,
+        }
     }
 
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        self.vs.load(path)?;
-        crate::backend::set_precision(&mut self.vs);
+        let mut parameters = self.halo_vs.variables();
+        parameters.extend(self.backbone_vs.variables());
+        for (name, source) in Tensor::read_safetensors(path)? {
+            let mut target = parameters
+                .remove(&name)
+                .ok_or_else(|| anyhow!("unexpected LaMa-Halo weight {name}"))?;
+            ensure!(
+                source.size() == target.size(),
+                "LaMa-Halo weight {name} has shape {:?}, expected {:?}",
+                source.size(),
+                target.size()
+            );
+            target.f_copy_(&source)?;
+        }
+        ensure!(
+            parameters.is_empty(),
+            "missing LaMa-Halo weights: {:?}",
+            parameters.keys().collect::<Vec<_>>()
+        );
         Ok(())
     }
 
-    pub fn forward(&self, image: &Tensor, mask: &Tensor) -> Tensor {
-        let image = image.to_kind(self.vs.kind());
-        let mask = mask.to_kind(self.vs.kind());
-        let inverse_mask = mask.ones_like() - &mask;
-        let masked_image = &image * &inverse_mask;
-        let input = Tensor::cat(&[masked_image, mask.shallow_clone()], 1);
-        let predicted = self.generator.forward(&input);
-        predicted * mask + inverse_mask * image
+    pub fn forward(&self, image: &Tensor, mask: &Tensor, signed_dist: &Tensor) -> Tensor {
+        let image_fp32 = image.to_kind(Kind::Float);
+        let mask_fp32 = mask.to_kind(Kind::Float);
+        let sdist_fp32 = signed_dist.to_kind(Kind::Float);
+
+        let img_m11 = &image_fp32 * 2.0 - 1.0;
+        let masked_m11 = &img_m11 * (mask_fp32.ones_like() - &mask_fp32);
+        let x5 = Tensor::cat(
+            &[
+                masked_m11,
+                mask_fp32.shallow_clone(),
+                sdist_fp32.shallow_clone(),
+            ],
+            1,
+        );
+
+        let alpha_logit = self.halo_net.forward(&x5);
+        let ring6 = mask_fp32
+            .conv2d(
+                &self.diamond6,
+                None::<&Tensor>,
+                [1, 1],
+                [HALO_RING_RADIUS, HALO_RING_RADIUS],
+                [1, 1],
+                1,
+            )
+            .gt(0.5)
+            .logical_and(&mask_fp32.lt(0.5))
+            .to_kind(Kind::Float);
+        let aext = alpha_logit.sigmoid() * &ring6;
+        let aext_pre = aext.max_pool2d([3, 3], [1, 1], [1, 1], [1, 1], false) * &ring6;
+        let mask_pre = &mask_fp32 + aext_pre.ge(0.5).to_kind(Kind::Float);
+        let alpha_eff = &mask_fp32 + aext.ge(0.5).to_kind(Kind::Float);
+
+        let masked_01 = &image_fp32 * (mask_pre.ones_like() - &mask_pre);
+        let x4_01 = Tensor::cat(&[masked_01, mask_pre], 1).to_kind(self.backbone_vs.kind());
+        let mut rgb_01 = self
+            .generator
+            .forward(&x4_01)
+            .to_kind(Kind::Float)
+            .clamp(0.0, 1.0);
+
+        // Lock monochrome manga pages to pure luma inside painted pixels while
+        // keeping pixels outside `alpha_eff` bit-exact with `image`.
+        let unmasked = mask_fp32.ones_like() - &mask_fp32;
+        let max_ch = image_fp32.amax([1], true);
+        let min_ch = image_fp32.amin([1], true);
+        let spread = max_ch - min_ch;
+        let chroma_count = (spread.gt(14.0 / 255.0).to_kind(Kind::Float) * &unmasked)
+            .sum_dim_intlist([1, 2, 3].as_slice(), true, Kind::Float);
+        let unmasked_count = unmasked
+            .sum_dim_intlist([1, 2, 3].as_slice(), true, Kind::Float)
+            .clamp_min(1.0);
+        let is_mono = (chroma_count / unmasked_count)
+            .le(0.01)
+            .to_kind(Kind::Float);
+        let luma = rgb_01.narrow(1, 0, 1) * 0.299
+            + rgb_01.narrow(1, 1, 1) * 0.587
+            + rgb_01.narrow(1, 2, 1) * 0.114;
+        rgb_01 = &is_mono * luma.expand_as(&rgb_01) + (is_mono.ones_like() - &is_mono) * rgb_01;
+
+        &alpha_eff * rgb_01 + (alpha_eff.ones_like() - &alpha_eff) * image_fp32
+    }
+}
+
+fn diamond_kernel(radius: i64, device: Device) -> Tensor {
+    let side = (2 * radius + 1) as usize;
+    let mut values = vec![0f32; side * side];
+    for y in 0..side {
+        for x in 0..side {
+            let dy = (y as i64 - radius).abs();
+            let dx = (x as i64 - radius).abs();
+            if dx + dy <= radius {
+                values[y * side + x] = 1.0;
+            }
+        }
+    }
+    Tensor::from_slice(&values)
+        .view([1, 1, side as i64, side as i64])
+        .to_device(device)
+}
+
+#[derive(Debug)]
+struct GnConv {
+    conv: nn::Conv2D,
+    gn: nn::GroupNorm,
+}
+
+impl GnConv {
+    fn new(path: &nn::Path<'_>, in_ch: i64, out_ch: i64, stride: i64) -> Self {
+        let conv = nn::conv2d(
+            &(path / 0),
+            in_ch,
+            out_ch,
+            3,
+            nn::ConvConfig {
+                stride,
+                padding: 1,
+                bias: false,
+                ..Default::default()
+            },
+        );
+        let gn = nn::group_norm(&(path / 1), 8, out_ch, Default::default());
+        Self { conv, gn }
+    }
+
+    fn forward(&self, x: &Tensor) -> Tensor {
+        self.gn.forward(&self.conv.forward(x)).silu()
+    }
+}
+
+#[derive(Debug)]
+struct HaloDetectorUNet {
+    e0_0: GnConv,
+    e0_1: GnConv,
+    e1_0: GnConv,
+    e1_1: GnConv,
+    e2_0: GnConv,
+    e2_1: GnConv,
+    bot_0: GnConv,
+    bot_1: GnConv,
+    d2: GnConv,
+    d1: GnConv,
+    d0: GnConv,
+    out: nn::Conv2D,
+}
+
+impl HaloDetectorUNet {
+    fn new(path: &nn::Path<'_>) -> Self {
+        Self {
+            e0_0: GnConv::new(&(path / "e0" / 0), 5, 24, 1),
+            e0_1: GnConv::new(&(path / "e0" / 1), 24, 24, 1),
+            e1_0: GnConv::new(&(path / "e1" / 0), 24, 48, 2),
+            e1_1: GnConv::new(&(path / "e1" / 1), 48, 48, 1),
+            e2_0: GnConv::new(&(path / "e2" / 0), 48, 64, 2),
+            e2_1: GnConv::new(&(path / "e2" / 1), 64, 64, 1),
+            bot_0: GnConv::new(&(path / "bot" / 0), 64, 96, 2),
+            bot_1: GnConv::new(&(path / "bot" / 1), 96, 96, 1),
+            d2: GnConv::new(&(path / "d2"), 96 + 64, 64, 1),
+            d1: GnConv::new(&(path / "d1"), 64 + 48, 48, 1),
+            d0: GnConv::new(&(path / "d0"), 48 + 24, 24, 1),
+            out: nn::conv2d(
+                &(path / "out"),
+                24,
+                1,
+                3,
+                nn::ConvConfig {
+                    padding: 1,
+                    bias: true,
+                    ..Default::default()
+                },
+            ),
+        }
+    }
+
+    fn forward(&self, x5: &Tensor) -> Tensor {
+        let s0 = self.e0_1.forward(&self.e0_0.forward(x5));
+        let s1 = self.e1_1.forward(&self.e1_0.forward(&s0));
+        let s2 = self.e2_1.forward(&self.e2_0.forward(&s1));
+        let h = self.bot_1.forward(&self.bot_0.forward(&s2));
+        let h = self.d2.forward(&Tensor::cat(
+            &[
+                h.upsample_nearest2d([s2.size()[2], s2.size()[3]], None, None),
+                s2,
+            ],
+            1,
+        ));
+        let h = self.d1.forward(&Tensor::cat(
+            &[
+                h.upsample_nearest2d([s1.size()[2], s1.size()[3]], None, None),
+                s1,
+            ],
+            1,
+        ));
+        let h = self.d0.forward(&Tensor::cat(
+            &[
+                h.upsample_nearest2d([s0.size()[2], s0.size()[3]], None, None),
+                s0,
+            ],
+            1,
+        ));
+        self.out.forward(&h).to_kind(Kind::Float)
     }
 }
 

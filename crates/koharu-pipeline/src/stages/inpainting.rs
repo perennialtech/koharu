@@ -109,6 +109,7 @@ impl Model {
         }
         let mask = prepared.mask.clone();
         let original = prepared.original.clone();
+        let source_image = prepared.image.clone();
         let cleanup = prepared.cleanup.take();
         let cleanup_entity = prepared.cleanup_entity;
         let (model_name, image) = match self {
@@ -158,7 +159,8 @@ impl Model {
             edit.observe::<RasterLayer>(entity)?;
             edit.observe_assets(entity)?;
         }
-        let image = image.to_rgba8();
+        let source_rgb = source_image.to_rgb8();
+        let image = image.to_rgb8();
         if image.dimensions() != original.dimensions() || image.dimensions() != mask.dimensions() {
             bail!("inpainted image dimensions do not match page {page}");
         }
@@ -168,12 +170,13 @@ impl Model {
             RgbaImage::new(image.width(), image.height())
         };
         for (x, y, target) in overlay.enumerate_pixels_mut() {
-            if mask.get_pixel(x, y)[0] < 127 {
+            let generated = image.get_pixel(x, y);
+            if mask.get_pixel(x, y)[0] < 127 && generated == source_rgb.get_pixel(x, y) {
                 continue;
             }
-            let generated = image.get_pixel(x, y);
-            // Keep the complete cleanup mask opaque. Transparent texels next to
-            // edited pixels let linear canvas sampling reveal the artwork below.
+            // Keep the complete cleanup mask (including 1-6 px exterior halo repairs)
+            // opaque. Transparent texels next to edited pixels let linear canvas
+            // sampling reveal the artwork below.
             *target = Rgba([generated[0], generated[1], generated[2], 255]);
         }
         let mut bytes = Cursor::new(Vec::new());
@@ -382,6 +385,7 @@ const TILE_SIZE: u32 = 512;
 // Known pixels kept around each model crop. LaMa uses wide context to continue
 // texture into the mask.
 const LAMA_TILE_CONTEXT: u32 = 128;
+const HALO_RING_RADIUS: u8 = 6;
 const PAPER_RING: u8 = 4;
 const PAPER_MIN_PIXELS: usize = 16;
 const PLAIN_CONTRAST: u8 = 16;
@@ -452,7 +456,7 @@ fn inpaint_tiled(
             image::imageops::crop_imm(&output, left, top, crop_width, crop_height).to_image();
         let crop_mask = crop_tile_mask(&pending_mask, tile);
 
-        let generated = inference(&DynamicImage::ImageRgb8(crop_image), &crop_mask)?;
+        let generated = inference(&DynamicImage::ImageRgb8(crop_image.clone()), &crop_mask)?;
         let generated = if generated.dimensions() == (crop_width, crop_height) {
             generated.to_rgb8()
         } else {
@@ -469,6 +473,7 @@ fn inpaint_tiled(
             &mut pending_mask,
             &component_labels,
             tile,
+            &crop_image,
             &generated,
         );
     }
@@ -903,18 +908,26 @@ fn crop_tile_mask(mask: &GrayImage, tile: &InpaintTile) -> GrayImage {
     crop
 }
 
-/// Writes a tile's fill for the mask it owns and unmasks those pixels, so the
-/// tiles that continue the same component see the fill as context instead of
-/// generating their overlap again and meeting it at a seam.
+/// Writes a tile's fill for the mask it owns (plus any 1–6 px exterior halo
+/// pixels modified by the model inside the L1 halo ring) and unmasks owned
+/// pixels so continuation tiles see the fill as context.
 fn composite_generated(
     output: &mut RgbImage,
     pending_mask: &mut GrayImage,
     labels: &ImageBuffer<Luma<u32>, Vec<u32>>,
     tile: &InpaintTile,
+    crop_image: &RgbImage,
     generated: &RgbImage,
 ) {
-    let [left, top, _, _] = tile.crop;
+    let [left, top, right, bottom] = tile.crop;
     let [core_left, core_top, core_right, core_bottom] = tile.core;
+    let radius = u32::from(HALO_RING_RADIUS);
+    let ext_left = core_left.saturating_sub(radius).max(left);
+    let ext_top = core_top.saturating_sub(radius).max(top);
+    let ext_right = core_right.saturating_add(radius).min(right);
+    let ext_bottom = core_bottom.saturating_add(radius).min(bottom);
+
+    let mut owned = GrayImage::new(ext_right - ext_left, ext_bottom - ext_top);
     for y in core_top..core_bottom {
         for x in core_left..core_right {
             if tile
@@ -922,8 +935,26 @@ fn composite_generated(
                 .binary_search(&labels.get_pixel(x, y)[0])
                 .is_ok()
             {
+                owned.put_pixel(x - ext_left, y - ext_top, Luma([255]));
                 output.put_pixel(x, y, *generated.get_pixel(x - left, y - top));
                 pending_mask.put_pixel(x, y, Luma([0]));
+            }
+        }
+    }
+
+    let halo_ring = dilate(&owned, Norm::L1, HALO_RING_RADIUS);
+    for y in ext_top..ext_bottom {
+        for x in ext_left..ext_right {
+            let (lx, ly) = (x - ext_left, y - ext_top);
+            if halo_ring.get_pixel(lx, ly)[0] == 0
+                || owned.get_pixel(lx, ly)[0] != 0
+                || pending_mask.get_pixel(x, y)[0] >= 127
+            {
+                continue;
+            }
+            let pred = *generated.get_pixel(x - left, y - top);
+            if pred != *crop_image.get_pixel(x - left, y - top) {
+                output.put_pixel(x, y, pred);
             }
         }
     }
@@ -1499,11 +1530,13 @@ mod tests {
                     tile_mask.pixels().filter(|pixel| pixel[0] >= 127).count(),
                     25 * 25
                 );
-                Ok(DynamicImage::ImageRgb8(RgbImage::from_pixel(
-                    tile.width(),
-                    tile.height(),
-                    Rgb([1, 2, 3]),
-                )))
+                let mut out = tile.to_rgb8();
+                for (x, y, pixel) in tile_mask.enumerate_pixels() {
+                    if pixel[0] >= 127 {
+                        out.put_pixel(x, y, Rgb([1, 2, 3]));
+                    }
+                }
+                Ok(DynamicImage::ImageRgb8(out))
             },
         )
         .unwrap()
@@ -1513,6 +1546,44 @@ mod tests {
         assert_eq!(output.get_pixel(500, 500), &Rgb([1, 2, 3]));
         assert_eq!(output.get_pixel(524, 524), &Rgb([1, 2, 3]));
         assert_eq!(output.get_pixel(499, 499), &Rgb([20, 40, 60]));
+    }
+
+    #[test]
+    fn exterior_halo_edits_within_ring6_are_composited_without_touching_outer_art() {
+        let bg = Rgb([20, 40, 60]);
+        let image = RgbImage::from_pixel(64, 64, bg);
+        let mut mask = GrayImage::new(64, 64);
+        for y in 24..36 {
+            for x in 24..36 {
+                mask.put_pixel(x, y, Luma([u8::MAX]));
+            }
+        }
+
+        let output = inpaint_tiled(
+            &DynamicImage::ImageRgb8(image),
+            &mask,
+            PaperMasks {
+                text: &mask,
+                covered: &mask,
+            },
+            &[],
+            LAMA_TILE_CONTEXT,
+            |_, _| None,
+            |tile, _| {
+                let mut out = tile.to_rgb8();
+                // Inside mask, 3px exterior halo, and 8px outside mask (beyond ring6).
+                out.put_pixel(28, 28, Rgb([10, 20, 30]));
+                out.put_pixel(21, 28, Rgb([200, 200, 200]));
+                out.put_pixel(16, 28, Rgb([250, 0, 0]));
+                Ok(DynamicImage::ImageRgb8(out))
+            },
+        )
+        .unwrap()
+        .to_rgb8();
+
+        assert_eq!(output.get_pixel(28, 28), &Rgb([10, 20, 30]));
+        assert_eq!(output.get_pixel(21, 28), &Rgb([200, 200, 200]));
+        assert_eq!(output.get_pixel(16, 28), &bg);
     }
 
     #[test]

@@ -9,14 +9,21 @@ use fast_image_resize::{
     FilterType, ResizeAlg, ResizeOptions,
     pixels::{U8, U8x3},
 };
-use image::{DynamicImage, GrayImage, RgbImage};
-use imageproc::contours::{BorderType, find_contours_with_threshold};
+use image::{DynamicImage, GrayImage, Luma, RgbImage};
+use imageproc::{
+    contours::{BorderType, find_contours_with_threshold},
+    distance_transform::Norm,
+    morphology::dilate,
+};
 use koharu_torch::{Device, Kind, Tensor};
 
 use super::{
     config::{HDStrategy, InpaintRequest},
     model::Model,
 };
+
+const HALO_RING_RADIUS: u8 = 6;
+const SIGNED_DIST_MAX: f32 = 64.0;
 
 #[derive(Debug)]
 pub(super) struct InpaintModel {
@@ -83,8 +90,16 @@ pub(super) fn inpaint(
             let resized_mask = resize_gray(mask, width, height)?;
             let resized_result = forward(&resized_image, &resized_mask)?;
             let mut result = resize_rgb(&resized_result, image.width(), image.height())?;
-            for (index, value) in mask.as_raw().iter().enumerate() {
-                if *value < 127 {
+            let binary_mask = GrayImage::from_fn(mask.width(), mask.height(), |x, y| {
+                Luma([if mask.get_pixel(x, y)[0] >= 127 {
+                    255
+                } else {
+                    0
+                }])
+            });
+            let keep_ring = dilate(&binary_mask, Norm::L1, HALO_RING_RADIUS);
+            for (index, value) in keep_ring.as_raw().iter().enumerate() {
+                if *value == 0 {
                     let offset = index * 3;
                     result.as_flat_samples_mut().samples[offset..offset + 3]
                         .copy_from_slice(&image.as_raw()[offset..offset + 3]);
@@ -106,40 +121,140 @@ impl InpaintModel {
         model: &Model,
         image: &RgbImage,
         mask: &GrayImage,
-        config: &InpaintRequest,
     ) -> Result<RgbImage> {
         let width = image.width();
         let height = image.height();
+        let pad_width = ceil_modulo(width, 8);
+        let pad_height = ceil_modulo(height, 8);
         let image_tensor = Tensor::from_slice(image.as_raw())
             .view([i64::from(height), i64::from(width), 3])
             .to_device(self.device)
             .permute([2, 0, 1])
             .unsqueeze(0)
             .contiguous();
-        let mask_tensor = Tensor::from_slice(mask.as_raw())
-            .view([i64::from(height), i64::from(width)])
-            .to_device(self.device)
-            .unsqueeze(0)
-            .unsqueeze(0)
-            .contiguous();
+        let mask_pixels = mask.as_raw();
+        let mut padded_mask = vec![0f32; pad_width as usize * pad_height as usize];
+        for y in 0..pad_height as usize {
+            let src_row = symmetric_index(y as u32, height) as usize * width as usize;
+            let dst_row = y * pad_width as usize;
+            for x in 0..pad_width as usize {
+                let src_x = symmetric_index(x as u32, width) as usize;
+                padded_mask[dst_row + x] = if mask_pixels[src_row + src_x] > 0 {
+                    1.0
+                } else {
+                    0.0
+                };
+            }
+        }
+        let sdist = signed_distance(&padded_mask, pad_width as usize, pad_height as usize);
         let model_image = pad_img_to_modulo(image_tensor.to_kind(Kind::Float) / 255.0, 8);
-        let model_mask = pad_img_to_modulo(mask_tensor.gt(0.0).to_kind(Kind::Float), 8);
-        let output = model
-            .forward(&model_image, &model_mask)
+        let model_mask = Tensor::from_slice(&padded_mask)
+            .view([1, 1, i64::from(pad_height), i64::from(pad_width)])
+            .to_device(self.device);
+        let model_sdist = Tensor::from_slice(&sdist)
+            .view([1, 1, i64::from(pad_height), i64::from(pad_width)])
+            .to_device(self.device);
+        let output = (model
+            .forward(&model_image, &model_mask, &model_sdist)
             .narrow(2, 0, i64::from(height))
             .narrow(3, 0, i64::from(width))
             .clamp(0.0, 1.0)
-            * 255.0;
-        let output = output.to_kind(Kind::Uint8);
-        let output = if config.sd_keep_unmasked_area {
-            let alpha = mask_tensor.to_kind(Kind::Float) / 255.0;
-            (output.to_kind(Kind::Float) * &alpha
-                + image_tensor.to_kind(Kind::Float) * (alpha.ones_like() - alpha))
-                .to_kind(Kind::Uint8)
-        } else {
-            output
-        };
+            * 255.0)
+            .round()
+            .to_kind(Kind::Uint8);
         post_process(&output, width, height)
+    }
+}
+
+/// Exact normalized 2D Euclidean signed distance matching
+/// `clip((edt(mask) - edt(!mask)) / 64.0, -1.0, 1.0)` in `scipy.ndimage`.
+pub(super) fn signed_distance(mask: &[f32], width: usize, height: usize) -> Vec<f32> {
+    let n = width * height;
+    debug_assert_eq!(mask.len(), n);
+    let inside_count = mask.iter().filter(|&&v| v > 0.5).count();
+    if inside_count == 0 {
+        return vec![-1.0; n];
+    }
+    if inside_count == n {
+        return vec![1.0; n];
+    }
+    let d_in = edt_2d(mask, width, height, true);
+    let d_out = edt_2d(mask, width, height, false);
+    d_in.into_iter()
+        .zip(d_out)
+        .map(|(inside, outside)| ((inside - outside) / SIGNED_DIST_MAX).clamp(-1.0, 1.0))
+        .collect()
+}
+
+fn edt_2d(mask: &[f32], width: usize, height: usize, foreground: bool) -> Vec<f32> {
+    // 1e12 fits well below f64's 2^53 exact integer limit while exceeding any
+    // squared pixel distance on manga pages.
+    const INF: f64 = 1e12;
+    let mut grid = vec![0.0f64; width * height];
+    for (dst, &val) in grid.iter_mut().zip(mask) {
+        let is_fg = if foreground { val > 0.5 } else { val <= 0.5 };
+        *dst = if is_fg { INF } else { 0.0 };
+    }
+    let max_dim = width.max(height);
+    let mut f = vec![0.0f64; max_dim];
+    let mut d = vec![0.0f64; max_dim];
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0f64; max_dim + 1];
+
+    // Pass 1: columns
+    for x in 0..width {
+        for y in 0..height {
+            f[y] = grid[y * width + x];
+        }
+        edt_1d(&f[..height], &mut d[..height], &mut v, &mut z);
+        for y in 0..height {
+            grid[y * width + x] = d[y];
+        }
+    }
+    // Pass 2: rows
+    let mut out = vec![0.0f32; width * height];
+    for y in 0..height {
+        let row = y * width;
+        f[..width].copy_from_slice(&grid[row..row + width]);
+        edt_1d(&f[..width], &mut d[..width], &mut v, &mut z);
+        for x in 0..width {
+            out[row + x] = d[x].sqrt() as f32;
+        }
+    }
+    out
+}
+
+/// Linear-time 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher, 2012).
+fn edt_1d(f: &[f64], d: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let n = f.len();
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = f64::NEG_INFINITY;
+    z[1] = f64::INFINITY;
+    for q in 1..n {
+        let qf = q as f64;
+        loop {
+            let vk = v[k] as f64;
+            let s = ((f[q] + qf * qf) - (f[v[k]] + vk * vk)) / (2.0 * (qf - vk));
+            if s <= z[k] {
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f64::INFINITY;
+                break;
+            }
+        }
+    }
+    let mut k = 0usize;
+    for (q, dst) in d.iter_mut().enumerate().take(n) {
+        let qf = q as f64;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let dx = qf - v[k] as f64;
+        *dst = dx * dx + f[v[k]];
     }
 }
 
@@ -330,5 +445,30 @@ pub(super) fn symmetric_index(index: u32, length: u32) -> u32 {
         index
     } else {
         length * 2 - index - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_distance_matches_exact_l2_edt() {
+        // 5x5 mask with a single center pixel at (2, 2).
+        let mut mask = vec![0.0f32; 25];
+        mask[2 * 5 + 2] = 1.0;
+        let sd = signed_distance(&mask, 5, 5);
+        // Inside pixel (2,2): d_in = 1.0 (nearest 0 is 1px away), d_out = 0.0 -> +1/64.
+        assert!((sd[2 * 5 + 2] - 1.0 / 64.0).abs() < 1e-6);
+        // Orthogonal neighbor (2,1): d_in = 0, d_out = 1.0 -> -1/64.
+        assert!((sd[5 + 2] - (-1.0 / 64.0)).abs() < 1e-6);
+        // Diagonal neighbor (1,1): d_in = 0, d_out = sqrt(2) -> -sqrt(2)/64.
+        assert!((sd[5 + 1] - (-2.0f32.sqrt() / 64.0)).abs() < 1e-6);
+        // Corner (0,0): d_in = 0, d_out = sqrt(8) -> -sqrt(8)/64.
+        assert!((sd[0] - (-8.0f32.sqrt() / 64.0)).abs() < 1e-6);
+
+        // Degenerate all-empty and all-full masks match Python's constants.
+        assert_eq!(signed_distance(&vec![0.0; 9], 3, 3), vec![-1.0; 9]);
+        assert_eq!(signed_distance(&vec![1.0; 9], 3, 3), vec![1.0; 9]);
     }
 }
