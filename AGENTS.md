@@ -59,6 +59,10 @@ Document only durable, repository-specific constraints here. Do not record curre
 - Account for asynchronous accelerator execution when timing work.
 - Load assets and warm models outside measured regions.
 - Report the device, input size, baseline, result, and correctness difference.
+- For manga detection, measurement, rendering, and inpainting evaluation, use the
+  active benchmark suites and frozen evaluation splits in
+  [koharu-lab](https://github.com/perennialtech/koharu-lab); never use anything
+  under `archive/`.
 
 ## Verification
 
