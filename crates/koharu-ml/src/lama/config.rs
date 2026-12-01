@@ -18,7 +18,6 @@ pub struct InpaintRequest {
     pub hd_strategy_crop_trigger_size: u32,
     pub hd_strategy_crop_margin: u32,
     pub hd_strategy_resize_limit: u32,
-    pub sd_keep_unmasked_area: bool,
 }
 
 impl Default for InpaintRequest {
@@ -28,7 +27,6 @@ impl Default for InpaintRequest {
             hd_strategy_crop_trigger_size: 800,
             hd_strategy_crop_margin: 128,
             hd_strategy_resize_limit: 1280,
-            sd_keep_unmasked_area: true,
         }
     }
 }

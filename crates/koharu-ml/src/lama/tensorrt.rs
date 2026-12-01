@@ -1,28 +1,28 @@
-//! LaMa on TensorRT-RTX: one fixed-shape engine per crop shape.
+//! LaMa-Halo on TensorRT-RTX: one fixed-shape engine per crop shape.
 //!
-//! The engines come from the same graph as the libtorch port (FFC generator
-//! plus the known-pixel blend of `Model::forward`), exported with constant DFT
-//! matrices because TensorRT has no FFT. A fixed shape is what makes those
-//! matrices constant, so each supported shape is its own ONNX file. BF16
-//! everywhere except the DFT products and the blend, which stay FP32, and the
-//! upsampling deconvolutions, which run in FP16 because TensorRT-RTX 1.7 has
-//! no BF16 deconvolution on Ampere.
+//! Each static shape exports `LaMaHaloGenerator` (`HaloDetectorUNet` in FP32 +
+//! BN-folded Big-LaMa FFC backbone in FP16 with FP32 constant-matrix ortho DFTs
+//! and deterministic monochrome lock on painted pixels). Pixels outside
+//! `mask ∪ detected_halo` pass through bit-identical to the input image.
 
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
-use image::{GrayImage, RgbImage};
+use image::{GrayImage, Luma, RgbImage};
+use imageproc::{distance_transform::Norm, morphology::dilate};
 use koharu_tensorrt::{Binding, DeviceBuffer, Session, Stream};
 use rayon::prelude::*;
 
-// Exports of mayocream/lama-manga (the weights LaMa::load pins); the
-// repository holds the export scripts.
-crate::model_repository!("8q0sb/koharu-onnx" @ "86d109e3410b5d7d528e845eb966512e58bb17bd" {
-    ENGINE_512X512 = "lama-manga/lama-manga-512x512.onnx",
-    ENGINE_512X768 = "lama-manga/lama-manga-512x768.onnx",
-    ENGINE_768X512 = "lama-manga/lama-manga-768x512.onnx",
-    ENGINE_768X768 = "lama-manga/lama-manga-768x768.onnx",
+// Exports of LaMa-Halo-18 v11_tpu_v5e_final (the weights LaMa::load pins);
+// koharu-lab/projects/manga-inpaint/scripts/export_lama_halo_trt.py produces them.
+crate::model_repository!("8q0sb/koharu-onnx" @ "d0c03323f5ae5512a5161a0f494edbbfaab88135" {
+    ENGINE_512X512 = "lama-halo/lama-halo-512x512.onnx",
+    ENGINE_512X768 = "lama-halo/lama-halo-512x768.onnx",
+    ENGINE_768X512 = "lama-halo/lama-halo-768x512.onnx",
+    ENGINE_768X768 = "lama-halo/lama-halo-768x768.onnx",
 });
+
+const HALO_RING_RADIUS: u8 = 6;
 
 /// Engine shapes as (width, height). Pipeline tiles are at most 768 px on a
 /// side and most are wider or taller than 512, so the two oblong shapes cut
@@ -57,6 +57,7 @@ struct Engine {
     session: Session,
     image: DeviceBuffer,
     mask: DeviceBuffer,
+    signed_dist: DeviceBuffer,
     output: DeviceBuffer,
 }
 
@@ -75,7 +76,7 @@ impl Network {
                 export
                     .resolve()
                     .await
-                    .context("failed to resolve a LaMa export")?,
+                    .context("failed to resolve a LaMa-Halo export")?,
             );
         }
         tokio_rayon::spawn(move || Self::open(device, &exports)).await
@@ -87,13 +88,15 @@ impl Network {
             .iter()
             .zip(exports)
             .map(|(&(width, height), onnx)| {
-                let session = crate::backend::tensorrt_session(device, onnx, "lama", true, &[])?;
+                let session =
+                    crate::backend::tensorrt_session(device, onnx, "lama-halo", true, &[])?;
                 let pixels = width as usize * height as usize;
                 Ok(Engine {
                     shape: (width, height),
                     session,
                     image: DeviceBuffer::new(device, pixels * 3 * 4)?,
                     mask: DeviceBuffer::new(device, pixels * 4)?,
+                    signed_dist: DeviceBuffer::new(device, pixels * 4)?,
                     output: DeviceBuffer::new(device, pixels * 3 * 4)?,
                 })
             })
@@ -106,20 +109,15 @@ impl Network {
     /// Inpaints one crop, matching `InpaintModel::pad_forward` on libtorch
     /// except that the crop is mirrored out to the engine's shape rather than
     /// to the next multiple of 8.
-    pub(super) fn forward(
-        &self,
-        image: &RgbImage,
-        mask: &GrayImage,
-        keep_unmasked_area: bool,
-    ) -> Result<RgbImage> {
+    pub(super) fn forward(&self, image: &RgbImage, mask: &GrayImage) -> Result<RgbImage> {
         let (width, height) = image.dimensions();
         let Some((engine_width, engine_height)) = crop_size(width, height) else {
-            return self.forward_resized(image, mask, keep_unmasked_area);
+            return self.forward_resized(image, mask);
         };
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("LaMa TensorRT state lock is poisoned"))?;
+            .map_err(|_| anyhow!("LaMa-Halo TensorRT state lock is poisoned"))?;
         let State { stream, engines } = &mut *state;
         let engine = engines
             .iter_mut()
@@ -162,22 +160,26 @@ impl Network {
                     };
                 }
             });
+        let signed_dist = super::processor::signed_distance(&binary, side_x, side_y);
 
         engine.image.upload(&planes, stream)?;
         engine.mask.upload(&binary, stream)?;
+        engine.signed_dist.upload(&signed_dist, stream)?;
         let image_shape = [1, 3, i64::from(engine_height), i64::from(engine_width)];
         let mask_shape = [1, 1, i64::from(engine_height), i64::from(engine_width)];
         engine.session.run(
             &[
                 Binding::input("image", &engine.image, &image_shape),
                 Binding::input("mask", &engine.mask, &mask_shape),
+                Binding::input("signed_dist", &engine.signed_dist, &mask_shape),
                 Binding::output("output", &engine.output),
             ],
             stream,
         )?;
         engine.output.download(&mut planes, stream)?;
 
-        // Same rounding as the libtorch path: clamp, scale, truncate.
+        // Round so untouched pixels outside `mask ∪ detected_halo` round-trip
+        // bit-identically with the input RGB bytes.
         let mut output = RgbImage::new(width, height);
         output
             .as_flat_samples_mut()
@@ -187,19 +189,10 @@ impl Network {
             .for_each(|(y, row)| {
                 for x in 0..width as usize {
                     let source = y * side_x + x;
-                    let target = y * width as usize + x;
-                    let alpha = f32::from(mask_pixels[target]) / 255.0;
                     for channel in 0..3 {
-                        let generated = f32::from(
-                            (planes[channel * plane + source].clamp(0.0, 1.0) * 255.0) as u8,
-                        );
-                        row[x * 3 + channel] = if keep_unmasked_area {
-                            (generated * alpha
-                                + f32::from(pixels[target * 3 + channel]) * (1.0 - alpha))
-                                as u8
-                        } else {
-                            generated as u8
-                        };
+                        row[x * 3 + channel] = (planes[channel * plane + source].clamp(0.0, 1.0)
+                            * 255.0)
+                            .round() as u8;
                     }
                 }
             });
@@ -208,13 +201,8 @@ impl Network {
 
     /// Only direct callers with large HD-strategy crops get here; pipeline
     /// tiles fit an engine. Runs at the largest shape and keeps the original's
-    /// unmasked pixels, as HDStrategy::Resize does.
-    fn forward_resized(
-        &self,
-        image: &RgbImage,
-        mask: &GrayImage,
-        keep_unmasked_area: bool,
-    ) -> Result<RgbImage> {
+    /// pixels outside the mask + 6 px exterior halo ring.
+    fn forward_resized(&self, image: &RgbImage, mask: &GrayImage) -> Result<RgbImage> {
         let (width, height) = image.dimensions();
         let (largest, _) = SHAPES[SHAPES.len() - 1];
         let (resized_width, resized_height) =
@@ -222,11 +210,18 @@ impl Network {
         let small = self.forward(
             &super::processor::resize_rgb(image, resized_width, resized_height)?,
             &super::processor::resize_gray(mask, resized_width, resized_height)?,
-            keep_unmasked_area,
         )?;
         let mut output = super::processor::resize_rgb(&small, width, height)?;
-        for (index, value) in mask.as_raw().iter().enumerate() {
-            if *value < 127 {
+        let binary_mask = GrayImage::from_fn(width, height, |x, y| {
+            Luma([if mask.get_pixel(x, y)[0] >= 127 {
+                255
+            } else {
+                0
+            }])
+        });
+        let keep_ring = dilate(&binary_mask, Norm::L1, HALO_RING_RADIUS);
+        for (index, value) in keep_ring.as_raw().iter().enumerate() {
+            if *value == 0 {
                 let offset = index * 3;
                 output.as_flat_samples_mut().samples[offset..offset + 3]
                     .copy_from_slice(&image.as_raw()[offset..offset + 3]);
