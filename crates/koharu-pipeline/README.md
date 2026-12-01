@@ -213,7 +213,7 @@ cargo run --release --example detection_fuzz -p koharu-pipeline -- \
 
 # Summary-only sweep on raw detector dumps without COCO annotations
 cargo run --release --example detection_fuzz -p koharu-pipeline -- \
-  --raw-dumps /path/to/hard_pages.raw.jsonl.gz \
+  --raw-dumps /path/to/unlabeled.raw.jsonl.gz \
   --summary-only
 ```
 
