@@ -16,10 +16,12 @@ use koharu_torch::{
 use super::config::FFCResNetGeneratorConfig;
 
 const HALO_RING_RADIUS: i64 = 6;
+const HALO_THR_PRE: f64 = 0.60;
+const HALO_THR_COMP: f64 = 0.65;
 
 #[derive(Debug)]
 pub struct Model {
-    /// Kept strictly in FP32 so hard 0.5 pre-mask thresholding matches ONNX/PyTorch.
+    /// Kept strictly in FP32 so hard `HALO_THR_PRE`/`HALO_THR_COMP` thresholding matches ONNX/PyTorch.
     halo_vs: nn::VarStore,
     backbone_vs: nn::VarStore,
     halo_net: HaloDetectorUNet,
@@ -100,8 +102,8 @@ impl Model {
             .to_kind(Kind::Float);
         let aext = alpha_logit.sigmoid() * &ring6;
         let aext_pre = aext.max_pool2d([3, 3], [1, 1], [1, 1], [1, 1], false) * &ring6;
-        let mask_pre = &mask_fp32 + aext_pre.ge(0.5).to_kind(Kind::Float);
-        let alpha_eff = &mask_fp32 + aext.ge(0.5).to_kind(Kind::Float);
+        let mask_pre = &mask_fp32 + aext_pre.ge(HALO_THR_PRE).to_kind(Kind::Float);
+        let alpha_eff = &mask_fp32 + aext.ge(HALO_THR_COMP).to_kind(Kind::Float);
 
         let masked_01 = &image_fp32 * (mask_pre.ones_like() - &mask_pre);
         let x4_01 = Tensor::cat(&[masked_01, mask_pre], 1).to_kind(self.backbone_vs.kind());

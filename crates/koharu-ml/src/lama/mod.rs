@@ -15,8 +15,8 @@ use crate::backend::TryIntoDevice;
 pub use self::config::{HDStrategy, InpaintRequest};
 use self::{config::FFCResNetGeneratorConfig, model::Model, processor::InpaintModel};
 
-crate::model_repository!("8q0sb/manga-inpaint-runs" @ "1158aaf3997b1e87317ca16abd052015a8f6394b" {
-    WEIGHTS = "v11_tpu_v5e_final/best_val_ema.safetensors"
+crate::model_repository!("8q0sb/manga-inpaint-runs" @ "eec77e586b067ef0a5e57ce184939b6cc2ce5694" {
+    WEIGHTS = "v12_tpu_v11bb_s4khalo/best_val_ema.safetensors"
 });
 
 #[derive(Debug)]

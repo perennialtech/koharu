@@ -13,9 +13,10 @@ use imageproc::{distance_transform::Norm, morphology::dilate};
 use koharu_tensorrt::{Binding, DeviceBuffer, Session, Stream};
 use rayon::prelude::*;
 
-// Exports of LaMa-Halo-18 v11_tpu_v5e_final (the weights LaMa::load pins);
+// Exports of LaMa-Halo-18 v12_tpu_v11bb_s4khalo (the weights LaMa::load pins,
+// exported at decoupled thresholds thr_pre=0.60 / thr_comp=0.65);
 // koharu-lab/projects/manga-inpaint/scripts/export_lama_halo_trt.py produces them.
-crate::model_repository!("8q0sb/koharu-onnx" @ "d0c03323f5ae5512a5161a0f494edbbfaab88135" {
+crate::model_repository!("8q0sb/koharu-onnx" @ "3653b2e969f4238fdd1275ceb3b2d8340f1bc792" {
     ENGINE_512X512 = "lama-halo/lama-halo-512x512.onnx",
     ENGINE_512X768 = "lama-halo/lama-halo-512x768.onnx",
     ENGINE_768X512 = "lama-halo/lama-halo-768x512.onnx",
