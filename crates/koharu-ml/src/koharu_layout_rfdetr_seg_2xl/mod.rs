@@ -34,14 +34,15 @@ crate::model_repository!("mayocream/koharu-layout-highres" @ "68077eb09401a46e54
     CONFIG = "config.json",
 });
 
-// ONNX export of the checkpoint above (model.safetensors); the repository holds
-// the export scripts. TENSORRT_NETWORK is NETWORK with standard ONNX Attention
-// nodes in place of ONNX Runtime's MultiHeadAttention.
-crate::model_repository!("8q0sb/koharu-onnx" @ "69b11a4a9f90a8fdb0a0a0024e77ac7b6155caf6" {
+// ONNX exports of the checkpoint above (model.safetensors); koharu-lab holds
+// the export scripts. TENSORRT_NETWORK runs the DINOv2 backbone in FP16 with
+// FP32 decoder/heads and standard ONNX Attention; TENSORRT_MASK_HEAD is the
+// 2x2 tiled (84x84 -> 252x252) FP16 segmentation head.
+crate::model_repository!("8q0sb/koharu-onnx" @ "cec37c235522ad542fe6e8e5bbedff9fcf0cfcb7" {
     NETWORK = "koharu-layout-highres/koharu-layout-highres.onnx",
-    TENSORRT_NETWORK = "koharu-layout-highres/koharu-layout-highres-tensorrt.onnx",
+    TENSORRT_NETWORK = "koharu-layout-highres/koharu-layout-highres-tensorrt-bb-fp16.onnx",
     MASK_HEAD = "koharu-layout-highres/koharu-layout-highres-mask-head.onnx",
-    TENSORRT_MASK_HEAD = "koharu-layout-highres/koharu-layout-highres-mask-head-fp16.onnx",
+    TENSORRT_MASK_HEAD = "koharu-layout-highres/koharu-layout-highres-mask-head-tile84-fp16.onnx",
 });
 
 #[derive(Debug)]

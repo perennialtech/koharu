@@ -42,11 +42,8 @@ pub(super) struct Network {
 
 struct State {
     session: Session,
-    image: DeviceBuffer,
-    mask: DeviceBuffer,
-    signed_dist: DeviceBuffer,
-    output: DeviceBuffer,
     stream: Stream,
+    device: u32,
 }
 
 impl std::fmt::Debug for Network {
@@ -70,7 +67,7 @@ impl Network {
             device,
             export,
             "lama-halo",
-            true,
+            false,
             &[
                 ShapeRange {
                     name: "image",
@@ -92,19 +89,11 @@ impl Network {
                 },
             ],
         )?;
-        let max_pixels = SHAPES
-            .iter()
-            .map(|&(w, h)| w as usize * h as usize)
-            .max()
-            .unwrap_or(0);
         Ok(Self {
             state: Mutex::new(State {
                 session,
-                image: DeviceBuffer::new(device, max_pixels * 3 * 4)?,
-                mask: DeviceBuffer::new(device, max_pixels * 4)?,
-                signed_dist: DeviceBuffer::new(device, max_pixels * 4)?,
-                output: DeviceBuffer::new(device, max_pixels * 3 * 4)?,
                 stream,
+                device,
             }),
         })
     }
@@ -162,12 +151,14 @@ impl Network {
 
         let State {
             session,
-            image: image_buf,
-            mask: mask_buf,
-            signed_dist: signed_dist_buf,
-            output: output_buf,
             stream,
+            device,
         } = &mut *state;
+        let f32_bytes = std::mem::size_of::<f32>();
+        let mut image_buf = DeviceBuffer::new(*device, plane * 3 * f32_bytes)?;
+        let mut mask_buf = DeviceBuffer::new(*device, plane * f32_bytes)?;
+        let mut signed_dist_buf = DeviceBuffer::new(*device, plane * f32_bytes)?;
+        let output_buf = DeviceBuffer::new(*device, plane * 3 * f32_bytes)?;
 
         image_buf.upload(&planes, stream)?;
         mask_buf.upload(&binary, stream)?;
@@ -176,10 +167,10 @@ impl Network {
         let mask_shape = [1, 1, i64::from(engine_height), i64::from(engine_width)];
         session.run(
             &[
-                Binding::input("image", image_buf, &image_shape),
-                Binding::input("mask", mask_buf, &mask_shape),
-                Binding::input("signed_dist", signed_dist_buf, &mask_shape),
-                Binding::output("output", output_buf),
+                Binding::input("image", &image_buf, &image_shape),
+                Binding::input("mask", &mask_buf, &mask_shape),
+                Binding::input("signed_dist", &signed_dist_buf, &mask_shape),
+                Binding::output("output", &output_buf),
             ],
             stream,
         )?;

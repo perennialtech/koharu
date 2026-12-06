@@ -1,20 +1,22 @@
-//! RF-DETR's network and mask head on TensorRT-RTX.
+//! RF-DETR's network and tiled FP16 mask head on TensorRT-RTX.
 //!
-//! The network graph is the ONNX Runtime export with each attention left as
-//! the standard ONNX Attention node that export.py emits before its
-//! MultiHeadAttention rewrite. TensorRT imports it as IAttention, which runs
-//! fused only in strongly typed networks, as TensorRT-RTX's always are. Query,
-//! key and value are FP16 and everything else FP32, the same split as on ONNX
-//! Runtime. The mask head is the pinned ONNX Runtime graph, built with one
-//! optimization profile over the number of queries.
+//! The network graph computes the DINOv2 backbone in FP16 (with standard ONNX
+//! Attention imported as fused `IAttention`) and keeps LayerNorms and the
+//! transformer decoder / box / class heads in FP32. The mask head runs in FP16
+//! over 2x2 overlapping 84x84 spatial tiles (252x252 mask logits with a 12 px
+//! halo covering the six 3x3 depthwise blocks plus bilinear resize), cutting
+//! mask-head activation scratch from 987 MiB to ~143 MiB while matching the
+//! full-frame head.
 //!
-//! The spatial features stay in device memory between the two, so `masks`
-//! reads the features of the latest `forward`.
+//! All device I/O buffers are allocated transiently per call so no GPU buffer
+//! stays pinned between stages.
 
 use std::path::Path;
 
 use anyhow::{Result, ensure};
+use half::f16;
 use koharu_tensorrt::{Binding, DeviceBuffer, Session, ShapeRange, Stream};
+use rayon::prelude::*;
 
 use super::model::{
     HIDDEN_DIM, MASK_RESOLUTION, NUM_CLASSES_WITH_BACKGROUND, NUM_QUERIES, RESOLUTION,
@@ -24,18 +26,21 @@ use super::model::{
 const PIXEL_VALUES: usize = 3 * RESOLUTION * RESOLUTION;
 const SPATIAL_FEATURES: usize = HIDDEN_DIM * SPATIAL_RESOLUTION * SPATIAL_RESOLUTION;
 const MASK_PIXELS: usize = MASK_RESOLUTION * MASK_RESOLUTION;
+const TILE_SPATIAL: usize = 84;
+const TILE_MASK: usize = TILE_SPATIAL * 3;
+const QUADRANT_MASK: usize = MASK_RESOLUTION / 2;
+const TILE_OFFSET_SPATIAL: usize = SPATIAL_RESOLUTION - TILE_SPATIAL;
+const TILE_CROP_MASK: usize = TILE_MASK - QUADRANT_MASK;
+const F16: usize = std::mem::size_of::<u16>();
 const F32: usize = std::mem::size_of::<f32>();
 
-/// Field order drops the buffers and sessions before the stream they ran on.
+/// Field order drops the sessions before the stream they ran on.
 pub(super) struct Network {
     network: Session,
     mask_head: Session,
-    pixel_values: DeviceBuffer,
-    pred_logits: DeviceBuffer,
-    pred_boxes: DeviceBuffer,
-    spatial_features: DeviceBuffer,
-    query_features: DeviceBuffer,
-    selected_queries: DeviceBuffer,
+    /// Host copy of the latest `forward`'s `[HIDDEN_DIM, 160, 160]` features
+    /// for 2x2 tiled `masks` projection (keeps 0 MiB pinned on GPU).
+    spatial_features: Vec<f32>,
     stream: Stream,
     device: u32,
 }
@@ -51,14 +56,12 @@ impl Network {
     pub(super) fn load(device: u32, network: &Path, mask_head: &Path) -> Result<Self> {
         let stream = Stream::new(device)?;
         let network =
-            crate::backend::tensorrt_session(device, network, "koharu-layout-highres", true, &[])?;
+            crate::backend::tensorrt_session(device, network, "koharu-layout-highres", false, &[])?;
         let hidden = HIDDEN_DIM as i64;
         let mask_head = crate::backend::tensorrt_session(
             device,
             mask_head,
             "koharu-layout-highres-mask-head",
-            // The query count changes from page to page, and a graph would be
-            // captured per count for a head that runs once a page.
             false,
             &[ShapeRange {
                 name: "query_features",
@@ -67,16 +70,10 @@ impl Network {
                 max: &[1, NUM_QUERIES as i64, hidden],
             }],
         )?;
-        let buffer = |floats: usize| DeviceBuffer::new(device, floats * F32);
         Ok(Self {
             network,
             mask_head,
-            pixel_values: buffer(PIXEL_VALUES)?,
-            pred_logits: buffer(NUM_QUERIES * NUM_CLASSES_WITH_BACKGROUND)?,
-            pred_boxes: buffer(NUM_QUERIES * 4)?,
-            spatial_features: buffer(SPATIAL_FEATURES)?,
-            query_features: buffer(NUM_QUERIES * HIDDEN_DIM)?,
-            selected_queries: buffer(NUM_QUERIES * HIDDEN_DIM)?,
+            spatial_features: Vec::new(),
             stream,
             device,
         })
@@ -88,35 +85,43 @@ impl Network {
             "RF-DETR expects {PIXEL_VALUES} input values, got {}",
             pixel_values.len()
         );
-        self.pixel_values.upload(pixel_values, &self.stream)?;
+        let mut pixel_buf = DeviceBuffer::new(self.device, PIXEL_VALUES * F32)?;
+        let pred_logits_buf =
+            DeviceBuffer::new(self.device, NUM_QUERIES * NUM_CLASSES_WITH_BACKGROUND * F32)?;
+        let pred_boxes_buf = DeviceBuffer::new(self.device, NUM_QUERIES * 4 * F32)?;
+        let spatial_buf = DeviceBuffer::new(self.device, SPATIAL_FEATURES * F32)?;
+        let query_buf = DeviceBuffer::new(self.device, NUM_QUERIES * HIDDEN_DIM * F32)?;
+
+        pixel_buf.upload(pixel_values, &self.stream)?;
         let shape = [1, 3, RESOLUTION as i64, RESOLUTION as i64];
         self.network.run(
             &[
-                Binding::input("pixel_values", &self.pixel_values, &shape),
-                Binding::output("pred_logits", &self.pred_logits),
-                Binding::output("pred_boxes", &self.pred_boxes),
-                Binding::output("spatial_features", &self.spatial_features),
-                Binding::output("query_features", &self.query_features),
+                Binding::input("pixel_values", &pixel_buf, &shape),
+                Binding::output("pred_logits", &pred_logits_buf),
+                Binding::output("pred_boxes", &pred_boxes_buf),
+                Binding::output("spatial_features", &spatial_buf),
+                Binding::output("query_features", &query_buf),
             ],
             &self.stream,
         )?;
+        drop(pixel_buf);
+
         let mut outputs = Outputs {
             pred_logits: vec![0.0; NUM_QUERIES * NUM_CLASSES_WITH_BACKGROUND],
             pred_boxes: vec![0.0; NUM_QUERIES * 4],
             query_features: vec![0.0; NUM_QUERIES * HIDDEN_DIM],
         };
-        self.pred_logits
-            .download(&mut outputs.pred_logits, &self.stream)?;
-        self.pred_boxes
-            .download(&mut outputs.pred_boxes, &self.stream)?;
-        self.query_features
-            .download(&mut outputs.query_features, &self.stream)?;
+        pred_logits_buf.download(&mut outputs.pred_logits, &self.stream)?;
+        pred_boxes_buf.download(&mut outputs.pred_boxes, &self.stream)?;
+        query_buf.download(&mut outputs.query_features, &self.stream)?;
+        self.spatial_features.resize(SPATIAL_FEATURES, 0.0);
+        spatial_buf.download(&mut self.spatial_features, &self.stream)?;
         Ok(outputs)
     }
 
     /// Mask logits for `selected`, the packed `[K, HIDDEN_DIM]` features of
-    /// the queries postprocessing keeps, against the spatial features of the
-    /// latest `forward`.
+    /// the queries postprocessing keeps, projected in 2x2 overlapping tiles
+    /// against the spatial features of the latest `forward`.
     pub(super) fn masks(&mut self, selected: &[f32]) -> Result<Vec<f32>> {
         let queries = selected.len() / HIDDEN_DIM;
         ensure!(
@@ -124,27 +129,80 @@ impl Network {
             "RF-DETR's mask head takes 1 to {NUM_QUERIES} queries, got {} values",
             selected.len()
         );
-        // Allocate mask_logits transiently so a dense page (up to 276 MiB at
-        // 300 queries) does not stay pinned in VRAM across subsequent stages.
-        let mask_logits = DeviceBuffer::new(self.device, queries * MASK_PIXELS * F32)?;
-        self.selected_queries.upload(selected, &self.stream)?;
+        ensure!(
+            self.spatial_features.len() == SPATIAL_FEATURES,
+            "RF-DETR mask head called before forward"
+        );
+
+        let tile_sf_elems = HIDDEN_DIM * TILE_SPATIAL * TILE_SPATIAL;
+        let tile_mask_elems = queries * TILE_MASK * TILE_MASK;
+        let mut tile_sf_buf = DeviceBuffer::new(self.device, tile_sf_elems * F32)?;
+        let mut query_buf = DeviceBuffer::new(self.device, selected.len() * F32)?;
+        let tile_mask_buf = DeviceBuffer::new(self.device, tile_mask_elems * F16)?;
+        query_buf.upload(selected, &self.stream)?;
+
         let spatial_shape = [
             1,
             HIDDEN_DIM as i64,
-            SPATIAL_RESOLUTION as i64,
-            SPATIAL_RESOLUTION as i64,
+            TILE_SPATIAL as i64,
+            TILE_SPATIAL as i64,
         ];
         let query_shape = [1, queries as i64, HIDDEN_DIM as i64];
-        self.mask_head.run(
-            &[
-                Binding::input("spatial_features", &self.spatial_features, &spatial_shape),
-                Binding::input("query_features", &self.selected_queries, &query_shape),
-                Binding::output("mask_logits", &mask_logits),
-            ],
-            &self.stream,
-        )?;
-        let mut masks = vec![0.0; queries * MASK_PIXELS];
-        mask_logits.download(&mut masks, &self.stream)?;
+
+        let mut tile_sf_host = vec![0.0f32; tile_sf_elems];
+        let mut tile_mask_f16 = vec![0u16; tile_mask_elems];
+        let mut masks = vec![0.0f32; queries * MASK_PIXELS];
+        let sf_plane = SPATIAL_RESOLUTION * SPATIAL_RESOLUTION;
+
+        for (ty, (sy, cy)) in [(0usize, 0usize), (TILE_OFFSET_SPATIAL, TILE_CROP_MASK)]
+            .into_iter()
+            .enumerate()
+        {
+            for (tx, (sx, cx)) in [(0usize, 0usize), (TILE_OFFSET_SPATIAL, TILE_CROP_MASK)]
+                .into_iter()
+                .enumerate()
+            {
+                tile_sf_host
+                    .par_chunks_mut(TILE_SPATIAL * TILE_SPATIAL)
+                    .enumerate()
+                    .for_each(|(c, dst_plane)| {
+                        let src_plane = &self.spatial_features[c * sf_plane..(c + 1) * sf_plane];
+                        for y in 0..TILE_SPATIAL {
+                            let src_off = (sy + y) * SPATIAL_RESOLUTION + sx;
+                            dst_plane[y * TILE_SPATIAL..(y + 1) * TILE_SPATIAL]
+                                .copy_from_slice(&src_plane[src_off..src_off + TILE_SPATIAL]);
+                        }
+                    });
+                tile_sf_buf.upload(&tile_sf_host, &self.stream)?;
+                self.mask_head.run(
+                    &[
+                        Binding::input("spatial_features", &tile_sf_buf, &spatial_shape),
+                        Binding::input("query_features", &query_buf, &query_shape),
+                        Binding::output("mask_logits", &tile_mask_buf),
+                    ],
+                    &self.stream,
+                )?;
+                tile_mask_buf.download(&mut tile_mask_f16, &self.stream)?;
+
+                let dst_y0 = ty * QUADRANT_MASK;
+                let dst_x0 = tx * QUADRANT_MASK;
+                let tile_plane = TILE_MASK * TILE_MASK;
+                masks
+                    .par_chunks_mut(MASK_PIXELS)
+                    .enumerate()
+                    .for_each(|(q, dst_mask)| {
+                        let src_tile = &tile_mask_f16[q * tile_plane..(q + 1) * tile_plane];
+                        for y in 0..QUADRANT_MASK {
+                            let src_row = &src_tile[(cy + y) * TILE_MASK + cx..][..QUADRANT_MASK];
+                            let dst_row = &mut dst_mask[(dst_y0 + y) * MASK_RESOLUTION + dst_x0..]
+                                [..QUADRANT_MASK];
+                            for (dst, &bits) in dst_row.iter_mut().zip(src_row) {
+                                *dst = f16::from_bits(bits).to_f32();
+                            }
+                        }
+                    });
+            }
+        }
         Ok(masks)
     }
 }

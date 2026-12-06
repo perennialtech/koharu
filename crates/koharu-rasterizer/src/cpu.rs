@@ -420,6 +420,7 @@ fn fill_glyphs(
     }
     ctx.set_transform(transform);
     ctx.reset_paint_transform();
+    ctx.set_fill_rule(Fill::NonZero);
     ctx.set_paint(color);
     let mut builder = ctx
         .glyph_run(resources, font)
@@ -452,6 +453,7 @@ fn stroke_glyphs(
     }
     ctx.set_transform(transform);
     ctx.reset_paint_transform();
+    ctx.set_fill_rule(Fill::NonZero);
     ctx.set_paint(color);
     ctx.set_stroke(stroke.clone());
     let mut builder = ctx

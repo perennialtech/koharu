@@ -56,6 +56,12 @@ const CACHE_SAVE_WINDOW: Duration = Duration::from_secs(30);
 /// Shared per-device activation scratch buffer for all user-managed contexts.
 struct SharedScratch {
     buffer: Option<DeviceBuffer>,
+    /// Monotonic counter incremented on every allocation or release so
+    /// `Live::bound_memory` never aliases a freed-and-reused device address.
+    generation: u64,
+    /// Number of live [`Session`]s on this device; when it drops to zero, the
+    /// scratch buffer is freed automatically.
+    sessions: usize,
 }
 
 static SCRATCH: LazyLock<Mutex<HashMap<u32, Arc<Mutex<SharedScratch>>>>> =
@@ -63,10 +69,13 @@ static SCRATCH: LazyLock<Mutex<HashMap<u32, Arc<Mutex<SharedScratch>>>>> =
 
 fn device_scratch(device: u32) -> Arc<Mutex<SharedScratch>> {
     let mut map = SCRATCH.lock().unwrap_or_else(|error| error.into_inner());
-    Arc::clone(
-        map.entry(device)
-            .or_insert_with(|| Arc::new(Mutex::new(SharedScratch { buffer: None }))),
-    )
+    Arc::clone(map.entry(device).or_insert_with(|| {
+        Arc::new(Mutex::new(SharedScratch {
+            buffer: None,
+            generation: 0,
+            sessions: 0,
+        }))
+    }))
 }
 
 /// Releases the shared activation scratch buffer on `device`, returning its
@@ -74,7 +83,9 @@ fn device_scratch(device: u32) -> Arc<Mutex<SharedScratch>> {
 pub fn release_scratch(device: u32) {
     let scratch = device_scratch(device);
     let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
-    guard.buffer = None;
+    if guard.buffer.take().is_some() {
+        guard.generation = guard.generation.wrapping_add(1);
+    }
 }
 
 /// `Drop` stops the saver, so the context is no longer shared, and field
@@ -95,8 +106,9 @@ pub struct Session {
 /// The context and its runtime cache's bookkeeping, shared with the saver.
 struct Live {
     context: ExecutionContext,
-    /// Last `(device_ptr, byte_len)` bound via `setDeviceMemoryV2`.
-    bound_memory: Option<(usize, i64)>,
+    /// Last `(scratch_generation, device_ptr, byte_len)` bound via
+    /// `setDeviceMemoryV2`.
+    bound_memory: Option<(u64, usize, i64)>,
     cache_path: PathBuf,
     /// The runtime cache as last written.
     saved: Vec<u8>,
@@ -220,6 +232,11 @@ impl Session {
             .tensors()
             .iter()
             .any(|tensor| tensor.input && tensor.shape.iter().any(|extent| *extent < 0));
+        {
+            let scratch = device_scratch(device);
+            let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+            guard.sessions += 1;
+        }
         Ok(Self {
             saver: None,
             live: Arc::new(Mutex::new(live)),
@@ -293,8 +310,8 @@ impl Session {
         let mut scratch = scratch_arc
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let (memory_ptr, memory_size) = if needed == 0 {
-            (ptr::null_mut(), 0)
+        let (memory_gen, memory_ptr, memory_size) = if needed == 0 {
+            (scratch.generation, ptr::null_mut(), 0)
         } else {
             if scratch
                 .buffer
@@ -303,14 +320,19 @@ impl Session {
             {
                 // Drop the smaller buffer first so peak VRAM never holds both.
                 scratch.buffer = None;
+                scratch.generation = scratch.generation.wrapping_add(1);
                 scratch.buffer = Some(DeviceBuffer::new(self.device, needed)?);
             }
             let buffer = scratch.buffer.as_ref().expect("scratch buffer allocated");
-            (buffer.raw(), i64::try_from(buffer.len())?)
+            (
+                scratch.generation,
+                buffer.raw(),
+                i64::try_from(buffer.len())?,
+            )
         };
 
         let mut live = lock(&self.live)?;
-        let binding_key = (memory_ptr as usize, memory_size);
+        let binding_key = (memory_gen, memory_ptr as usize, memory_size);
         if live.bound_memory != Some(binding_key) {
             // SAFETY: `scratch` lock keeps `memory_ptr` live and exclusive to
             // this context until `stream.synchronize()` returns below.
@@ -385,6 +407,7 @@ impl Session {
         let enqueued = unsafe { context.enqueue(stream.raw()) };
         // A failed enqueue may still have submitted work on the stream.
         let synchronized = stream.synchronize();
+        drop(scratch);
         enqueued?;
         synchronized?;
 
@@ -482,6 +505,12 @@ impl Drop for Session {
             && let Ok(mut live) = self.live.lock()
         {
             live.save();
+        }
+        let scratch = device_scratch(self.device);
+        let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+        guard.sessions = guard.sessions.saturating_sub(1);
+        if guard.sessions == 0 && guard.buffer.take().is_some() {
+            guard.generation = guard.generation.wrapping_add(1);
         }
     }
 }
