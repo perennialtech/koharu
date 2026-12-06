@@ -27,6 +27,7 @@ minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 ort = { workspace = true }
 rayon = { workspace = true }
+safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

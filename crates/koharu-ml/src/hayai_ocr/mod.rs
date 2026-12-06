@@ -11,11 +11,14 @@
 mod config;
 mod model;
 mod processor;
+mod tensorrt;
 
 use crate::backend::TryIntoDevice;
 use anyhow::{Context, Result, ensure};
 use image::DynamicImage;
+use koharu_runtime::Backend;
 use koharu_torch::{Device, Kind};
+use rayon::prelude::*;
 
 use self::{
     config::HayaiConfig,
@@ -35,59 +38,116 @@ const MAX_BATCH: usize = 24;
 
 #[derive(Debug)]
 pub struct HayaiOcr {
-    device: Device,
-    model: Model,
-    processor: ImageProcessor,
+    network: Network,
     tokenizer: Tokenizer,
+}
+
+#[derive(Debug)]
+enum Network {
+    Torch {
+        device: Device,
+        model: Box<Model>,
+        processor: ImageProcessor,
+    },
+    TensorRt(Box<tensorrt::Network>),
 }
 
 impl HayaiOcr {
     pub async fn load(device: crate::Device) -> Result<Self> {
-        let kind = if device.backend == crate::Backend::Cuda && device.compute_capability() >= 80 {
-            Kind::BFloat16
-        } else {
-            Kind::Float
-        };
-        let device: Device = device.try_into_device()?;
-        let (config, weights, tokenizer) =
-            tokio::try_join!(CONFIG.resolve(), WEIGHTS.resolve(), TOKENIZER.resolve())
-                .context("failed to resolve Hayai OCR's files")?;
-        let config: HayaiConfig = serde_json::from_slice(&std::fs::read(config)?)?;
+        let (config_path, tokenizer_path) = tokio::try_join!(CONFIG.resolve(), TOKENIZER.resolve())
+            .context("failed to resolve Hayai OCR config and tokenizer")?;
+        let config: HayaiConfig = serde_json::from_slice(&std::fs::read(config_path)?)?;
         config.validate()?;
-        let tokenizer = Tokenizer::from_file(&tokenizer)?;
+        let tokenizer = Tokenizer::from_file(&tokenizer_path)?;
         ensure!(
             tokenizer.len() == config.vocab_size as usize,
             "Hayai OCR vocabulary has {} entries but the decoder has {} outputs",
             tokenizer.len(),
             config.vocab_size
         );
+
+        if device.backend == Backend::Cuda
+            && device.compute_capability() >= 80
+            && crate::initialized(crate::Feature::TensorRt)
+        {
+            let network =
+                tensorrt::Network::load(u32::try_from(device.index)?, &config, &tokenizer)
+                    .await
+                    .context("failed to load Hayai OCR on TensorRT-RTX")?;
+            return Ok(Self {
+                network: Network::TensorRt(Box::new(network)),
+                tokenizer,
+            });
+        }
+
+        let kind = if device.backend == Backend::Cuda && device.compute_capability() >= 80 {
+            Kind::BFloat16
+        } else {
+            Kind::Float
+        };
+        let device: Device = device.try_into_device()?;
+        let weights = WEIGHTS
+            .resolve()
+            .await
+            .context("failed to resolve Hayai OCR's weights")?;
         let _guard = koharu_torch::no_grad_guard();
         let processor = ImageProcessor::new(device);
-
         let mut model = Model::new(&config, &tokenizer, device, kind)?;
         model.load(&weights)?;
         Ok(Self {
-            device,
-            model,
-            processor,
+            network: Network::Torch {
+                device,
+                model: Box::new(model),
+                processor,
+            },
             tokenizer,
         })
     }
 
     /// The text of each crop, the crops decoded together.
     pub fn inference(&self, images: &[DynamicImage]) -> Result<Vec<String>> {
-        recognize_batches(images, |images| {
-            let _guard = koharu_torch::no_grad_guard();
-            let inputs = images
-                .iter()
-                .map(|image| self.processor.preprocess(image))
-                .collect::<Result<Vec<_>>>()?;
-            let token_ids = self.model.generate(&inputs, &self.tokenizer, self.device)?;
-            token_ids
-                .iter()
-                .map(|token_ids| self.tokenizer.decode(token_ids))
-                .collect()
-        })
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.network {
+            Network::TensorRt(network) => {
+                let preprocessed = images
+                    .par_iter()
+                    .map(processor::preprocess_host)
+                    .collect::<Result<Vec<_>>>()?;
+                // Group crops with similar patch counts to minimize batch padding.
+                let mut order: Vec<usize> = (0..preprocessed.len()).collect();
+                order.sort_by_key(|&idx| {
+                    let [h, w] = preprocessed[idx].spatial_shape;
+                    h * w
+                });
+                let mut texts = vec![String::new(); images.len()];
+                for chunk in order.chunks(tensorrt::MAX_BATCH) {
+                    let batch: Vec<_> = chunk.iter().map(|&idx| &preprocessed[idx]).collect();
+                    let token_ids = network.generate(&batch)?;
+                    for (&orig_idx, ids) in chunk.iter().zip(&token_ids) {
+                        texts[orig_idx] = self.tokenizer.decode(ids)?;
+                    }
+                }
+                Ok(texts)
+            }
+            Network::Torch {
+                device,
+                model,
+                processor,
+            } => recognize_batches(images, |images| {
+                let _guard = koharu_torch::no_grad_guard();
+                let inputs = images
+                    .iter()
+                    .map(|image| processor.preprocess(image))
+                    .collect::<Result<Vec<_>>>()?;
+                let token_ids = model.generate(&inputs, &self.tokenizer, *device)?;
+                token_ids
+                    .iter()
+                    .map(|token_ids| self.tokenizer.decode(token_ids))
+                    .collect()
+            }),
+        }
     }
 }
 

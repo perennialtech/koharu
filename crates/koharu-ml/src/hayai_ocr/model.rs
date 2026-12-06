@@ -74,10 +74,18 @@ impl Model {
     }
 
     pub(super) fn load(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        // The checkpoint must match every declared name and shape. Copy into the
-        // model's chosen precision (VarStore::load adopts the checkpoint dtype).
+        // The checkpoint must match every declared name and shape, skipping
+        // unused training heads (`vision_model.head.*`, `decoder.ids_*`).
+        // Copy into the model's chosen precision (VarStore::load adopts the
+        // checkpoint dtype).
         let mut parameters = self.vs.variables();
         for (name, source) in Tensor::read_safetensors(path)? {
+            if name.starts_with("vision_encoder.vision_model.head.")
+                || name.starts_with("decoder.ids_norm.")
+                || name.starts_with("decoder.ids_head.")
+            {
+                continue;
+            }
             let mut target = parameters
                 .remove(&name)
                 .ok_or_else(|| anyhow::anyhow!("unexpected Hayai weight {name}"))?;
@@ -423,7 +431,6 @@ struct Siglip2VisionModel {
     embeddings: VisionEmbeddings,
     layers: Vec<VisionEncoderLayer>,
     post_layernorm: LayerNorm,
-    _head: PoolingHead,
 }
 
 impl Siglip2VisionModel {
@@ -438,7 +445,6 @@ impl Siglip2VisionModel {
                 siglip2::HIDDEN_SIZE,
                 siglip2::LAYER_NORM_EPS,
             )?,
-            _head: PoolingHead::new(&(path / "head"))?,
         })
     }
 
@@ -458,37 +464,6 @@ impl Siglip2VisionModel {
             hidden_states = next;
         }
         Ok((states, self.post_layernorm.forward(&hidden_states)?))
-    }
-}
-
-/// Upstream's `Siglip2MultiheadAttentionPoolingHead`, which the encoder
-/// builds as `vision_use_head` is on. Hayai reads the last hidden state, so
-/// the head's weights load but never run.
-/// https://github.com/huggingface/transformers/blob/598d8ba8baaec7fec5a22da0e2844c7bf4ea20e1/src/transformers/models/siglip2/modeling_siglip2.py#L664-L676
-#[derive(Debug)]
-struct PoolingHead {
-    _probe: Tensor,
-    /// `torch.nn.MultiheadAttention`'s packed query, key, and value
-    /// projection, then its output projection.
-    _in_proj_weight: Tensor,
-    _in_proj_bias: Tensor,
-    _out_proj: Linear,
-    _layernorm: LayerNorm,
-    _mlp: VisionMlp,
-}
-
-impl PoolingHead {
-    fn new(path: &nn::Path<'_>) -> Result<Self> {
-        let hidden = siglip2::HIDDEN_SIZE;
-        let attention = path / "attention";
-        Ok(Self {
-            _probe: weight(path, "probe", &[1, 1, hidden])?,
-            _in_proj_weight: weight(&attention, "in_proj_weight", &[3 * hidden, hidden])?,
-            _in_proj_bias: weight(&attention, "in_proj_bias", &[3 * hidden])?,
-            _out_proj: Linear::new(&attention / "out_proj", hidden, hidden, true)?,
-            _layernorm: LayerNorm::new(path / "layernorm", hidden, siglip2::LAYER_NORM_EPS)?,
-            _mlp: VisionMlp::new(&(path / "mlp"))?,
-        })
     }
 }
 
@@ -726,22 +701,11 @@ struct Decoder {
     layers: Vec<DecoderLayer>,
     final_norm: RmsNorm,
     output_head: Linear,
-    /// The IDS classification head, trained alongside the decoder and shipped
-    /// in the checkpoint; the model card says it never runs at inference.
-    _ids_norm: RmsNorm,
-    _ids_head: Linear,
 }
 
 impl Decoder {
     fn new(path: &nn::Path<'_>, config: &HayaiConfig) -> Result<Self> {
         Ok(Self {
-            _ids_norm: RmsNorm::new(&(path / "ids_norm"), config.d_model)?,
-            _ids_head: Linear::new(
-                path / "ids_head",
-                config.d_model,
-                config.num_ids_classes,
-                false,
-            )?,
             projector: Projector::new(&(path / "projector"), config.d_vision, config.d_model)?,
             depth_fusion: DepthFusion::new(&(path / "depth_fusion"), config)?,
             token_embeddings: weight(

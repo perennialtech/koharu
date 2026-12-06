@@ -58,7 +58,10 @@ async fn run(arguments: &Arguments) -> Result<()> {
         .into_split();
     let (pipeline_config, provider_config) = arguments.configs()?;
     let probe = koharu_ml::device(false);
-    let mut features = vec![koharu_ml::Feature::Torch, koharu_ml::Feature::TensorRt];
+    let mut features = vec![koharu_ml::Feature::TensorRt];
+    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 80 {
+        features.push(koharu_ml::Feature::Torch);
+    }
     if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 75 {
         features.push(koharu_ml::Feature::OnnxRuntime);
     }
