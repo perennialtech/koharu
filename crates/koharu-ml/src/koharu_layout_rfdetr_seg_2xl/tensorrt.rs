@@ -85,14 +85,13 @@ impl Network {
             "RF-DETR expects {PIXEL_VALUES} input values, got {}",
             pixel_values.len()
         );
-        let mut pixel_buf = DeviceBuffer::new(self.device, PIXEL_VALUES * F32)?;
+        let pixel_buf = DeviceBuffer::from_slice(self.device, pixel_values, &self.stream)?;
         let pred_logits_buf =
             DeviceBuffer::new(self.device, NUM_QUERIES * NUM_CLASSES_WITH_BACKGROUND * F32)?;
         let pred_boxes_buf = DeviceBuffer::new(self.device, NUM_QUERIES * 4 * F32)?;
         let spatial_buf = DeviceBuffer::new(self.device, SPATIAL_FEATURES * F32)?;
         let query_buf = DeviceBuffer::new(self.device, NUM_QUERIES * HIDDEN_DIM * F32)?;
 
-        pixel_buf.upload(pixel_values, &self.stream)?;
         let shape = [1, 3, RESOLUTION as i64, RESOLUTION as i64];
         self.network.run(
             &[
@@ -137,9 +136,8 @@ impl Network {
         let tile_sf_elems = HIDDEN_DIM * TILE_SPATIAL * TILE_SPATIAL;
         let tile_mask_elems = queries * TILE_MASK * TILE_MASK;
         let mut tile_sf_buf = DeviceBuffer::new(self.device, tile_sf_elems * F32)?;
-        let mut query_buf = DeviceBuffer::new(self.device, selected.len() * F32)?;
+        let query_buf = DeviceBuffer::from_slice(self.device, selected, &self.stream)?;
         let tile_mask_buf = DeviceBuffer::new(self.device, tile_mask_elems * F16)?;
-        query_buf.upload(selected, &self.stream)?;
 
         let spatial_shape = [
             1,

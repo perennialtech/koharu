@@ -71,7 +71,7 @@ pub struct ShapeRange<'a> {
 /// Serializes `onnx` into an engine. TensorRT-RTX builds without a GPU and
 /// takes precision from the graph's types. Each dynamic input needs one of
 /// `ranges`.
-pub(crate) fn build(onnx: &Path, ranges: &[ShapeRange<'_>], tf32: bool) -> Result<Vec<u8>> {
+pub(crate) fn build(onnx: &Path, ranges: &[ShapeRange<'_>]) -> Result<Vec<u8>> {
     crate::cudart()?;
     let path = CString::new(onnx.to_str().context("ONNX path is not UTF-8")?)?;
     let names = ranges
@@ -98,12 +98,7 @@ pub(crate) fn build(onnx: &Path, ranges: &[ShapeRange<'_>], tf32: bool) -> Resul
     // SAFETY: the shim is initialized; `path`, `names` and the extents `raw`
     // points into outlive the call.
     let blob = Blob(unsafe {
-        sys::ktrt_build_onnx(
-            path.as_ptr(),
-            raw.as_ptr(),
-            i32::try_from(raw.len())?,
-            i32::from(tf32),
-        )
+        sys::ktrt_build_onnx(path.as_ptr(), raw.as_ptr(), i32::try_from(raw.len())?)
     });
     if blob.0.is_null() {
         return Err(crate::shim_error(&format!(
@@ -230,12 +225,7 @@ pub(crate) struct ExecutionContext {
 unsafe impl Send for ExecutionContext {}
 
 impl ExecutionContext {
-    pub(crate) fn new(
-        engine: &Engine,
-        cache: &[u8],
-        cuda_graph: bool,
-        user_managed_memory: bool,
-    ) -> Result<Self> {
+    pub(crate) fn new(engine: &Engine, cache: &[u8], cuda_graph: bool) -> Result<Self> {
         // SAFETY: the engine is live and `cache` is a live slice.
         let raw = unsafe {
             sys::ktrt_context_create(
@@ -247,7 +237,6 @@ impl ExecutionContext {
                 },
                 cache.len(),
                 i32::from(cuda_graph),
-                i32::from(user_managed_memory),
             )
         };
         if raw.is_null() {

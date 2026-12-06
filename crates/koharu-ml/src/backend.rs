@@ -73,19 +73,6 @@ pub(crate) fn tensorrt_session(
     cuda_graph: bool,
     ranges: &[koharu_tensorrt::ShapeRange<'_>],
 ) -> Result<koharu_tensorrt::Session> {
-    tensorrt_session_with_tf32(device, model, name, cuda_graph, true, ranges)
-}
-
-/// Opens an ONNX model on TensorRT-RTX with explicit control over TF32
-/// rounding on FP32 layers.
-pub(crate) fn tensorrt_session_with_tf32(
-    device: u32,
-    model: &Path,
-    name: &str,
-    cuda_graph: bool,
-    tf32: bool,
-    ranges: &[koharu_tensorrt::ShapeRange<'_>],
-) -> Result<koharu_tensorrt::Session> {
     anyhow::ensure!(
         crate::initialized(koharu_runtime::Feature::TensorRt),
         "TensorRT was not included in process initialization"
@@ -93,7 +80,7 @@ pub(crate) fn tensorrt_session_with_tf32(
     let cache = koharu_runtime::Store::root()
         .join("tensorrt-engines")
         .join(name);
-    koharu_tensorrt::Session::open(model, &cache, device, cuda_graph, tf32, ranges)
+    koharu_tensorrt::Session::open(model, &cache, device, cuda_graph, ranges)
 }
 
 pub(crate) fn set_precision(var_store: &mut nn::VarStore) {

@@ -14,7 +14,7 @@ use koharu_tensorrt::{Binding, DeviceBuffer, Session, ShapeRange, Stream};
 use rayon::prelude::*;
 
 // Single dynamic-shape export of LaMa-Halo-18 v12_tpu_v11bb_s4khalo (thr_pre=0.60,
-// thr_comp=0.65); koharu-lab/projects/manga-inpaint/scripts/export_lama_halo_dynamic_trt.py
+// thr_comp=0.65); koharu-lab/projects/manga-inpaint/scripts/export_lama_halo_trt.py --dynamic
 // produces it.
 crate::model_repository!("8q0sb/koharu-onnx" @ "69b11a4a9f90a8fdb0a0a0024e77ac7b6155caf6" {
     ENGINE = "lama-halo/lama-halo-dynamic.onnx",
@@ -154,15 +154,10 @@ impl Network {
             stream,
             device,
         } = &mut *state;
-        let f32_bytes = std::mem::size_of::<f32>();
-        let mut image_buf = DeviceBuffer::new(*device, plane * 3 * f32_bytes)?;
-        let mut mask_buf = DeviceBuffer::new(*device, plane * f32_bytes)?;
-        let mut signed_dist_buf = DeviceBuffer::new(*device, plane * f32_bytes)?;
-        let output_buf = DeviceBuffer::new(*device, plane * 3 * f32_bytes)?;
-
-        image_buf.upload(&planes, stream)?;
-        mask_buf.upload(&binary, stream)?;
-        signed_dist_buf.upload(&signed_dist, stream)?;
+        let image_buf = DeviceBuffer::from_slice(*device, &planes, stream)?;
+        let mask_buf = DeviceBuffer::from_slice(*device, &binary, stream)?;
+        let signed_dist_buf = DeviceBuffer::from_slice(*device, &signed_dist, stream)?;
+        let output_buf = DeviceBuffer::new(*device, plane * 3 * std::mem::size_of::<f32>())?;
         let image_shape = [1, 3, i64::from(engine_height), i64::from(engine_width)];
         let mask_shape = [1, 1, i64::from(engine_height), i64::from(engine_width)];
         session.run(

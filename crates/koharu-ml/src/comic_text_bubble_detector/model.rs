@@ -1,5 +1,5 @@
-//! ogkalu's RT-DETRv2 (ResNet-50-vd) comic text and bubble detector as an ONNX
-//! Runtime session.
+//! ogkalu's RT-DETRv2 (ResNet-50-vd) comic text and bubble detector on ONNX
+//! Runtime or TensorRT-RTX.
 //!
 //! The graph is transformers v4.57.6 `RTDetrV2ForObjectDetection` in eval
 //! mode, exported from the pinned checkpoint at a fixed 640x640 input:
@@ -10,17 +10,22 @@
 use std::path::Path;
 
 use anyhow::{Result, ensure};
+use koharu_tensorrt::{Binding, DeviceBuffer, Session as TrtSession, Stream};
 use ort::{session::Session, value::TensorRef};
 
-use super::tensorrt::Network;
 use crate::{
     Device,
-    backend::{Shapes, onnx_session},
+    backend::{Shapes, onnx_session, tensorrt_session},
 };
 
 pub(super) const NUM_LABELS: usize = 3;
 pub(super) const NUM_QUERIES: usize = 300;
 pub(super) const SIZE: usize = 640;
+
+const PIXEL_VALUES: usize = 3 * SIZE * SIZE;
+const LOGITS: usize = NUM_QUERIES * NUM_LABELS;
+const PRED_BOXES: usize = NUM_QUERIES * 4;
+const F32: usize = std::mem::size_of::<f32>();
 
 #[derive(Debug)]
 pub(super) struct Output {
@@ -32,7 +37,12 @@ pub(super) struct Output {
 
 pub(super) enum Model {
     Onnx(Session),
-    TensorRt(Box<Network>),
+    /// Field order drops the session before the stream it ran on.
+    TensorRt {
+        session: Box<TrtSession>,
+        stream: Stream,
+        device: u32,
+    },
 }
 
 impl std::fmt::Debug for Model {
@@ -42,7 +52,7 @@ impl std::fmt::Debug for Model {
                 .debug_struct("Model")
                 .field("session", session)
                 .finish(),
-            Self::TensorRt(_) => formatter.debug_struct("Model").finish_non_exhaustive(),
+            Self::TensorRt { .. } => formatter.debug_struct("Model").finish_non_exhaustive(),
         }
     }
 }
@@ -58,7 +68,13 @@ impl Model {
     }
 
     pub(super) fn load_tensorrt(device: u32, path: &Path) -> Result<Self> {
-        Network::load(device, path).map(|network| Self::TensorRt(Box::new(network)))
+        let stream = Stream::new(device)?;
+        let session = tensorrt_session(device, path, "comic-text-and-bubble-detector", false, &[])?;
+        Ok(Self::TensorRt {
+            session: Box::new(session),
+            stream,
+            device,
+        })
     }
 
     /// Runs the detector on planar `[1, 3, SIZE, SIZE]` RGB in `[0, 1]`.
@@ -83,7 +99,34 @@ impl Model {
                     pred_boxes: pred_boxes.to_vec(),
                 })
             }
-            Self::TensorRt(network) => network.forward(pixel_values),
+            Self::TensorRt {
+                session,
+                stream,
+                device,
+            } => {
+                ensure!(
+                    pixel_values.len() == PIXEL_VALUES,
+                    "comic detector expects {PIXEL_VALUES} input values, got {}",
+                    pixel_values.len()
+                );
+                let pixel_buf = DeviceBuffer::from_slice(*device, pixel_values, stream)?;
+                let logits_buf = DeviceBuffer::new(*device, LOGITS * F32)?;
+                let boxes_buf = DeviceBuffer::new(*device, PRED_BOXES * F32)?;
+                let shape = [1, 3, SIZE as i64, SIZE as i64];
+                session.run(
+                    &[
+                        Binding::input("pixel_values", &pixel_buf, &shape),
+                        Binding::output("logits", &logits_buf),
+                        Binding::output("pred_boxes", &boxes_buf),
+                    ],
+                    stream,
+                )?;
+                let mut logits = vec![0.0; LOGITS];
+                let mut pred_boxes = vec![0.0; PRED_BOXES];
+                logits_buf.download(&mut logits, stream)?;
+                boxes_buf.download(&mut pred_boxes, stream)?;
+                Ok(Output { logits, pred_boxes })
+            }
         }
     }
 }

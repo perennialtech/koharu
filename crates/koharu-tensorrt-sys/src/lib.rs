@@ -69,7 +69,6 @@ unsafe extern "C" {
         path: *const c_char,
         ranges: *const ktrt_shape_range,
         range_count: i32,
-        tf32: i32,
     ) -> *mut ktrt_blob;
 
     pub fn ktrt_runtime_create() -> *mut ktrt_runtime;
@@ -98,7 +97,6 @@ unsafe extern "C" {
         cache: *const c_void,
         cache_size: usize,
         cuda_graph: i32,
-        user_managed_memory: i32,
     ) -> *mut ktrt_context;
     pub fn ktrt_context_free(context: *mut ktrt_context);
     pub fn ktrt_context_set_device_memory(

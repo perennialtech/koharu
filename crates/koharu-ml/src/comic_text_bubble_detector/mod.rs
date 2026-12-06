@@ -6,7 +6,6 @@
 
 mod model;
 mod processor;
-mod tensorrt;
 
 use anyhow::{Context, Result};
 use image::DynamicImage;

@@ -136,7 +136,6 @@ impl Session {
         cache_dir: &Path,
         device: u32,
         cuda_graph: bool,
-        tf32: bool,
         ranges: &[ShapeRange<'_>],
     ) -> Result<Self> {
         crate::cudart()?;
@@ -148,10 +147,10 @@ impl Session {
             onnx.file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("model"),
-            content_hash(onnx, ranges, tf32)?,
+            content_hash(onnx, ranges)?,
             crate::version()?
         );
-        let engine = load_engine(onnx, ranges, tf32, &cache_dir.join(format!("{key}.engine")))?;
+        let engine = load_engine(onnx, ranges, &cache_dir.join(format!("{key}.engine")))?;
 
         let (major, minor) = cuda::compute_capability(device)?;
         let cache_path = cache_dir.join(format!(
@@ -164,7 +163,7 @@ impl Session {
             Err(error) => return Err(error).context("failed to read the runtime cache"),
         };
         let started = Instant::now();
-        let context = ExecutionContext::new(&engine, &cached, cuda_graph, true)?;
+        let context = ExecutionContext::new(&engine, &cached, cuda_graph)?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
             cached = !cached.is_empty(),
@@ -212,11 +211,6 @@ impl Session {
 
     pub fn tensors(&self) -> &[TensorInfo] {
         self.engine.tensors()
-    }
-
-    /// Activation memory the engine needs per context, in bytes.
-    pub fn device_memory(&self) -> i64 {
-        self.engine.device_memory()
     }
 
     /// Runs the model on `stream` and returns once the outputs are written.
@@ -441,7 +435,7 @@ fn map_file(path: &Path) -> Result<Mmap> {
     unsafe { Mmap::map(&file) }.with_context(|| format!("failed to map {}", path.display()))
 }
 
-fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], tf32: bool, path: &Path) -> Result<Engine> {
+fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], path: &Path) -> Result<Engine> {
     if let Ok(plan) = map_file(path) {
         match Engine::deserialize(&plan) {
             Ok(engine) => return Ok(engine),
@@ -452,7 +446,7 @@ fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], tf32: bool, path: &Path) 
         }
     }
     let started = Instant::now();
-    let bytes = engine::build(onnx, ranges, tf32)?;
+    let bytes = engine::build(onnx, ranges)?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
         bytes = bytes.len(),
@@ -496,7 +490,7 @@ fn out_of_memory(error: &anyhow::Error) -> bool {
     message.contains("outofmemory") || message.contains("out of memory")
 }
 
-fn content_hash(path: &Path, ranges: &[ShapeRange<'_>], tf32: bool) -> Result<String> {
+fn content_hash(path: &Path, ranges: &[ShapeRange<'_>]) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let graph = file_digest(path)?.with_context(|| format!("{} does not exist", path.display()))?;
     hasher.update(graph.as_bytes());
@@ -515,9 +509,6 @@ fn content_hash(path: &Path, ranges: &[ShapeRange<'_>], tf32: bool) -> Result<St
                 hasher.update(&extent.to_le_bytes());
             }
         }
-    }
-    if !tf32 {
-        hasher.update(b"no-tf32");
     }
     Ok(hasher.finalize().to_hex()[..16].to_owned())
 }

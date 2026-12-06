@@ -786,26 +786,7 @@ impl Projector {
             .max()
             .unwrap_or(0)
             .max(1);
-        // Upstream `gather_patches`: the r x r neighbours of every merged
-        // token, clamped into the grid, which replicate-pads its bottom and
-        // right edges. Tokens past a crop's own grid gather clamped garbage
-        // that the decoder masks.
-        let mut index = Vec::with_capacity((rows * length * r * r) as usize);
-        for (row, (&[height, width], &[_, merged_width])) in
-            spatial_shapes.iter().zip(&merged).enumerate()
-        {
-            let merged_width = merged_width.max(1);
-            for token in 0..length {
-                let (y, x) = (token / merged_width, token % merged_width);
-                for dy in 0..r {
-                    for dx in 0..r {
-                        let source_y = (y * r + dy).min(height - 1).max(0);
-                        let source_x = (x * r + dx).min(width - 1).max(0);
-                        index.push(row as i64 * patches + source_y * width + source_x);
-                    }
-                }
-            }
-        }
+        let index = super::processor::gather_blocks(spatial_shapes, &merged, patches, length);
         let index = Tensor::f_from_slice(&index)?.f_to_device(visual_features.device())?;
         let tokens = visual_features
             .f_reshape([rows * patches, d_vision])?
@@ -831,20 +812,7 @@ impl Projector {
     fn mix(&self, tokens: &Tensor, merged: &[[i64; 2]]) -> koharu_torch::Result<Tensor> {
         let size = tokens.size();
         let [rows, length, d_model] = [size[0], size[1], size[2]];
-        let mut index = Vec::with_capacity((rows * length * 9) as usize);
-        for (row, &[height, width]) in merged.iter().enumerate() {
-            let (last_y, last_x) = ((height - 1).max(0), (width - 1).max(0));
-            for token in 0..length {
-                let (y, x) = (token / width.max(1), token % width.max(1));
-                let ys = [(y - 1).max(0), y.min(last_y), (y + 1).min(last_y)];
-                let xs = [(x - 1).max(0), x.min(last_x), (x + 1).min(last_x)];
-                for source_y in ys {
-                    for source_x in xs {
-                        index.push(row as i64 * length + source_y * width + source_x);
-                    }
-                }
-            }
-        }
+        let index = super::processor::mix_indices(merged, length);
         let index = Tensor::f_from_slice(&index)?.f_to_device(tokens.device())?;
         let neighbours = tokens
             .f_reshape([rows * length, d_model])?
@@ -916,24 +884,7 @@ fn dual_causal_mask(
     length: i64,
     device: Device,
 ) -> koharu_torch::Result<Tensor> {
-    let mut mask = Vec::with_capacity(merged.len() * 2 * (length * length) as usize);
-    for &[height, width] in merged {
-        let (height, width) = (height.max(1), width.max(1));
-        let valid = height * width;
-        let rank = |token: i64| (width - 1 - token % width) * height + token / width;
-        for vertical in [false, true] {
-            for query in 0..length {
-                for key in 0..length {
-                    let before = match vertical {
-                        false => query >= key,
-                        true => rank(query) >= rank(key),
-                    };
-                    let seen = (before && key < valid) || (query >= valid && key == 0);
-                    mask.push(if seen { 0.0f32 } else { f32::NEG_INFINITY });
-                }
-            }
-        }
-    }
+    let mask = super::processor::dual_causal_mask_planes(merged, length);
     let rows = merged.len() as i64;
     let half = decoder::FLOW_HEADS / 2;
     Tensor::f_from_slice(&mask)?

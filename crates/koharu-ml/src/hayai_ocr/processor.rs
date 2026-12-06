@@ -14,7 +14,7 @@ use image::{DynamicImage, RgbImage};
 use koharu_torch::{Device, Tensor};
 use serde::Deserialize;
 
-use super::config::siglip2;
+use super::config::{decoder, siglip2};
 
 /// Pillow's bilinear filter, as convolution.
 const RESIZE: ResizeAlg = ResizeAlg::Convolution(FilterType::Bilinear);
@@ -354,6 +354,79 @@ impl Tokenizer {
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+/// Upstream `gather_patches`: the r x r neighbours of every merged token,
+/// clamped into the grid (replicate-padding bottom and right edges).
+pub(super) fn gather_blocks(
+    spatial_shapes: &[[i64; 2]],
+    merged: &[[i64; 2]],
+    patches: i64,
+    length: i64,
+) -> Vec<i64> {
+    let r = decoder::DOWNSCALE;
+    let mut index = Vec::with_capacity(spatial_shapes.len() * (length * r * r) as usize);
+    for (row, (&[height, width], &[_, merged_width])) in
+        spatial_shapes.iter().zip(merged).enumerate()
+    {
+        let merged_width = merged_width.max(1);
+        for token in 0..length {
+            let (y, x) = (token / merged_width, token % merged_width);
+            for dy in 0..r {
+                for dx in 0..r {
+                    let source_y = (y * r + dy).min(height - 1).max(0);
+                    let source_x = (x * r + dx).min(width - 1).max(0);
+                    index.push(row as i64 * patches + source_y * width + source_x);
+                }
+            }
+        }
+    }
+    index
+}
+
+/// 3x3 neighbour gather indices on the merged grid (edge-replicated).
+pub(super) fn mix_indices(merged: &[[i64; 2]], length: i64) -> Vec<i64> {
+    let mut index = Vec::with_capacity(merged.len() * (length * 9) as usize);
+    for (row, &[height, width]) in merged.iter().enumerate() {
+        let (last_y, last_x) = ((height - 1).max(0), (width - 1).max(0));
+        let stride = width.max(1);
+        for token in 0..length {
+            let (y, x) = (token / stride, token % stride);
+            let ys = [(y - 1).max(0), y.min(last_y), (y + 1).min(last_y)];
+            let xs = [(x - 1).max(0), x.min(last_x), (x + 1).min(last_x)];
+            for source_y in ys {
+                for source_x in xs {
+                    index.push(row as i64 * length + source_y * width + source_x);
+                }
+            }
+        }
+    }
+    index
+}
+
+/// `[batch, 2, length, length]` horizontal (plane 0) and vertical-RTL (plane 1)
+/// additive causal masks for `VisualCausalFlow`.
+pub(super) fn dual_causal_mask_planes(merged: &[[i64; 2]], length: i64) -> Vec<f32> {
+    let mut mask = Vec::with_capacity(merged.len() * 2 * (length * length) as usize);
+    for &[height, width] in merged {
+        let (height, width) = (height.max(1), width.max(1));
+        let valid = height * width;
+        let rank = |token: i64| (width - 1 - token % width) * height + token / width;
+        for vertical in [false, true] {
+            for query in 0..length {
+                for key in 0..length {
+                    let before = if vertical {
+                        rank(query) >= rank(key)
+                    } else {
+                        query >= key
+                    };
+                    let seen = (before && key < valid) || (query >= valid && key == 0);
+                    mask.push(if seen { 0.0 } else { f32::NEG_INFINITY });
+                }
+            }
+        }
+    }
+    mask
 }
 
 #[cfg(test)]

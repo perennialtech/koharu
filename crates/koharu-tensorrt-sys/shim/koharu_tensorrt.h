@@ -61,13 +61,8 @@ typedef struct ktrt_shape_range {
 /* Parses an ONNX file into a strongly typed network and builds a serialized
  * engine. Building needs no GPU; kernels are compiled when a context is
  * created. A network with dynamic inputs needs a range for each of them,
- * which together form its one optimization profile. Pass `tf32 == 0` to
- * disable TF32 rounding on FP32 layers. */
-ktrt_blob *ktrt_build_onnx(
-    const char *path,
-    const ktrt_shape_range *ranges,
-    int32_t range_count,
-    int32_t tf32);
+ * which together form its one optimization profile. */
+ktrt_blob *ktrt_build_onnx(const char *path, const ktrt_shape_range *ranges, int32_t range_count);
 
 ktrt_runtime *ktrt_runtime_create(void);
 void ktrt_runtime_free(ktrt_runtime *runtime);
@@ -88,15 +83,10 @@ int64_t ktrt_engine_device_memory(const ktrt_engine *engine);
 
 /* Creates an execution context, compiling kernels for the current device.
  * `cache` may hold a serialized runtime cache from an earlier process, which
- * skips the compilation for kernels it already holds. With `user_managed_memory`
- * non-zero, activation memory is supplied by the caller via
- * `ktrt_context_set_device_memory`. The engine must outlive the context. */
-ktrt_context *ktrt_context_create(
-    ktrt_engine *engine,
-    const void *cache,
-    size_t cache_size,
-    int32_t cuda_graph,
-    int32_t user_managed_memory);
+ * skips the compilation for kernels it already holds. Activation memory is
+ * supplied by the caller via `ktrt_context_set_device_memory`. The engine must
+ * outlive the context. */
+ktrt_context *ktrt_context_create(ktrt_engine *engine, const void *cache, size_t cache_size, int32_t cuda_graph);
 void ktrt_context_free(ktrt_context *context);
 void ktrt_context_set_device_memory(ktrt_context *context, void *memory, int64_t size);
 /* The runtime cache with every kernel compiled so far. */

@@ -113,8 +113,7 @@ void ktrt_blob_free(ktrt_blob *blob) {
 ktrt_blob *ktrt_build_onnx(
     char const *path,
     ktrt_shape_range const *ranges,
-    int32_t range_count,
-    int32_t tf32) {
+    int32_t range_count) {
     if (!initialized()) {
         return nullptr;
     }
@@ -151,9 +150,6 @@ ktrt_blob *ktrt_build_onnx(
     if (!config) {
         fail("failed to create a TensorRT-RTX builder configuration");
         return nullptr;
-    }
-    if (tf32 == 0) {
-        config->clearFlag(nvinfer1::BuilderFlag::kTF32);
     }
     if (range_count > 0) {
         // Owned by the builder.
@@ -260,18 +256,15 @@ ktrt_context *ktrt_context_create(
     ktrt_engine *engine,
     void const *cache,
     size_t cache_size,
-    int32_t cuda_graph,
-    int32_t user_managed_memory) {
+    int32_t cuda_graph) {
     auto context = std::make_unique<ktrt_context>();
     context->config.reset(engine->engine->createRuntimeConfig());
     if (!context->config) {
         fail("failed to create a TensorRT-RTX runtime configuration");
         return nullptr;
     }
-    if (user_managed_memory != 0) {
-        context->config->setExecutionContextAllocationStrategy(
-            nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED);
-    }
+    context->config->setExecutionContextAllocationStrategy(
+        nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED);
     context->cache.reset(context->config->createRuntimeCache());
     if (!context->cache) {
         fail("failed to create a TensorRT-RTX runtime cache");
