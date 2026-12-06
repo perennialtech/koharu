@@ -59,8 +59,15 @@ impl CpuRasterizer {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let image = rasterize_frame_inner(&mut guard, frame, width, height, options)
-            .map_err(Error::backend)?;
+        let image = match rasterize_frame_inner(&mut guard, frame, width, height, options) {
+            Ok(image) => image,
+            Err(err) => {
+                if let Some(entry) = guard.as_mut() {
+                    entry.ctx.reset();
+                }
+                return Err(Error::backend(err));
+            }
+        };
         Ok(Raster { image, left, top })
     }
 }

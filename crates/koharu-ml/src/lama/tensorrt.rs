@@ -24,8 +24,8 @@ const HALO_RING_RADIUS: u8 = 6;
 
 /// Discrete crop shapes as (width, height). Pipeline tiles are at most 768 px
 /// on a side and most are wider or taller than 512, so bucketing to these four
-/// shapes keeps CUDA graph capture and runtime cache sizes bounded while cutting
-/// pixels per tile against squares alone.
+/// shapes keeps TensorRT optimization profiles and scratch sizing bounded while
+/// cutting pixels per tile against squares alone.
 const SHAPES: [(u32, u32); 4] = [(512, 512), (512, 768), (768, 512), (768, 768)];
 
 /// The smallest engine shape that holds a `width` x `height` crop.
