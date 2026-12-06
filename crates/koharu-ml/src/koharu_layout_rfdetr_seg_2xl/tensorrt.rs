@@ -36,8 +36,6 @@ pub(super) struct Network {
     spatial_features: DeviceBuffer,
     query_features: DeviceBuffer,
     selected_queries: DeviceBuffer,
-    /// Grown to the largest query count seen so far.
-    mask_logits: DeviceBuffer,
     stream: Stream,
     device: u32,
 }
@@ -79,7 +77,6 @@ impl Network {
             spatial_features: buffer(SPATIAL_FEATURES)?,
             query_features: buffer(NUM_QUERIES * HIDDEN_DIM)?,
             selected_queries: buffer(NUM_QUERIES * HIDDEN_DIM)?,
-            mask_logits: buffer(MASK_PIXELS)?,
             stream,
             device,
         })
@@ -127,10 +124,9 @@ impl Network {
             "RF-DETR's mask head takes 1 to {NUM_QUERIES} queries, got {} values",
             selected.len()
         );
-        let bytes = queries * MASK_PIXELS * F32;
-        if self.mask_logits.len() < bytes {
-            self.mask_logits = DeviceBuffer::new(self.device, bytes)?;
-        }
+        // Allocate mask_logits transiently so a dense page (up to 276 MiB at
+        // 300 queries) does not stay pinned in VRAM across subsequent stages.
+        let mask_logits = DeviceBuffer::new(self.device, queries * MASK_PIXELS * F32)?;
         self.selected_queries.upload(selected, &self.stream)?;
         let spatial_shape = [
             1,
@@ -143,12 +139,12 @@ impl Network {
             &[
                 Binding::input("spatial_features", &self.spatial_features, &spatial_shape),
                 Binding::input("query_features", &self.selected_queries, &query_shape),
-                Binding::output("mask_logits", &self.mask_logits),
+                Binding::output("mask_logits", &mask_logits),
             ],
             &self.stream,
         )?;
         let mut masks = vec![0.0; queries * MASK_PIXELS];
-        self.mask_logits.download(&mut masks, &self.stream)?;
+        mask_logits.download(&mut masks, &self.stream)?;
         Ok(masks)
     }
 }

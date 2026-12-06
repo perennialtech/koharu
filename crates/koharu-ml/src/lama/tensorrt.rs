@@ -1,40 +1,32 @@
-//! LaMa-Halo on TensorRT-RTX: one fixed-shape engine per crop shape.
+//! LaMa-Halo on TensorRT-RTX: one dynamic-shape engine covering all crop shapes.
 //!
-//! Each static shape exports `LaMaHaloGenerator` (`HaloDetectorUNet` in FP32 +
-//! BN-folded Big-LaMa FFC backbone in FP16 with FP32 constant-matrix ortho DFTs
-//! and deterministic monochrome lock on painted pixels). Pixels outside
-//! `mask ∪ detected_halo` pass through bit-identical to the input image.
+//! Exports `LaMaHaloGenerator` (`HaloDetectorUNet` in FP32 + BN-folded
+//! Big-LaMa FFC backbone in FP16 with FP32 dynamic ortho DFTs and deterministic
+//! monochrome lock on painted pixels). Pixels outside `mask ∪ detected_halo`
+//! pass through bit-identical to the input image.
 
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow};
 use image::{GrayImage, Luma, RgbImage};
 use imageproc::{distance_transform::Norm, morphology::dilate};
-use koharu_tensorrt::{Binding, DeviceBuffer, Session, Stream};
+use koharu_tensorrt::{Binding, DeviceBuffer, Session, ShapeRange, Stream};
 use rayon::prelude::*;
 
-// Exports of LaMa-Halo-18 v12_tpu_v11bb_s4khalo (the weights LaMa::load pins,
-// exported at decoupled thresholds thr_pre=0.60 / thr_comp=0.65);
-// koharu-lab/projects/manga-inpaint/scripts/export_lama_halo_trt.py produces them.
-crate::model_repository!("8q0sb/koharu-onnx" @ "3653b2e969f4238fdd1275ceb3b2d8340f1bc792" {
-    ENGINE_512X512 = "lama-halo/lama-halo-512x512.onnx",
-    ENGINE_512X768 = "lama-halo/lama-halo-512x768.onnx",
-    ENGINE_768X512 = "lama-halo/lama-halo-768x512.onnx",
-    ENGINE_768X768 = "lama-halo/lama-halo-768x768.onnx",
+// Single dynamic-shape export of LaMa-Halo-18 v12_tpu_v11bb_s4khalo (thr_pre=0.60,
+// thr_comp=0.65); koharu-lab/projects/manga-inpaint/scripts/export_lama_halo_dynamic_trt.py
+// produces it.
+crate::model_repository!("8q0sb/koharu-onnx" @ "69b11a4a9f90a8fdb0a0a0024e77ac7b6155caf6" {
+    ENGINE = "lama-halo/lama-halo-dynamic.onnx",
 });
 
 const HALO_RING_RADIUS: u8 = 6;
 
-/// Engine shapes as (width, height). Pipeline tiles are at most 768 px on a
-/// side and most are wider or taller than 512, so the two oblong shapes cut
-/// the pixels run per tile by about a seventh against squares alone.
+/// Discrete crop shapes as (width, height). Pipeline tiles are at most 768 px
+/// on a side and most are wider or taller than 512, so bucketing to these four
+/// shapes keeps CUDA graph capture and runtime cache sizes bounded while cutting
+/// pixels per tile against squares alone.
 const SHAPES: [(u32, u32); 4] = [(512, 512), (512, 768), (768, 512), (768, 768)];
-const EXPORTS: [koharu_runtime::HuggingFaceFile<'static>; 4] = [
-    ENGINE_512X512,
-    ENGINE_512X768,
-    ENGINE_768X512,
-    ENGINE_768X768,
-];
 
 /// The smallest engine shape that holds a `width` x `height` crop.
 pub(super) fn crop_size(width: u32, height: u32) -> Option<(u32, u32)> {
@@ -49,14 +41,12 @@ pub(super) struct Network {
 }
 
 struct State {
-    device: u32,
-    exports: Vec<std::path::PathBuf>,
-    stream: Stream,
-    sessions: [Option<Session>; 4],
+    session: Session,
     image: DeviceBuffer,
     mask: DeviceBuffer,
     signed_dist: DeviceBuffer,
     output: DeviceBuffer,
+    stream: Stream,
 }
 
 impl std::fmt::Debug for Network {
@@ -66,24 +56,42 @@ impl std::fmt::Debug for Network {
 }
 
 impl Network {
-    /// Resolves the shape exports and allocates shared I/O buffers; each shape
-    /// engine opens lazily with deferred weights so only one shape's weights
-    /// occupy VRAM at a time.
     pub(super) async fn load(device: u32) -> Result<Self> {
-        let mut exports = Vec::with_capacity(EXPORTS.len());
-        for export in EXPORTS {
-            exports.push(
-                export
-                    .resolve()
-                    .await
-                    .context("failed to resolve a LaMa-Halo export")?,
-            );
-        }
-        tokio_rayon::spawn(move || Self::open(device, exports)).await
+        let export = ENGINE
+            .resolve()
+            .await
+            .context("failed to resolve the dynamic LaMa-Halo export")?;
+        tokio_rayon::spawn(move || Self::open(device, &export)).await
     }
 
-    fn open(device: u32, exports: Vec<std::path::PathBuf>) -> Result<Self> {
+    fn open(device: u32, export: &std::path::Path) -> Result<Self> {
         let stream = Stream::new(device)?;
+        let session = crate::backend::tensorrt_session(
+            device,
+            export,
+            "lama-halo",
+            true,
+            &[
+                ShapeRange {
+                    name: "image",
+                    min: &[1, 3, 512, 512],
+                    opt: &[1, 3, 768, 768],
+                    max: &[1, 3, 768, 768],
+                },
+                ShapeRange {
+                    name: "mask",
+                    min: &[1, 1, 512, 512],
+                    opt: &[1, 1, 768, 768],
+                    max: &[1, 1, 768, 768],
+                },
+                ShapeRange {
+                    name: "signed_dist",
+                    min: &[1, 1, 512, 512],
+                    opt: &[1, 1, 768, 768],
+                    max: &[1, 1, 768, 768],
+                },
+            ],
+        )?;
         let max_pixels = SHAPES
             .iter()
             .map(|&(w, h)| w as usize * h as usize)
@@ -91,14 +99,12 @@ impl Network {
             .unwrap_or(0);
         Ok(Self {
             state: Mutex::new(State {
-                device,
-                exports,
-                stream,
-                sessions: [None, None, None, None],
+                session,
                 image: DeviceBuffer::new(device, max_pixels * 3 * 4)?,
                 mask: DeviceBuffer::new(device, max_pixels * 4)?,
                 signed_dist: DeviceBuffer::new(device, max_pixels * 4)?,
                 output: DeviceBuffer::new(device, max_pixels * 3 * 4)?,
+                stream,
             }),
         })
     }
@@ -111,24 +117,10 @@ impl Network {
         let Some((engine_width, engine_height)) = crop_size(width, height) else {
             return self.forward_resized(image, mask);
         };
-        let shape_index = SHAPES
-            .iter()
-            .position(|&shape| shape == (engine_width, engine_height))
-            .expect("every shape has an index");
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow!("LaMa-Halo TensorRT state lock is poisoned"))?;
-        if state.sessions[shape_index].is_none() {
-            let session = crate::backend::tensorrt_session(
-                state.device,
-                &state.exports[shape_index],
-                "lama-halo",
-                true,
-                &[],
-            )?;
-            state.sessions[shape_index] = Some(session);
-        }
         let (side_x, side_y) = (engine_width as usize, engine_height as usize);
         let plane = side_x * side_y;
 
@@ -169,17 +161,13 @@ impl Network {
         let signed_dist = super::processor::signed_distance(&binary, side_x, side_y);
 
         let State {
-            stream,
-            sessions,
+            session,
             image: image_buf,
             mask: mask_buf,
             signed_dist: signed_dist_buf,
             output: output_buf,
-            ..
+            stream,
         } = &mut *state;
-        let session = sessions[shape_index]
-            .as_mut()
-            .expect("shape session opened above");
 
         image_buf.upload(&planes, stream)?;
         mask_buf.upload(&binary, stream)?;

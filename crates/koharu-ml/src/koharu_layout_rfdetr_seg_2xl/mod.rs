@@ -37,10 +37,11 @@ crate::model_repository!("mayocream/koharu-layout-highres" @ "68077eb09401a46e54
 // ONNX export of the checkpoint above (model.safetensors); the repository holds
 // the export scripts. TENSORRT_NETWORK is NETWORK with standard ONNX Attention
 // nodes in place of ONNX Runtime's MultiHeadAttention.
-crate::model_repository!("8q0sb/koharu-onnx" @ "86d109e3410b5d7d528e845eb966512e58bb17bd" {
+crate::model_repository!("8q0sb/koharu-onnx" @ "69b11a4a9f90a8fdb0a0a0024e77ac7b6155caf6" {
     NETWORK = "koharu-layout-highres/koharu-layout-highres.onnx",
     TENSORRT_NETWORK = "koharu-layout-highres/koharu-layout-highres-tensorrt.onnx",
     MASK_HEAD = "koharu-layout-highres/koharu-layout-highres-mask-head.onnx",
+    TENSORRT_MASK_HEAD = "koharu-layout-highres/koharu-layout-highres-mask-head-fp16.onnx",
 });
 
 #[derive(Debug)]
@@ -55,10 +56,6 @@ impl KoharuLayoutRFDetrSeg2XL {
             .resolve()
             .await
             .context("failed to resolve KoharuLayout RF-DETR inference config")?;
-        let mask_head = MASK_HEAD
-            .resolve()
-            .await
-            .context("failed to resolve KoharuLayout RF-DETR mask head")?;
         let config = KoharuLayoutRFDetrSeg2XLConfig::from_file(&config_path)?;
         let processor = KoharuLayoutRFDetrImageProcessor::new(&config)?;
         // TensorRT-RTX runs on Turing and newer, in processes that initialized it.
@@ -66,19 +63,16 @@ impl KoharuLayoutRFDetrSeg2XL {
             && device.compute_capability() >= 75
             && crate::initialized(crate::Feature::TensorRt)
         {
-            let network = TENSORRT_NETWORK
-                .resolve()
-                .await
-                .context("failed to resolve KoharuLayout RF-DETR TensorRT network")?;
+            let (network, mask_head) =
+                tokio::try_join!(TENSORRT_NETWORK.resolve(), TENSORRT_MASK_HEAD.resolve())
+                    .context("failed to resolve KoharuLayout RF-DETR TensorRT models")?;
             let index = u32::try_from(device.index)?;
             tokio_rayon::spawn(move || Model::load_tensorrt(index, &network, &mask_head))
                 .await
                 .context("failed to load KoharuLayout RF-DETR on TensorRT-RTX")?
         } else {
-            let network = NETWORK
-                .resolve()
-                .await
-                .context("failed to resolve KoharuLayout RF-DETR network")?;
+            let (network, mask_head) = tokio::try_join!(NETWORK.resolve(), MASK_HEAD.resolve())
+                .context("failed to resolve KoharuLayout RF-DETR models")?;
             tokio_rayon::spawn(move || Model::load(&device, &network, &mask_head))
                 .await
                 .context("failed to load KoharuLayout RF-DETR")?
