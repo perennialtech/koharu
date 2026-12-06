@@ -20,7 +20,7 @@ use koharu_tensorrt_sys as sys;
 pub use self::{
     cuda::{DeviceBuffer, Element, Stream},
     engine::{DataType, ShapeRange, TensorInfo},
-    session::{Binding, Session},
+    session::{Binding, Session, release_scratch},
 };
 
 /// Resolves the loaded libraries and initializes TensorRT-RTX. Later calls

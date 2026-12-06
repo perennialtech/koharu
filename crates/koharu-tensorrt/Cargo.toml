@@ -16,5 +16,6 @@ publish = true
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 koharu-tensorrt-sys = { workspace = true }
+memmap2 = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }

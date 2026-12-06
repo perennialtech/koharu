@@ -110,7 +110,11 @@ void ktrt_blob_free(ktrt_blob *blob) {
     delete blob;
 }
 
-ktrt_blob *ktrt_build_onnx(char const *path, ktrt_shape_range const *ranges, int32_t range_count) {
+ktrt_blob *ktrt_build_onnx(
+    char const *path,
+    ktrt_shape_range const *ranges,
+    int32_t range_count,
+    int32_t tf32) {
     if (!initialized()) {
         return nullptr;
     }
@@ -148,6 +152,9 @@ ktrt_blob *ktrt_build_onnx(char const *path, ktrt_shape_range const *ranges, int
         fail("failed to create a TensorRT-RTX builder configuration");
         return nullptr;
     }
+    if (tf32 == 0) {
+        config->clearFlag(nvinfer1::BuilderFlag::kTF32);
+    }
     if (range_count > 0) {
         // Owned by the builder.
         nvinfer1::IOptimizationProfile *profile = builder->createOptimizationProfile();
@@ -176,7 +183,7 @@ ktrt_blob *ktrt_build_onnx(char const *path, ktrt_shape_range const *ranges, int
     return new ktrt_blob{std::move(memory)};
 }
 
-ktrt_runtime *ktrt_runtime_create(void) {
+ktrt_runtime *ktrt_runtime_create(int32_t deferred_weights) {
     if (!initialized()) {
         return nullptr;
     }
@@ -185,6 +192,9 @@ ktrt_runtime *ktrt_runtime_create(void) {
     if (!runtime) {
         fail("failed to create a TensorRT-RTX runtime");
         return nullptr;
+    }
+    if (deferred_weights != 0) {
+        runtime->setDeferredWeightsLoading(true);
     }
     return new ktrt_runtime{std::move(runtime)};
 }
@@ -206,6 +216,20 @@ ktrt_engine *ktrt_engine_deserialize(ktrt_runtime *runtime, void const *data, si
 
 void ktrt_engine_free(ktrt_engine *engine) {
     delete engine;
+}
+
+int32_t ktrt_engine_are_weights_loaded(ktrt_engine const *engine) {
+    return engine->engine->areWeightsLoaded() ? 1 : 0;
+}
+
+int32_t ktrt_engine_load_weights(ktrt_engine *engine, void const *data, size_t size) {
+    last_error.clear();
+    return engine->engine->loadWeights(data, static_cast<int64_t>(size)) ? 0 : 1;
+}
+
+int32_t ktrt_engine_unload_weights(ktrt_engine *engine) {
+    last_error.clear();
+    return engine->engine->unloadWeights() ? 0 : 1;
 }
 
 int32_t ktrt_engine_io_count(ktrt_engine const *engine) {
@@ -249,12 +273,21 @@ int64_t ktrt_engine_device_memory(ktrt_engine const *engine) {
     return engine->engine->getDeviceMemorySizeV2();
 }
 
-ktrt_context *ktrt_context_create(ktrt_engine *engine, void const *cache, size_t cache_size, int32_t cuda_graph) {
+ktrt_context *ktrt_context_create(
+    ktrt_engine *engine,
+    void const *cache,
+    size_t cache_size,
+    int32_t cuda_graph,
+    int32_t user_managed_memory) {
     auto context = std::make_unique<ktrt_context>();
     context->config.reset(engine->engine->createRuntimeConfig());
     if (!context->config) {
         fail("failed to create a TensorRT-RTX runtime configuration");
         return nullptr;
+    }
+    if (user_managed_memory != 0) {
+        context->config->setExecutionContextAllocationStrategy(
+            nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED);
     }
     context->cache.reset(context->config->createRuntimeCache());
     if (!context->cache) {
@@ -289,6 +322,10 @@ void ktrt_context_free(ktrt_context *context) {
         context->cache.reset();
     }
     delete context;
+}
+
+void ktrt_context_set_device_memory(ktrt_context *context, void *memory, int64_t size) {
+    context->context->setDeviceMemoryV2(memory, size);
 }
 
 ktrt_blob *ktrt_context_runtime_cache(ktrt_context const *context) {

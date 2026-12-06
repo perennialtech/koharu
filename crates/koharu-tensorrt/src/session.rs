@@ -6,12 +6,14 @@ use std::{
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
+    ptr,
     sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use memmap2::Mmap;
 
 use crate::{
     DeviceBuffer, ShapeRange, Stream, TensorInfo, cuda,
@@ -51,12 +53,38 @@ impl<'a> Binding<'a> {
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const CACHE_SAVE_WINDOW: Duration = Duration::from_secs(30);
 
+/// Shared per-device activation scratch buffer for all user-managed contexts.
+struct SharedScratch {
+    buffer: Option<DeviceBuffer>,
+}
+
+static SCRATCH: LazyLock<Mutex<HashMap<u32, Arc<Mutex<SharedScratch>>>>> =
+    LazyLock::new(Default::default);
+
+fn device_scratch(device: u32) -> Arc<Mutex<SharedScratch>> {
+    let mut map = SCRATCH.lock().unwrap_or_else(|error| error.into_inner());
+    Arc::clone(
+        map.entry(device)
+            .or_insert_with(|| Arc::new(Mutex::new(SharedScratch { buffer: None }))),
+    )
+}
+
+/// Releases the shared activation scratch buffer on `device`, returning its
+/// VRAM to the CUDA driver until the next inference run reallocates it.
+pub fn release_scratch(device: u32) {
+    let scratch = device_scratch(device);
+    let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+    guard.buffer = None;
+}
+
 /// `Drop` stops the saver, so the context is no longer shared, and field
 /// order then drops the context before the engine.
 pub struct Session {
     saver: Option<Saver>,
     live: Arc<Mutex<Live>>,
     engine: Engine,
+    /// Memory-mapped serialized engine kept for deferred weight loading.
+    deferred_plan: Option<Mmap>,
     names: Vec<CString>,
     device: u32,
     /// Input shapes run so far; `None` for an engine without dynamic inputs,
@@ -67,6 +95,8 @@ pub struct Session {
 /// The context and its runtime cache's bookkeeping, shared with the saver.
 struct Live {
     context: ExecutionContext,
+    /// Last `(device_ptr, byte_len)` bound via `setDeviceMemoryV2`.
+    bound_memory: Option<(usize, i64)>,
     cache_path: PathBuf,
     /// The runtime cache as last written.
     saved: Vec<u8>,
@@ -96,7 +126,36 @@ impl Session {
         cache_dir: &Path,
         device: u32,
         cuda_graph: bool,
+        tf32: bool,
         ranges: &[ShapeRange<'_>],
+    ) -> Result<Self> {
+        Self::open_inner(onnx, cache_dir, device, cuda_graph, tf32, ranges, false)
+    }
+
+    /// Opens `onnx` with deferred weight loading: deserializes the engine and
+    /// creates its execution context without uploading weights to the GPU.
+    /// Call [`Self::load_weights`] / [`Self::unload_weights`] (or let
+    /// [`Self::run`] load them on demand) to cycle GPU weight residency.
+    #[tracing::instrument(level = "info", skip_all, fields(model = %onnx.display()))]
+    pub fn open_deferred(
+        onnx: &Path,
+        cache_dir: &Path,
+        device: u32,
+        cuda_graph: bool,
+        tf32: bool,
+        ranges: &[ShapeRange<'_>],
+    ) -> Result<Self> {
+        Self::open_inner(onnx, cache_dir, device, cuda_graph, tf32, ranges, true)
+    }
+
+    fn open_inner(
+        onnx: &Path,
+        cache_dir: &Path,
+        device: u32,
+        cuda_graph: bool,
+        tf32: bool,
+        ranges: &[ShapeRange<'_>],
+        deferred_weights: bool,
     ) -> Result<Self> {
         crate::cudart()?;
         cuda::set_device(device)?;
@@ -107,10 +166,16 @@ impl Session {
             onnx.file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("model"),
-            content_hash(onnx, ranges)?,
+            content_hash(onnx, ranges, tf32)?,
             crate::version()?
         );
-        let engine = load_engine(onnx, ranges, &cache_dir.join(format!("{key}.engine")))?;
+        let (engine, plan) = load_engine(
+            onnx,
+            ranges,
+            tf32,
+            &cache_dir.join(format!("{key}.engine")),
+            deferred_weights,
+        )?;
 
         let (major, minor) = cuda::compute_capability(device)?;
         let cache_path = cache_dir.join(format!(
@@ -123,10 +188,12 @@ impl Session {
             Err(error) => return Err(error).context("failed to read the runtime cache"),
         };
         let started = Instant::now();
-        let context = ExecutionContext::new(&engine, &cached, cuda_graph)?;
+        let context = ExecutionContext::new(&engine, &cached, cuda_graph, true)?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
             cached = !cached.is_empty(),
+            deferred_weights,
+            device_memory_bytes = engine.device_memory(),
             "created TensorRT-RTX execution context"
         );
         // Kernels for fixed shapes are compiled with the context; save them
@@ -137,6 +204,7 @@ impl Session {
         }
         let live = Live {
             context,
+            bound_memory: None,
             cache_path,
             saved: compiled,
             last_new_shape: None,
@@ -156,6 +224,7 @@ impl Session {
             saver: None,
             live: Arc::new(Mutex::new(live)),
             engine,
+            deferred_plan: deferred_weights.then_some(plan),
             names,
             device,
             shapes: dynamic.then(HashSet::new),
@@ -171,11 +240,85 @@ impl Session {
         self.engine.device_memory()
     }
 
+    /// Whether the engine's weights are currently resident on the GPU.
+    pub fn are_weights_loaded(&self) -> bool {
+        self.engine.are_weights_loaded()
+    }
+
+    /// Uploads weights from the memory-mapped engine plan onto the GPU for a
+    /// deferred-loading session. No-op when weights are already loaded.
+    pub fn load_weights(&mut self) -> Result<()> {
+        let Some(plan) = self.deferred_plan.as_ref() else {
+            return Ok(());
+        };
+        if self.engine.are_weights_loaded() {
+            return Ok(());
+        }
+        cuda::set_device(self.device)?;
+        let started = Instant::now();
+        // Hold the live context lock while refreshing engine weight bindings.
+        let mut live = lock(&self.live)?;
+        self.engine.load_weights(plan)?;
+        live.bound_memory = None;
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_secs_f64() * 1e3,
+            plan_bytes = plan.len(),
+            "loaded deferred TensorRT-RTX weights"
+        );
+        Ok(())
+    }
+
+    /// Frees the GPU weights of a deferred-loading session while keeping its
+    /// compiled execution context valid in place. No-op if already unloaded.
+    pub fn unload_weights(&mut self) -> Result<()> {
+        if self.deferred_plan.is_none() || !self.engine.are_weights_loaded() {
+            return Ok(());
+        }
+        cuda::set_device(self.device)?;
+        let mut live = lock(&self.live)?;
+        self.engine.unload_weights()?;
+        live.bound_memory = None;
+        Ok(())
+    }
+
     /// Runs the model on `stream` and returns once the outputs are written.
     /// Every engine tensor must be bound exactly once.
     pub fn run(&mut self, bindings: &[Binding<'_>], stream: &Stream) -> Result<()> {
         cuda::set_device(self.device)?;
+        if self.deferred_plan.is_some() && !self.engine.are_weights_loaded() {
+            self.load_weights()?;
+        }
+        let needed = usize::try_from(self.engine.device_memory().max(0))?;
+        let scratch_arc = device_scratch(self.device);
+        let mut scratch = scratch_arc
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (memory_ptr, memory_size) = if needed == 0 {
+            (ptr::null_mut(), 0)
+        } else {
+            if scratch
+                .buffer
+                .as_ref()
+                .is_none_or(|buffer| buffer.len() < needed)
+            {
+                // Drop the smaller buffer first so peak VRAM never holds both.
+                scratch.buffer = None;
+                scratch.buffer = Some(DeviceBuffer::new(self.device, needed)?);
+            }
+            let buffer = scratch.buffer.as_ref().expect("scratch buffer allocated");
+            (buffer.raw(), i64::try_from(buffer.len())?)
+        };
+
         let mut live = lock(&self.live)?;
+        let binding_key = (memory_ptr as usize, memory_size);
+        if live.bound_memory != Some(binding_key) {
+            // SAFETY: `scratch` lock keeps `memory_ptr` live and exclusive to
+            // this context until `stream.synchronize()` returns below.
+            unsafe {
+                live.context.set_device_memory(memory_ptr, memory_size);
+            }
+            live.bound_memory = Some(binding_key);
+        }
         let context = &mut live.context;
         let mut bound = vec![None; self.names.len()];
         for binding in bindings {
@@ -343,10 +486,24 @@ impl Drop for Session {
     }
 }
 
-fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], path: &Path) -> Result<Engine> {
-    if let Ok(bytes) = fs::read(path) {
-        match Engine::deserialize(&bytes) {
-            Ok(engine) => return Ok(engine),
+fn map_file(path: &Path) -> Result<Mmap> {
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    // SAFETY: cached engine files are content-addressed and published
+    // atomically by `write_atomic`, never mutated in place.
+    unsafe { Mmap::map(&file) }.with_context(|| format!("failed to map {}", path.display()))
+}
+
+fn load_engine(
+    onnx: &Path,
+    ranges: &[ShapeRange<'_>],
+    tf32: bool,
+    path: &Path,
+    deferred_weights: bool,
+) -> Result<(Engine, Mmap)> {
+    if let Ok(plan) = map_file(path) {
+        match Engine::deserialize(&plan, deferred_weights) {
+            Ok(engine) => return Ok((engine, plan)),
             // The engine's weights did not fit; rebuilding cannot help, and
             // the caller may free memory and retry.
             Err(error) if out_of_memory(&error) => return Err(error),
@@ -354,14 +511,17 @@ fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], path: &Path) -> Result<En
         }
     }
     let started = Instant::now();
-    let bytes = engine::build(onnx, ranges)?;
+    let bytes = engine::build(onnx, ranges, tf32)?;
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis(),
         bytes = bytes.len(),
         "built TensorRT-RTX engine"
     );
     write_atomic(path, &bytes)?;
-    Engine::deserialize(&bytes)
+    drop(bytes);
+    let plan = map_file(path)?;
+    let engine = Engine::deserialize(&plan, deferred_weights)?;
+    Ok((engine, plan))
 }
 
 /// A file's digest, or `None` when it does not exist. Digests are kept by
@@ -396,7 +556,7 @@ fn out_of_memory(error: &anyhow::Error) -> bool {
     message.contains("outofmemory") || message.contains("out of memory")
 }
 
-fn content_hash(path: &Path, ranges: &[ShapeRange<'_>]) -> Result<String> {
+fn content_hash(path: &Path, ranges: &[ShapeRange<'_>], tf32: bool) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let graph = file_digest(path)?.with_context(|| format!("{} does not exist", path.display()))?;
     hasher.update(graph.as_bytes());
@@ -415,6 +575,9 @@ fn content_hash(path: &Path, ranges: &[ShapeRange<'_>]) -> Result<String> {
                 hasher.update(&extent.to_le_bytes());
             }
         }
+    }
+    if !tf32 {
+        hasher.update(b"no-tf32");
     }
     Ok(hasher.finalize().to_hex()[..16].to_owned())
 }

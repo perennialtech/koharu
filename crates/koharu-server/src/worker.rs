@@ -57,12 +57,11 @@ async fn run(arguments: &Arguments) -> Result<()> {
         .context("worker stdin is not a socket")?
         .into_split();
     let (pipeline_config, provider_config) = arguments.configs()?;
-    let features = [
-        koharu_ml::Feature::Torch,
-        koharu_ml::Feature::Llama,
-        koharu_ml::Feature::OnnxRuntime,
-        koharu_ml::Feature::TensorRt,
-    ];
+    let probe = koharu_ml::device(false);
+    let mut features = vec![koharu_ml::Feature::Torch, koharu_ml::Feature::TensorRt];
+    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 75 {
+        features.push(koharu_ml::Feature::OnnxRuntime);
+    }
     koharu_ml::init(&features)
         .await
         .context("cannot initialize model runtimes")?;

@@ -49,13 +49,10 @@ pub(super) struct Network {
 }
 
 struct State {
+    device: u32,
+    exports: Vec<std::path::PathBuf>,
     stream: Stream,
-    engines: Vec<Engine>,
-}
-
-struct Engine {
-    shape: (u32, u32),
-    session: Session,
+    sessions: [Option<Session>; 4],
     image: DeviceBuffer,
     mask: DeviceBuffer,
     signed_dist: DeviceBuffer,
@@ -69,7 +66,9 @@ impl std::fmt::Debug for Network {
 }
 
 impl Network {
-    /// Opens one engine per shape, building it on first use.
+    /// Resolves the shape exports and allocates shared I/O buffers; each shape
+    /// engine opens lazily with deferred weights so only one shape's weights
+    /// occupy VRAM at a time.
     pub(super) async fn load(device: u32) -> Result<Self> {
         let mut exports = Vec::with_capacity(EXPORTS.len());
         for export in EXPORTS {
@@ -80,30 +79,27 @@ impl Network {
                     .context("failed to resolve a LaMa-Halo export")?,
             );
         }
-        tokio_rayon::spawn(move || Self::open(device, &exports)).await
+        tokio_rayon::spawn(move || Self::open(device, exports)).await
     }
 
-    fn open(device: u32, exports: &[std::path::PathBuf]) -> Result<Self> {
+    fn open(device: u32, exports: Vec<std::path::PathBuf>) -> Result<Self> {
         let stream = Stream::new(device)?;
-        let engines = SHAPES
+        let max_pixels = SHAPES
             .iter()
-            .zip(exports)
-            .map(|(&(width, height), onnx)| {
-                let session =
-                    crate::backend::tensorrt_session(device, onnx, "lama-halo", true, &[])?;
-                let pixels = width as usize * height as usize;
-                Ok(Engine {
-                    shape: (width, height),
-                    session,
-                    image: DeviceBuffer::new(device, pixels * 3 * 4)?,
-                    mask: DeviceBuffer::new(device, pixels * 4)?,
-                    signed_dist: DeviceBuffer::new(device, pixels * 4)?,
-                    output: DeviceBuffer::new(device, pixels * 3 * 4)?,
-                })
-            })
-            .collect::<Result<_>>()?;
+            .map(|&(w, h)| w as usize * h as usize)
+            .max()
+            .unwrap_or(0);
         Ok(Self {
-            state: Mutex::new(State { stream, engines }),
+            state: Mutex::new(State {
+                device,
+                exports,
+                stream,
+                sessions: [None, None, None, None],
+                image: DeviceBuffer::new(device, max_pixels * 3 * 4)?,
+                mask: DeviceBuffer::new(device, max_pixels * 4)?,
+                signed_dist: DeviceBuffer::new(device, max_pixels * 4)?,
+                output: DeviceBuffer::new(device, max_pixels * 3 * 4)?,
+            }),
         })
     }
 
@@ -115,15 +111,24 @@ impl Network {
         let Some((engine_width, engine_height)) = crop_size(width, height) else {
             return self.forward_resized(image, mask);
         };
+        let shape_index = SHAPES
+            .iter()
+            .position(|&shape| shape == (engine_width, engine_height))
+            .expect("every shape has an index");
         let mut state = self
             .state
             .lock()
             .map_err(|_| anyhow!("LaMa-Halo TensorRT state lock is poisoned"))?;
-        let State { stream, engines } = &mut *state;
-        let engine = engines
-            .iter_mut()
-            .find(|engine| engine.shape == (engine_width, engine_height))
-            .expect("every shape has an engine");
+        if state.sessions[shape_index].is_none() {
+            let session = crate::backend::tensorrt_session(
+                state.device,
+                &state.exports[shape_index],
+                "lama-halo",
+                true,
+                &[],
+            )?;
+            state.sessions[shape_index] = Some(session);
+        }
         let (side_x, side_y) = (engine_width as usize, engine_height as usize);
         let plane = side_x * side_y;
 
@@ -163,21 +168,34 @@ impl Network {
             });
         let signed_dist = super::processor::signed_distance(&binary, side_x, side_y);
 
-        engine.image.upload(&planes, stream)?;
-        engine.mask.upload(&binary, stream)?;
-        engine.signed_dist.upload(&signed_dist, stream)?;
+        let State {
+            stream,
+            sessions,
+            image: image_buf,
+            mask: mask_buf,
+            signed_dist: signed_dist_buf,
+            output: output_buf,
+            ..
+        } = &mut *state;
+        let session = sessions[shape_index]
+            .as_mut()
+            .expect("shape session opened above");
+
+        image_buf.upload(&planes, stream)?;
+        mask_buf.upload(&binary, stream)?;
+        signed_dist_buf.upload(&signed_dist, stream)?;
         let image_shape = [1, 3, i64::from(engine_height), i64::from(engine_width)];
         let mask_shape = [1, 1, i64::from(engine_height), i64::from(engine_width)];
-        engine.session.run(
+        session.run(
             &[
-                Binding::input("image", &engine.image, &image_shape),
-                Binding::input("mask", &engine.mask, &mask_shape),
-                Binding::input("signed_dist", &engine.signed_dist, &mask_shape),
-                Binding::output("output", &engine.output),
+                Binding::input("image", image_buf, &image_shape),
+                Binding::input("mask", mask_buf, &mask_shape),
+                Binding::input("signed_dist", signed_dist_buf, &mask_shape),
+                Binding::output("output", output_buf),
             ],
             stream,
         )?;
-        engine.output.download(&mut planes, stream)?;
+        output_buf.download(&mut planes, stream)?;
 
         // Round so untouched pixels outside `mask ∪ detected_halo` round-trip
         // bit-identically with the input RGB bytes.

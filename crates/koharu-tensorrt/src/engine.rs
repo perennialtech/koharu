@@ -71,7 +71,7 @@ pub struct ShapeRange<'a> {
 /// Serializes `onnx` into an engine. TensorRT-RTX builds without a GPU and
 /// takes precision from the graph's types. Each dynamic input needs one of
 /// `ranges`.
-pub(crate) fn build(onnx: &Path, ranges: &[ShapeRange<'_>]) -> Result<Vec<u8>> {
+pub(crate) fn build(onnx: &Path, ranges: &[ShapeRange<'_>], tf32: bool) -> Result<Vec<u8>> {
     crate::cudart()?;
     let path = CString::new(onnx.to_str().context("ONNX path is not UTF-8")?)?;
     let names = ranges
@@ -98,7 +98,12 @@ pub(crate) fn build(onnx: &Path, ranges: &[ShapeRange<'_>]) -> Result<Vec<u8>> {
     // SAFETY: the shim is initialized; `path`, `names` and the extents `raw`
     // points into outlive the call.
     let blob = Blob(unsafe {
-        sys::ktrt_build_onnx(path.as_ptr(), raw.as_ptr(), i32::try_from(raw.len())?)
+        sys::ktrt_build_onnx(
+            path.as_ptr(),
+            raw.as_ptr(),
+            i32::try_from(raw.len())?,
+            i32::from(tf32),
+        )
     });
     if blob.0.is_null() {
         return Err(crate::shim_error(&format!(
@@ -143,10 +148,10 @@ pub(crate) struct Engine {
 unsafe impl Send for Engine {}
 
 impl Engine {
-    pub(crate) fn deserialize(data: &[u8]) -> Result<Self> {
+    pub(crate) fn deserialize(data: &[u8], deferred_weights: bool) -> Result<Self> {
         crate::cudart()?;
         // SAFETY: the shim is initialized.
-        let runtime = unsafe { sys::ktrt_runtime_create() };
+        let runtime = unsafe { sys::ktrt_runtime_create(i32::from(deferred_weights)) };
         if runtime.is_null() {
             return Err(crate::shim_error("failed to create a TensorRT-RTX runtime"));
         }
@@ -167,6 +172,28 @@ impl Engine {
         };
         engine.tensors = engine.read_tensors()?;
         Ok(engine)
+    }
+
+    pub(crate) fn are_weights_loaded(&self) -> bool {
+        // SAFETY: the engine is live.
+        unsafe { sys::ktrt_engine_are_weights_loaded(self.raw) != 0 }
+    }
+
+    pub(crate) fn load_weights(&mut self, data: &[u8]) -> Result<()> {
+        // SAFETY: the engine is live and `data` is the serialized plan blob
+        // it was deserialized from.
+        crate::check(
+            unsafe { sys::ktrt_engine_load_weights(self.raw, data.as_ptr().cast(), data.len()) },
+            "failed to load TensorRT-RTX engine weights",
+        )
+    }
+
+    pub(crate) fn unload_weights(&mut self) -> Result<()> {
+        // SAFETY: the engine is live and no inference is in flight on its contexts.
+        crate::check(
+            unsafe { sys::ktrt_engine_unload_weights(self.raw) },
+            "failed to unload TensorRT-RTX engine weights",
+        )
     }
 
     fn read_tensors(&self) -> Result<Vec<TensorInfo>> {
@@ -225,7 +252,12 @@ pub(crate) struct ExecutionContext {
 unsafe impl Send for ExecutionContext {}
 
 impl ExecutionContext {
-    pub(crate) fn new(engine: &Engine, cache: &[u8], cuda_graph: bool) -> Result<Self> {
+    pub(crate) fn new(
+        engine: &Engine,
+        cache: &[u8],
+        cuda_graph: bool,
+        user_managed_memory: bool,
+    ) -> Result<Self> {
         // SAFETY: the engine is live and `cache` is a live slice.
         let raw = unsafe {
             sys::ktrt_context_create(
@@ -237,6 +269,7 @@ impl ExecutionContext {
                 },
                 cache.len(),
                 i32::from(cuda_graph),
+                i32::from(user_managed_memory),
             )
         };
         if raw.is_null() {
@@ -245,6 +278,15 @@ impl ExecutionContext {
             ));
         }
         Ok(Self { raw })
+    }
+
+    /// # Safety
+    ///
+    /// `memory` must be CUDA-aligned device memory of at least `size` bytes
+    /// (or null when `size == 0`), staying live and exclusive to this context
+    /// across any enqueued inference until stream synchronization completes.
+    pub(crate) unsafe fn set_device_memory(&mut self, memory: *mut std::ffi::c_void, size: i64) {
+        unsafe { sys::ktrt_context_set_device_memory(self.raw, memory, size) };
     }
 
     pub(crate) fn runtime_cache(&self) -> Result<Vec<u8>> {
