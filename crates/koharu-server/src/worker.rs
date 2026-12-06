@@ -16,7 +16,7 @@ use koharu_pipeline::{
     Committer, Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus,
     Scope, StageOutput, StopToken,
 };
-use koharu_rasterizer::{RasterOptions, Rasterizer};
+use koharu_rasterizer::{CpuRasterizer, RasterOptions};
 use koharu_renderer::Renderer;
 use koharu_scene::{AssetInput, AssetMetadata, AssetRole, At, PageDraft, Session};
 use tokio::sync::mpsc;
@@ -72,7 +72,7 @@ async fn run(arguments: &Arguments) -> Result<()> {
             koharu_ml::device(false),
         )?,
         renderer: Renderer::new()?,
-        rasterizer: Arc::new(Rasterizer::new()?),
+        rasterizer: CpuRasterizer::new(),
     };
 
     // Replies come from the pipeline's progress callback as well as this
@@ -132,7 +132,7 @@ async fn run(arguments: &Arguments) -> Result<()> {
 struct Worker {
     pipeline: Pipeline,
     renderer: Renderer,
-    rasterizer: Arc<Rasterizer>,
+    rasterizer: CpuRasterizer,
 }
 
 impl Worker {
@@ -209,7 +209,7 @@ impl Worker {
             return Ok(None);
         }
         let frame = frame.raster_frame()?;
-        let rasterizer = self.rasterizer.clone();
+        let rasterizer = self.rasterizer;
         tokio::task::spawn_blocking(move || {
             let raster = rasterizer.rasterize(&frame, RasterOptions::default())?;
             Ok(Some(Bytes::from(raster.encode_png()?)))

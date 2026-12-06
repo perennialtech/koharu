@@ -69,7 +69,7 @@ impl RasterOptions {
         }
     }
 
-    fn surface(self, width: u32, height: u32) -> AnyResult<Surface> {
+    pub(crate) fn surface(self, width: u32, height: u32) -> AnyResult<Surface> {
         checked_surface(width, height)?;
         let scale = self.supersampling_factor.clamp(1, MAX_SUPERSAMPLING_FACTOR);
         let size = |length: u32| {
@@ -89,12 +89,12 @@ impl RasterOptions {
 
 /// Output size and the render surface that is downsampled to it.
 #[derive(Clone, Copy)]
-struct Surface {
-    scale: u32,
-    width: u32,
-    height: u32,
-    raster_width: u32,
-    raster_height: u32,
+pub(crate) struct Surface {
+    pub(crate) scale: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) raster_width: u32,
+    pub(crate) raster_height: u32,
 }
 
 impl Default for RasterOptions {
@@ -647,7 +647,7 @@ impl RenderTarget {
     }
 }
 
-fn finish_raster(
+pub(crate) fn finish_raster(
     pixels: Vec<u8>,
     surface: Surface,
     filter: DownsampleFilter,

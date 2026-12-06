@@ -135,8 +135,16 @@ struct LayerData {
     kind: LayerKind,
     placement: Affine,
     scene: Arc<Scene>,
+    #[cfg(feature = "native")]
+    prepared_vector: Option<Arc<PreparedVector>>,
     image: Option<RasterImage>,
     element_frame: Option<PreparedElementFrame>,
+}
+
+#[cfg(feature = "native")]
+pub(crate) struct PreparedVector {
+    pub(crate) scene: PreparedScene,
+    pub(crate) fonts: HashMap<ResourceId, Blob<u8>>,
 }
 
 impl std::fmt::Debug for Layer {
@@ -185,6 +193,11 @@ impl Layer {
     #[must_use]
     pub fn raster_image(&self) -> Option<&RasterImage> {
         self.0.image.as_ref()
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn prepared_vector(&self) -> Option<&PreparedVector> {
+        self.0.prepared_vector.as_deref()
     }
 
     #[must_use]
@@ -357,6 +370,8 @@ fn compile_frame(
     );
     for prepared in frame.layers {
         let placement = Affine::new(prepared.placement);
+        #[cfg(feature = "native")]
+        let mut prepared_vector = None;
         let (scene, image) = match &prepared.content {
             PreparedContent::Raster(raster) => {
                 let Some(PreparedResource::EncodedRaster { width, height, .. }) =
@@ -429,10 +444,23 @@ fn compile_frame(
                 if visible.is_finite() {
                     clip = clip.union(visible);
                 }
-                (
-                    compile_scene(prepared_scene, clip, resources, &mut font_blobs)?,
-                    None,
-                )
+                let scene = compile_scene(prepared_scene, clip, resources, &mut font_blobs)?;
+                #[cfg(feature = "native")]
+                {
+                    let mut layer_fonts = HashMap::new();
+                    for command in &prepared_scene.commands {
+                        if let PreparedSceneCommand::GlyphRun(run) = command
+                            && let Some(blob) = font_blobs.get(&run.font)
+                        {
+                            layer_fonts.entry(run.font).or_insert_with(|| blob.clone());
+                        }
+                    }
+                    prepared_vector = Some(Arc::new(PreparedVector {
+                        scene: prepared_scene.clone(),
+                        fonts: layer_fonts,
+                    }));
+                }
+                (scene, None)
             }
         };
         let layer = Layer(Arc::new(LayerData {
@@ -444,6 +472,8 @@ fn compile_frame(
             kind: prepared.kind,
             placement,
             scene: Arc::new(scene),
+            #[cfg(feature = "native")]
+            prepared_vector,
             image,
             element_frame: prepared.element_frame,
         }));
@@ -581,7 +611,7 @@ impl PreparedGlyphRun {
     }
 }
 
-fn compile_path(prepared: &PreparedPath) -> BezPath {
+pub(crate) fn compile_path(prepared: &PreparedPath) -> BezPath {
     let mut path = BezPath::new();
     for element in &prepared.elements {
         match *element {
