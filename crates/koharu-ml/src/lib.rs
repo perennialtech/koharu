@@ -108,6 +108,17 @@ pub fn llama_backend() -> Option<&'static LlamaBackend> {
     LLAMA.get()
 }
 
+/// Releases the shared TensorRT-RTX activation scratch buffer on `device`, if
+/// TensorRT-RTX was initialized on a CUDA device.
+pub fn release_scratch(device: &Device) {
+    if device.backend == Backend::Cuda
+        && initialized(Feature::TensorRt)
+        && let Ok(index) = u32::try_from(device.index)
+    {
+        koharu_tensorrt::release_scratch(index);
+    }
+}
+
 macro_rules! model_repository {
     ($repository:literal @ $revision:literal { $($name:ident = $filename:literal),+ $(,)? }) => {
         $(

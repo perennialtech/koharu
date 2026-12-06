@@ -19,6 +19,7 @@ native = [
     "dep:image",
     "dep:parking_lot",
     "dep:pollster",
+    "dep:vello_cpu",
 ]
 
 [dependencies]
@@ -32,3 +33,4 @@ postcard = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 thiserror = { workspace = true }
 vello = { workspace = true }
+vello_cpu = { workspace = true, optional = true }

@@ -6,9 +6,9 @@ use std::{
 };
 
 use koharu_rasterizer::{
-    Bounds, Frame, LayerId, LayerKind, Point, PreparedContent, PreparedFrame, PreparedFrameBundle,
-    PreparedFrameManifest, PreparedGlyph, PreparedGlyphRun, PreparedLayer, PreparedRaster,
-    PreparedRasterTile, PreparedResource, PreparedResourceStore, PreparedScene,
+    Bounds, CpuRasterizer, Frame, LayerId, LayerKind, Point, PreparedContent, PreparedFrame,
+    PreparedFrameBundle, PreparedFrameManifest, PreparedGlyph, PreparedGlyphRun, PreparedLayer,
+    PreparedRaster, PreparedRasterTile, PreparedResource, PreparedResourceStore, PreparedScene,
     PreparedSceneCommand, Presentation, RasterOptions, Rasterizer, Revision,
 };
 use vello::Scene;
@@ -20,6 +20,24 @@ use vello::Scene;
 fn rasterizer() -> &'static Rasterizer {
     static RASTERIZER: LazyLock<Rasterizer> = LazyLock::new(|| Rasterizer::new().unwrap());
     &RASTERIZER
+}
+
+fn cpu_rasterizer() -> &'static CpuRasterizer {
+    static CPU: LazyLock<CpuRasterizer> = LazyLock::new(CpuRasterizer::new);
+    &CPU
+}
+
+fn rasterize_both(frame: &Frame) -> [image::RgbaImage; 2] {
+    [
+        rasterizer()
+            .rasterize(frame, RasterOptions::default())
+            .unwrap()
+            .image,
+        cpu_rasterizer()
+            .rasterize(frame, RasterOptions::default())
+            .unwrap()
+            .image,
+    ]
 }
 
 #[test]
@@ -129,15 +147,13 @@ fn linear_filtering_does_not_add_borders_to_any_raster_layer() {
     ]))
     .unwrap();
 
-    let raster = rasterizer()
-        .rasterize(&frame, RasterOptions::default())
-        .unwrap();
-
-    let edge = raster.image.get_pixel(1, 0).0;
-    assert_eq!(edge[0], u8::MAX);
-    assert!((126..=129).contains(&edge[1]));
-    assert!((126..=129).contains(&edge[2]));
-    assert_eq!(edge[3], u8::MAX);
+    for image in rasterize_both(&frame) {
+        let edge = image.get_pixel(1, 0).0;
+        assert_eq!(edge[0], u8::MAX);
+        assert!((126..=129).contains(&edge[1]));
+        assert!((126..=129).contains(&edge[2]));
+        assert_eq!(edge[3], u8::MAX);
+    }
 }
 
 #[test]
@@ -355,25 +371,23 @@ fn vector_layer_edges_blend_partially_over_raster_layers() {
     }
     .into_frame_with_raster_sources(&HashMap::from([(source, Arc::from(&blue[..]))]))
     .unwrap();
-    let image = rasterizer()
-        .rasterize(&frame, RasterOptions::default())
-        .unwrap()
-        .image;
-    let mut partial = 0;
-    for pixel in image.pixels() {
-        let [red, green, blue, alpha] = pixel.0;
-        assert_eq!(alpha, 255);
-        assert!(blue >= 254, "white over blue keeps a full blue channel");
-        // Straight-alpha white over blue: red and green both equal the coverage.
-        assert!(red.abs_diff(green) <= 1);
-        if (16..=239).contains(&red) {
-            partial += 1;
+    for image in rasterize_both(&frame) {
+        let mut partial = 0;
+        for pixel in image.pixels() {
+            let [red, green, blue, alpha] = pixel.0;
+            assert_eq!(alpha, 255);
+            assert!(blue >= 254, "white over blue keeps a full blue channel");
+            // Straight-alpha white over blue: red and green both equal the coverage.
+            assert!(red.abs_diff(green) <= 1);
+            if (16..=239).contains(&red) {
+                partial += 1;
+            }
         }
+        assert!(
+            partial > 60,
+            "the disc edge must antialias against the raster layer below: {partial} partial pixels"
+        );
     }
-    assert!(
-        partial > 60,
-        "the disc edge must antialias against the raster layer below: {partial} partial pixels"
-    );
 }
 
 #[test]
@@ -419,21 +433,19 @@ fn native_readback_preserves_straight_alpha_for_transparent_layers() {
     }
     .into_frame_with_raster_sources(&HashMap::from([(source, Arc::from(pixels))]))
     .unwrap();
-    let image = rasterizer()
-        .rasterize(&frame, RasterOptions::default())
-        .unwrap()
-        .image;
-    for ((x, y), expected) in [
-        ((8, 8), [200u8, 100, 50, 128]),
-        ((40, 8), [80, 160, 240, 128]),
-        ((0, 0), [0, 0, 0, 0]),
-    ] {
-        let actual = image.get_pixel(x, y).0;
-        for channel in 0..4 {
-            assert!(
-                actual[channel].abs_diff(expected[channel]) <= 1,
-                "straight RGBA at ({x}, {y}): {actual:?} != {expected:?}"
-            );
+    for image in rasterize_both(&frame) {
+        for ((x, y), expected) in [
+            ((8, 8), [200u8, 100, 50, 128]),
+            ((40, 8), [80, 160, 240, 128]),
+            ((0, 0), [0, 0, 0, 0]),
+        ] {
+            let actual = image.get_pixel(x, y).0;
+            for channel in 0..4 {
+                assert!(
+                    actual[channel].abs_diff(expected[channel]) <= 1,
+                    "straight RGBA at ({x}, {y}): {actual:?} != {expected:?}"
+                );
+            }
         }
     }
 }
@@ -583,37 +595,38 @@ fn emboldening_a_mixed_run_preserves_colr_and_bitmap_pixels() {
                 ],
             },
         );
-        rasterizer()
-            .rasterize(&frame, RasterOptions::default())
-            .unwrap()
-            .image
+        rasterize_both(&frame)
     };
 
     for alpha in [128, 255] {
-        let fill = render(0.0, alpha, 36.0);
-        let bold = render(2.0, alpha, 36.0);
-        let mut outline_grew = false;
-        let mut colr_visible = false;
-        let mut bitmap_visible = false;
-        for (x, y, pixel) in fill.enumerate_pixels() {
-            let emboldened = bold.get_pixel(x, y);
-            if x < 32 {
-                outline_grew |= emboldened[3] > pixel[3];
-            } else {
-                assert_eq!(emboldened, pixel, "color glyph changed at ({x}, {y})");
-                colr_visible |= *pixel == image::Rgba([255, 0, 0, 128]);
-                bitmap_visible |= *pixel == image::Rgba([0, 0, 255, 128]);
+        for (fill, bold) in render(0.0, alpha, 36.0)
+            .into_iter()
+            .zip(render(2.0, alpha, 36.0))
+        {
+            let mut outline_grew = false;
+            let mut colr_visible = false;
+            let mut bitmap_visible = false;
+            for (x, y, pixel) in fill.enumerate_pixels() {
+                let emboldened = bold.get_pixel(x, y);
+                if x < 32 {
+                    outline_grew |= emboldened[3] > pixel[3];
+                } else {
+                    assert_eq!(emboldened, pixel, "color glyph changed at ({x}, {y})");
+                    colr_visible |= *pixel == image::Rgba([255, 0, 0, 128]);
+                    bitmap_visible |= *pixel == image::Rgba([0, 0, 255, 128]);
+                }
             }
+            assert!(outline_grew);
+            assert!(colr_visible);
+            assert!(bitmap_visible);
+            assert_eq!(fill.get_pixel(24, 38).0, [0; 4]);
+            assert_eq!(bold.get_pixel(24, 38).0, [0, 0, 0, alpha]);
         }
-        assert!(outline_grew);
-        assert!(colr_visible);
-        assert!(bitmap_visible);
-        assert_eq!(fill.get_pixel(24, 38).0, [0; 4]);
-        assert_eq!(bold.get_pixel(24, 38).0, [0, 0, 0, alpha]);
     }
 
     // At this pixel only the stroke covers the background. The later COLR
     // glyph composites its half-opaque red over the opaque black stroke.
-    let overlap = render(2.0, 255, 8.0);
-    assert_eq!(overlap.get_pixel(24, 38).0, [128, 0, 0, 255]);
+    for overlap in render(2.0, 255, 8.0) {
+        assert_eq!(overlap.get_pixel(24, 38).0, [128, 0, 0, 255]);
+    }
 }

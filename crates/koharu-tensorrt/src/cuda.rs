@@ -166,6 +166,13 @@ impl DeviceBuffer {
         Ok(Self { raw, len })
     }
 
+    /// Allocates a buffer on `device` and uploads `data` to it on `stream`.
+    pub fn from_slice<T: Element>(device: u32, data: &[T], stream: &Stream) -> Result<Self> {
+        let mut buffer = Self::new(device, std::mem::size_of_val(data))?;
+        buffer.upload(data, stream)?;
+        Ok(buffer)
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

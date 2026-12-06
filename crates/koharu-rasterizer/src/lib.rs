@@ -1,6 +1,8 @@
 //! Portable prepared frames and shared Vello/WGPU composition.
 
 mod compositor;
+#[cfg(feature = "native")]
+mod cpu;
 mod error;
 mod frame;
 #[cfg(feature = "native")]
@@ -10,6 +12,8 @@ mod prepared;
 pub use compositor::{
     CompositionCommand, DEFAULT_RASTER_CACHE_BUDGET_BYTES, GpuCompositor, RasterDraw,
 };
+#[cfg(feature = "native")]
+pub use cpu::CpuRasterizer;
 pub use error::{Error, Result};
 pub use frame::{Frame, Layer, RasterImage, RasterTile};
 #[cfg(feature = "native")]

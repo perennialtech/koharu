@@ -99,6 +99,11 @@ unsafe extern "C" {
         cuda_graph: i32,
     ) -> *mut ktrt_context;
     pub fn ktrt_context_free(context: *mut ktrt_context);
+    pub fn ktrt_context_set_device_memory(
+        context: *mut ktrt_context,
+        memory: *mut c_void,
+        size: i64,
+    );
     pub fn ktrt_context_runtime_cache(context: *const ktrt_context) -> *mut ktrt_blob;
     pub fn ktrt_context_set_input_shape(
         context: *mut ktrt_context,

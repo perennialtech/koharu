@@ -6,12 +6,14 @@ use std::{
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
+    ptr,
     sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use memmap2::Mmap;
 
 use crate::{
     DeviceBuffer, ShapeRange, Stream, TensorInfo, cuda,
@@ -51,6 +53,41 @@ impl<'a> Binding<'a> {
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const CACHE_SAVE_WINDOW: Duration = Duration::from_secs(30);
 
+/// Shared per-device activation scratch buffer for all user-managed contexts.
+struct SharedScratch {
+    buffer: Option<DeviceBuffer>,
+    /// Monotonic counter incremented on every allocation or release so
+    /// `Live::bound_memory` never aliases a freed-and-reused device address.
+    generation: u64,
+    /// Number of live [`Session`]s on this device; when it drops to zero, the
+    /// scratch buffer is freed automatically.
+    sessions: usize,
+}
+
+static SCRATCH: LazyLock<Mutex<HashMap<u32, Arc<Mutex<SharedScratch>>>>> =
+    LazyLock::new(Default::default);
+
+fn device_scratch(device: u32) -> Arc<Mutex<SharedScratch>> {
+    let mut map = SCRATCH.lock().unwrap_or_else(|error| error.into_inner());
+    Arc::clone(map.entry(device).or_insert_with(|| {
+        Arc::new(Mutex::new(SharedScratch {
+            buffer: None,
+            generation: 0,
+            sessions: 0,
+        }))
+    }))
+}
+
+/// Releases the shared activation scratch buffer on `device`, returning its
+/// VRAM to the CUDA driver until the next inference run reallocates it.
+pub fn release_scratch(device: u32) {
+    let scratch = device_scratch(device);
+    let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.buffer.take().is_some() {
+        guard.generation = guard.generation.wrapping_add(1);
+    }
+}
+
 /// `Drop` stops the saver, so the context is no longer shared, and field
 /// order then drops the context before the engine.
 pub struct Session {
@@ -67,6 +104,9 @@ pub struct Session {
 /// The context and its runtime cache's bookkeeping, shared with the saver.
 struct Live {
     context: ExecutionContext,
+    /// Last `(scratch_generation, device_ptr, byte_len)` bound via
+    /// `setDeviceMemoryV2`.
+    bound_memory: Option<(u64, usize, i64)>,
     cache_path: PathBuf,
     /// The runtime cache as last written.
     saved: Vec<u8>,
@@ -127,6 +167,7 @@ impl Session {
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
             cached = !cached.is_empty(),
+            device_memory_bytes = engine.device_memory(),
             "created TensorRT-RTX execution context"
         );
         // Kernels for fixed shapes are compiled with the context; save them
@@ -137,6 +178,7 @@ impl Session {
         }
         let live = Live {
             context,
+            bound_memory: None,
             cache_path,
             saved: compiled,
             last_new_shape: None,
@@ -152,6 +194,11 @@ impl Session {
             .tensors()
             .iter()
             .any(|tensor| tensor.input && tensor.shape.iter().any(|extent| *extent < 0));
+        {
+            let scratch = device_scratch(device);
+            let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+            guard.sessions += 1;
+        }
         Ok(Self {
             saver: None,
             live: Arc::new(Mutex::new(live)),
@@ -166,16 +213,46 @@ impl Session {
         self.engine.tensors()
     }
 
-    /// Activation memory the engine needs per context, in bytes.
-    pub fn device_memory(&self) -> i64 {
-        self.engine.device_memory()
-    }
-
     /// Runs the model on `stream` and returns once the outputs are written.
     /// Every engine tensor must be bound exactly once.
     pub fn run(&mut self, bindings: &[Binding<'_>], stream: &Stream) -> Result<()> {
         cuda::set_device(self.device)?;
+        let needed = usize::try_from(self.engine.device_memory().max(0))?;
+        let scratch_arc = device_scratch(self.device);
+        let mut scratch = scratch_arc
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (memory_gen, memory_ptr, memory_size) = if needed == 0 {
+            (scratch.generation, ptr::null_mut(), 0)
+        } else {
+            if scratch
+                .buffer
+                .as_ref()
+                .is_none_or(|buffer| buffer.len() < needed)
+            {
+                // Drop the smaller buffer first so peak VRAM never holds both.
+                scratch.buffer = None;
+                scratch.generation = scratch.generation.wrapping_add(1);
+                scratch.buffer = Some(DeviceBuffer::new(self.device, needed)?);
+            }
+            let buffer = scratch.buffer.as_ref().expect("scratch buffer allocated");
+            (
+                scratch.generation,
+                buffer.raw(),
+                i64::try_from(buffer.len())?,
+            )
+        };
+
         let mut live = lock(&self.live)?;
+        let binding_key = (memory_gen, memory_ptr as usize, memory_size);
+        if live.bound_memory != Some(binding_key) {
+            // SAFETY: `scratch` lock keeps `memory_ptr` live and exclusive to
+            // this context until `stream.synchronize()` returns below.
+            unsafe {
+                live.context.set_device_memory(memory_ptr, memory_size);
+            }
+            live.bound_memory = Some(binding_key);
+        }
         let context = &mut live.context;
         let mut bound = vec![None; self.names.len()];
         for binding in bindings {
@@ -242,6 +319,7 @@ impl Session {
         let enqueued = unsafe { context.enqueue(stream.raw()) };
         // A failed enqueue may still have submitted work on the stream.
         let synchronized = stream.synchronize();
+        drop(scratch);
         enqueued?;
         synchronized?;
 
@@ -340,12 +418,26 @@ impl Drop for Session {
         {
             live.save();
         }
+        let scratch = device_scratch(self.device);
+        let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+        guard.sessions = guard.sessions.saturating_sub(1);
+        if guard.sessions == 0 && guard.buffer.take().is_some() {
+            guard.generation = guard.generation.wrapping_add(1);
+        }
     }
 }
 
+fn map_file(path: &Path) -> Result<Mmap> {
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    // SAFETY: cached engine files are content-addressed and published
+    // atomically by `write_atomic`, never mutated in place.
+    unsafe { Mmap::map(&file) }.with_context(|| format!("failed to map {}", path.display()))
+}
+
 fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], path: &Path) -> Result<Engine> {
-    if let Ok(bytes) = fs::read(path) {
-        match Engine::deserialize(&bytes) {
+    if let Ok(plan) = map_file(path) {
+        match Engine::deserialize(&plan) {
             Ok(engine) => return Ok(engine),
             // The engine's weights did not fit; rebuilding cannot help, and
             // the caller may free memory and retry.
@@ -361,7 +453,9 @@ fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], path: &Path) -> Result<En
         "built TensorRT-RTX engine"
     );
     write_atomic(path, &bytes)?;
-    Engine::deserialize(&bytes)
+    drop(bytes);
+    let plan = map_file(path)?;
+    Engine::deserialize(&plan)
 }
 
 /// A file's digest, or `None` when it does not exist. Digests are kept by

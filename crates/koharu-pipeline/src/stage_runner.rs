@@ -149,6 +149,17 @@ impl StageRunner {
             })
     }
 
+    pub(crate) fn unload_all(&self) -> bool {
+        let mut unloaded = false;
+        for stage in Stage::ALL {
+            if self.stages.unload(stage) {
+                unloaded = true;
+            }
+        }
+        self.accelerator.release_scratch();
+        unloaded
+    }
+
     fn stage_error(&self, stage: Stage, model: &str, failure: AttemptFailure) -> PipelineError {
         self.stages.unload(stage);
         let message = match failure.kind {

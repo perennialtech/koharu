@@ -30,7 +30,7 @@ enum Network {
         model: Box<Model>,
         processor: InpaintModel,
     },
-    TensorRt(tensorrt::Network),
+    TensorRt(Box<tensorrt::Network>),
 }
 
 impl LaMa {
@@ -43,7 +43,7 @@ impl LaMa {
                 .await
                 .context("failed to load LaMa-Halo on TensorRT-RTX")?;
             return Ok(Self {
-                network: Network::TensorRt(network),
+                network: Network::TensorRt(Box::new(network)),
             });
         }
         let device: Device = device.try_into_device()?;

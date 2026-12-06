@@ -39,8 +39,8 @@ pub(super) struct Output {
     /// Normalized `cx, cy, w, h`, `[NUM_QUERIES, 4]`.
     pub pred_boxes: Vec<f32>,
     /// Backbone level-0 features, `[1, HIDDEN_DIM, SPATIAL_RESOLUTION, SPATIAL_RESOLUTION]`,
-    /// in device memory on CUDA. TensorRT keeps them in its own device buffer
-    /// until the next `forward` instead.
+    /// in device memory on CUDA for ONNX Runtime. TensorRT keeps them in host memory
+    /// on the session until the next `forward` instead.
     spatial_features: Option<Tensor<f32>>,
     /// Final decoder layer query features, `[NUM_QUERIES, HIDDEN_DIM]`.
     query_features: Vec<f32>,

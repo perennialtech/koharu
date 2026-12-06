@@ -135,8 +135,16 @@ struct LayerData {
     kind: LayerKind,
     placement: Affine,
     scene: Arc<Scene>,
+    #[cfg(feature = "native")]
+    prepared_vector: Option<Arc<PreparedVector>>,
     image: Option<RasterImage>,
     element_frame: Option<PreparedElementFrame>,
+}
+
+#[cfg(feature = "native")]
+pub(crate) struct PreparedVector {
+    pub(crate) scene: PreparedScene,
+    pub(crate) fonts: HashMap<ResourceId, Blob<u8>>,
 }
 
 impl std::fmt::Debug for Layer {
@@ -185,6 +193,11 @@ impl Layer {
     #[must_use]
     pub fn raster_image(&self) -> Option<&RasterImage> {
         self.0.image.as_ref()
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn prepared_vector(&self) -> Option<&PreparedVector> {
+        self.0.prepared_vector.as_deref()
     }
 
     #[must_use]
@@ -357,6 +370,8 @@ fn compile_frame(
     );
     for prepared in frame.layers {
         let placement = Affine::new(prepared.placement);
+        #[cfg(feature = "native")]
+        let mut prepared_vector = None;
         let (scene, image) = match &prepared.content {
             PreparedContent::Raster(raster) => {
                 let Some(PreparedResource::EncodedRaster { width, height, .. }) =
@@ -429,10 +444,23 @@ fn compile_frame(
                 if visible.is_finite() {
                     clip = clip.union(visible);
                 }
-                (
-                    compile_scene(prepared_scene, clip, resources, &mut font_blobs)?,
-                    None,
-                )
+                let scene = compile_scene(prepared_scene, clip, resources, &mut font_blobs)?;
+                #[cfg(feature = "native")]
+                {
+                    let mut layer_fonts = HashMap::new();
+                    for command in &prepared_scene.commands {
+                        if let PreparedSceneCommand::GlyphRun(run) = command
+                            && let Some(blob) = font_blobs.get(&run.font)
+                        {
+                            layer_fonts.entry(run.font).or_insert_with(|| blob.clone());
+                        }
+                    }
+                    prepared_vector = Some(Arc::new(PreparedVector {
+                        scene: prepared_scene.clone(),
+                        fonts: layer_fonts,
+                    }));
+                }
+                (scene, None)
             }
         };
         let layer = Layer(Arc::new(LayerData {
@@ -444,6 +472,8 @@ fn compile_frame(
             kind: prepared.kind,
             placement,
             scene: Arc::new(scene),
+            #[cfg(feature = "native")]
+            prepared_vector,
             image,
             element_frame: prepared.element_frame,
         }));
@@ -505,39 +535,35 @@ fn compile_scene(
 }
 
 impl PreparedGlyphRun {
-    fn paint(&self, scene: &mut Scene, font: &FontData, clip: Rect) {
-        let color = rgba(self.color);
-        let fill = |scene: &mut Scene, glyphs: &[PreparedGlyph]| {
-            if !glyphs.is_empty() {
-                self.draw_glyphs(scene, font, color).draw(
-                    Fill::NonZero,
-                    glyphs.iter().map(|glyph| Glyph {
-                        id: glyph.id,
-                        x: glyph.x,
-                        y: glyph.y,
-                    }),
-                );
-            }
-        };
+    /// Splits `self.glyphs` into plain fill spans (`None`) and emboldened
+    /// outline spans (`Some(stroke)`), matching Vello's outline-vs-color split.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn for_each_span(
+        &self,
+        font: &FontData,
+        mut on_span: impl FnMut(&[PreparedGlyph], Option<&Stroke>),
+    ) {
         // A round stroke has one radius, so use the larger extent for an anisotropic packet.
         let radius = self.embolden[0].max(self.embolden[1]);
         if radius == 0.0 {
-            fill(scene, &self.glyphs);
+            on_span(&self.glyphs, None);
+            return;
+        }
+        let mut filled = Scene::new();
+        self.draw_glyphs(&mut filled, font, rgba(self.color)).draw(
+            Fill::NonZero,
+            self.glyphs.iter().map(|glyph| Glyph {
+                id: glyph.id,
+                x: glyph.x,
+                y: glyph.y,
+            }),
+        );
+        let resources = &filled.encoding().resources;
+        if resources.glyphs.is_empty() {
+            on_span(&self.glyphs, None);
             return;
         }
         let stroke = Stroke::new(2.0 * f64::from(radius)).with_join(Join::Round);
-        let alpha = color.components[3];
-        let opaque = color.with_alpha(1.0);
-
-        // Vello retains contiguous outlines as glyph runs and expands COLR and
-        // bitmap glyphs into paths and images for this font and strike size.
-        let mut filled = Scene::new();
-        fill(&mut filled, &self.glyphs);
-        let resources = &filled.encoding().resources;
-        if resources.glyphs.is_empty() {
-            scene.append(&filled, None);
-            return;
-        }
         let mut remaining = self.glyphs.as_slice();
         for run in &resources.glyph_runs {
             let outlines = &resources.glyphs[run.glyphs.clone()];
@@ -546,22 +572,46 @@ impl PreparedGlyphRun {
                 .take_while(|g| g.id != outlines[0].id)
                 .count();
             let (colors, rest) = remaining.split_at(color_count);
-            fill(scene, colors);
-            remaining = &rest[outlines.len()..];
-
-            // Paint alpha applies once to the union of the outline fill and stroke.
-            if alpha < 1.0 {
-                scene.push_layer(Fill::NonZero, Mix::Normal, alpha, Affine::IDENTITY, &clip);
+            let (outline_slice, tail) = rest.split_at(outlines.len());
+            remaining = tail;
+            if !colors.is_empty() {
+                on_span(colors, None);
             }
-            self.draw_glyphs(scene, font, opaque)
-                .draw(Fill::NonZero, outlines.iter().copied());
-            self.draw_glyphs(scene, font, opaque)
-                .draw(&stroke, outlines.iter().copied());
-            if alpha < 1.0 {
-                scene.pop_layer();
-            }
+            on_span(outline_slice, Some(&stroke));
         }
-        fill(scene, remaining);
+        if !remaining.is_empty() {
+            on_span(remaining, None);
+        }
+    }
+
+    fn paint(&self, scene: &mut Scene, font: &FontData, clip: Rect) {
+        let color = rgba(self.color);
+        let alpha = color.components[3];
+        let opaque = color.with_alpha(1.0);
+        self.for_each_span(font, |glyphs, stroke| {
+            let iter = || {
+                glyphs.iter().map(|glyph| Glyph {
+                    id: glyph.id,
+                    x: glyph.x,
+                    y: glyph.y,
+                })
+            };
+            if let Some(stroke) = stroke {
+                // Paint alpha applies once to the union of the outline fill and stroke.
+                if alpha < 1.0 {
+                    scene.push_layer(Fill::NonZero, Mix::Normal, alpha, Affine::IDENTITY, &clip);
+                }
+                self.draw_glyphs(scene, font, opaque)
+                    .draw(Fill::NonZero, iter());
+                self.draw_glyphs(scene, font, opaque).draw(stroke, iter());
+                if alpha < 1.0 {
+                    scene.pop_layer();
+                }
+            } else if !glyphs.is_empty() {
+                self.draw_glyphs(scene, font, color)
+                    .draw(Fill::NonZero, iter());
+            }
+        });
     }
 
     fn draw_glyphs<'a>(
@@ -581,7 +631,7 @@ impl PreparedGlyphRun {
     }
 }
 
-fn compile_path(prepared: &PreparedPath) -> BezPath {
+pub(crate) fn compile_path(prepared: &PreparedPath) -> BezPath {
     let mut path = BezPath::new();
     for element in &prepared.elements {
         match *element {

@@ -72,6 +72,13 @@ impl Pipeline {
         self.resources.subscribe()
     }
 
+    /// Unloads all cached stage models and releases shared TensorRT scratch
+    /// memory once no pipeline execution is in flight.
+    pub async fn unload_models(&self) -> bool {
+        let _execution = self.execution.lock().await;
+        self.current.load().unload_all()
+    }
+
     #[tracing::instrument(skip_all)]
     pub async fn execute(
         &self,

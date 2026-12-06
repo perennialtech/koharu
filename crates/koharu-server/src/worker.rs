@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -16,7 +17,7 @@ use koharu_pipeline::{
     Committer, Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus,
     Scope, StageOutput, StopToken,
 };
-use koharu_rasterizer::{RasterOptions, Rasterizer};
+use koharu_rasterizer::{CpuRasterizer, RasterOptions};
 use koharu_renderer::Renderer;
 use koharu_scene::{AssetInput, AssetMetadata, AssetRole, At, PageDraft, Session};
 use tokio::sync::mpsc;
@@ -57,23 +58,26 @@ async fn run(arguments: &Arguments) -> Result<()> {
         .context("worker stdin is not a socket")?
         .into_split();
     let (pipeline_config, provider_config) = arguments.configs()?;
-    let features = [
-        koharu_ml::Feature::Torch,
-        koharu_ml::Feature::Llama,
-        koharu_ml::Feature::OnnxRuntime,
-        koharu_ml::Feature::TensorRt,
-    ];
+    let probe = koharu_ml::device(false);
+    let mut features = vec![koharu_ml::Feature::TensorRt];
+    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 80 {
+        features.push(koharu_ml::Feature::Torch);
+    }
+    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 75 {
+        features.push(koharu_ml::Feature::OnnxRuntime);
+    }
     koharu_ml::init(&features)
         .await
         .context("cannot initialize model runtimes")?;
+    let device = koharu_ml::device(false);
     let worker = Worker {
         pipeline: Pipeline::from_config(
             Config::memory(pipeline_config),
             Config::memory(provider_config),
-            koharu_ml::device(false),
+            device.clone(),
         )?,
         renderer: Renderer::new()?,
-        rasterizer: Arc::new(Rasterizer::new()?),
+        rasterizer: CpuRasterizer::new(),
     };
 
     // Replies come from the pipeline's progress callback as well as this
@@ -109,8 +113,31 @@ async fn run(arguments: &Arguments) -> Result<()> {
         }
     });
 
+    // Unload resident GPU weights after this long with no requests; active
+    // bursts keep every model warm while idle workers release VRAM.
+    const IDLE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
     let _ = replies.send((Reply::Ready, Bytes::new()));
-    while let Some((input, stop)) = queue.recv().await {
+    let mut models_loaded = false;
+    loop {
+        let next = if models_loaded {
+            match tokio::time::timeout(IDLE_UNLOAD_TIMEOUT, queue.recv()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    if worker.pipeline.unload_models().await {
+                        tracing::info!("unloaded idle models to reclaim GPU memory");
+                    }
+                    models_loaded = false;
+                    continue;
+                }
+            }
+        } else {
+            queue.recv().await
+        };
+        let Some((input, stop)) = next else {
+            break;
+        };
+        models_loaded = true;
         let reply = match worker.translate(input, &stop, &replies).await {
             Ok(Some(png)) => (Reply::Translated, png),
             Ok(None) => (Reply::Stopped, Bytes::new()),
@@ -126,6 +153,9 @@ async fn run(arguments: &Arguments) -> Result<()> {
             }
         };
         let _ = replies.send(reply);
+        if queue.is_empty() {
+            koharu_ml::release_scratch(&device);
+        }
     }
     Ok(())
 }
@@ -133,7 +163,7 @@ async fn run(arguments: &Arguments) -> Result<()> {
 struct Worker {
     pipeline: Pipeline,
     renderer: Renderer,
-    rasterizer: Arc<Rasterizer>,
+    rasterizer: CpuRasterizer,
 }
 
 impl Worker {

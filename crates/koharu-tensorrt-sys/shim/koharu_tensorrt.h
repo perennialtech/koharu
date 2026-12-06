@@ -83,10 +83,12 @@ int64_t ktrt_engine_device_memory(const ktrt_engine *engine);
 
 /* Creates an execution context, compiling kernels for the current device.
  * `cache` may hold a serialized runtime cache from an earlier process, which
- * skips the compilation for kernels it already holds. The engine must
+ * skips the compilation for kernels it already holds. Activation memory is
+ * supplied by the caller via `ktrt_context_set_device_memory`. The engine must
  * outlive the context. */
 ktrt_context *ktrt_context_create(ktrt_engine *engine, const void *cache, size_t cache_size, int32_t cuda_graph);
 void ktrt_context_free(ktrt_context *context);
+void ktrt_context_set_device_memory(ktrt_context *context, void *memory, int64_t size);
 /* The runtime cache with every kernel compiled so far. */
 ktrt_blob *ktrt_context_runtime_cache(const ktrt_context *context);
 int32_t ktrt_context_set_input_shape(ktrt_context *context, const char *name, const int64_t *dims, int32_t rank);

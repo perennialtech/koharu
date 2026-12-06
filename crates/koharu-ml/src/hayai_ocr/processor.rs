@@ -11,10 +11,10 @@ use std::{collections::HashMap, path::Path};
 use anyhow::{Context, Result, ensure};
 use fast_image_resize::{FilterType, ResizeAlg};
 use image::{DynamicImage, RgbImage};
-use koharu_torch::{Device, Kind, Tensor};
+use koharu_torch::{Device, Tensor};
 use serde::Deserialize;
 
-use super::config::siglip2;
+use super::config::{decoder, siglip2};
 
 /// Pillow's bilinear filter, as convolution.
 const RESIZE: ResizeAlg = ResizeAlg::Convolution(FilterType::Bilinear);
@@ -28,7 +28,16 @@ pub(super) struct ImageProcessor {
     device: Device,
 }
 
-/// One preprocessed crop in NaFlex layout.
+/// One preprocessed crop in NaFlex layout on the host.
+#[derive(Debug)]
+pub(super) struct HostImageInput {
+    /// Patchified pixels `(patches * channels * patch_size^2)` in `[-1, 1]`.
+    pub(super) pixel_values: Vec<f32>,
+    /// Patch-grid dimensions of the image `(height_patches, width_patches)`.
+    pub(super) spatial_shape: [i64; 2],
+}
+
+/// One preprocessed crop in NaFlex layout on a LibTorch device.
 #[derive(Debug)]
 pub(super) struct ImageInput {
     /// Patchified pixels `(patches, channels * patch_size^2)`; generation
@@ -38,65 +47,81 @@ pub(super) struct ImageInput {
     pub(super) spatial_shape: [i64; 2],
 }
 
+pub(super) fn preprocess_host(image: &DynamicImage) -> Result<HostImageInput> {
+    if image.width() == 0 || image.height() == 0 {
+        anyhow::bail!("cannot recognize an empty image");
+    }
+
+    let patch_size = siglip2::PATCH_SIZE;
+    let (height, width) = (i64::from(image.height()), i64::from(image.width()));
+    let (height, width) = target_size(height, width, budget(height, width));
+    let patch_height = height / patch_size;
+    let patch_width = width / patch_size;
+    let (height, width) = (height as u32, width as u32);
+
+    // Upstream resizes with Pillow's bilinear filter; `fast_image_resize`
+    // uses the same triangle convolution but can differ at coefficient
+    // rounding.
+    let image = image.to_rgb8();
+    let image = if image.width() == width && image.height() == height {
+        image
+    } else {
+        // Match Pillow's horizontal pass and intermediate u8 rounding.
+        let options = fast_image_resize::ResizeOptions::new()
+            .resize_alg(RESIZE)
+            .use_alpha(false);
+        let mut horizontal = RgbImage::new(width, image.height());
+        let mut resized = RgbImage::new(width, height);
+        crate::resize_image::<fast_image_resize::pixels::U8x3>(&image, &mut horizontal, &options)?;
+        crate::resize_image::<fast_image_resize::pixels::U8x3>(
+            &horizontal,
+            &mut resized,
+            &options,
+        )?;
+        resized
+    };
+
+    // (height, width, channels) -> (patches, patch_size^2 * channels) with
+    // patch order (patch row, patch column, pixel row, pixel column), then
+    // [0, 255] to [-1, 1].
+    let patch = patch_size as usize;
+    let ph = patch_height as usize;
+    let pw = patch_width as usize;
+    let raw = image.as_raw();
+    let row_stride = width as usize * 3;
+    let scale = 2.0f32 / 255.0f32;
+    let mut pixel_values = Vec::with_capacity(ph * pw * patch * patch * 3);
+    for py in 0..ph {
+        for px in 0..pw {
+            for dy in 0..patch {
+                let offset = (py * patch + dy) * row_stride + px * patch * 3;
+                for &byte in &raw[offset..offset + patch * 3] {
+                    pixel_values.push(f32::from(byte) * scale - 1.0);
+                }
+            }
+        }
+    }
+
+    Ok(HostImageInput {
+        pixel_values,
+        spatial_shape: [patch_height, patch_width],
+    })
+}
+
 impl ImageProcessor {
     pub(super) fn new(device: Device) -> Self {
         Self { device }
     }
 
     pub(super) fn preprocess(&self, image: &DynamicImage) -> Result<ImageInput> {
-        if image.width() == 0 || image.height() == 0 {
-            anyhow::bail!("cannot recognize an empty image");
-        }
-
-        let patch_size = siglip2::PATCH_SIZE;
-        let (height, width) = (i64::from(image.height()), i64::from(image.width()));
-        let (height, width) = target_size(height, width, budget(height, width));
-        let patch_height = height / patch_size;
-        let patch_width = width / patch_size;
-        let (height, width) = (height as u32, width as u32);
-
-        // Upstream resizes with Pillow's bilinear filter; `fast_image_resize`
-        // uses the same triangle convolution but can differ at coefficient
-        // rounding.
-        let image = image.to_rgb8();
-        let image = if image.width() == width && image.height() == height {
-            image
-        } else {
-            // Match Pillow's horizontal pass and intermediate u8 rounding.
-            let options = fast_image_resize::ResizeOptions::new()
-                .resize_alg(RESIZE)
-                .use_alpha(false);
-            let mut horizontal = RgbImage::new(width, image.height());
-            let mut resized = RgbImage::new(width, height);
-            crate::resize_image::<fast_image_resize::pixels::U8x3>(
-                &image,
-                &mut horizontal,
-                &options,
-            )?;
-            crate::resize_image::<fast_image_resize::pixels::U8x3>(
-                &horizontal,
-                &mut resized,
-                &options,
-            )?;
-            resized
-        };
-
-        // (height, width, channels) -> (patches, patch_size^2 * channels) with
-        // patch order (patch row, patch column, pixel row, pixel column), then
-        // [0, 255] to [-1, 1].
-        let patch = patch_size;
-        let pixel_values = Tensor::f_from_slice(image.as_raw())?
-            .f_to_device(self.device)?
-            .f_reshape([patch_height, patch, patch_width, patch, 3])?
-            .f_permute([0, 2, 1, 3, 4])?
-            .f_reshape([patch_height * patch_width, -1])?
-            .f_to_kind(Kind::Float)?
-            .f_mul_scalar(2.0 / 255.0)?
-            .f_sub_scalar(1.0)?;
-
+        let host = preprocess_host(image)?;
+        let patches = host.spatial_shape[0] * host.spatial_shape[1];
+        let pixel_values = Tensor::f_from_slice(&host.pixel_values)?
+            .f_view([patches, -1])?
+            .f_to_device(self.device)?;
         Ok(ImageInput {
             pixel_values,
-            spatial_shape: [patch_height, patch_width],
+            spatial_shape: host.spatial_shape,
         })
     }
 }
@@ -329,6 +354,79 @@ impl Tokenizer {
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+/// Upstream `gather_patches`: the r x r neighbours of every merged token,
+/// clamped into the grid (replicate-padding bottom and right edges).
+pub(super) fn gather_blocks(
+    spatial_shapes: &[[i64; 2]],
+    merged: &[[i64; 2]],
+    patches: i64,
+    length: i64,
+) -> Vec<i64> {
+    let r = decoder::DOWNSCALE;
+    let mut index = Vec::with_capacity(spatial_shapes.len() * (length * r * r) as usize);
+    for (row, (&[height, width], &[_, merged_width])) in
+        spatial_shapes.iter().zip(merged).enumerate()
+    {
+        let merged_width = merged_width.max(1);
+        for token in 0..length {
+            let (y, x) = (token / merged_width, token % merged_width);
+            for dy in 0..r {
+                for dx in 0..r {
+                    let source_y = (y * r + dy).min(height - 1).max(0);
+                    let source_x = (x * r + dx).min(width - 1).max(0);
+                    index.push(row as i64 * patches + source_y * width + source_x);
+                }
+            }
+        }
+    }
+    index
+}
+
+/// 3x3 neighbour gather indices on the merged grid (edge-replicated).
+pub(super) fn mix_indices(merged: &[[i64; 2]], length: i64) -> Vec<i64> {
+    let mut index = Vec::with_capacity(merged.len() * (length * 9) as usize);
+    for (row, &[height, width]) in merged.iter().enumerate() {
+        let (last_y, last_x) = ((height - 1).max(0), (width - 1).max(0));
+        let stride = width.max(1);
+        for token in 0..length {
+            let (y, x) = (token / stride, token % stride);
+            let ys = [(y - 1).max(0), y.min(last_y), (y + 1).min(last_y)];
+            let xs = [(x - 1).max(0), x.min(last_x), (x + 1).min(last_x)];
+            for source_y in ys {
+                for source_x in xs {
+                    index.push(row as i64 * length + source_y * width + source_x);
+                }
+            }
+        }
+    }
+    index
+}
+
+/// `[batch, 2, length, length]` horizontal (plane 0) and vertical-RTL (plane 1)
+/// additive causal masks for `VisualCausalFlow`.
+pub(super) fn dual_causal_mask_planes(merged: &[[i64; 2]], length: i64) -> Vec<f32> {
+    let mut mask = Vec::with_capacity(merged.len() * 2 * (length * length) as usize);
+    for &[height, width] in merged {
+        let (height, width) = (height.max(1), width.max(1));
+        let valid = height * width;
+        let rank = |token: i64| (width - 1 - token % width) * height + token / width;
+        for vertical in [false, true] {
+            for query in 0..length {
+                for key in 0..length {
+                    let before = if vertical {
+                        rank(query) >= rank(key)
+                    } else {
+                        query >= key
+                    };
+                    let seen = (before && key < valid) || (query >= valid && key == 0);
+                    mask.push(if seen { 0.0 } else { f32::NEG_INFINITY });
+                }
+            }
+        }
+    }
+    mask
 }
 
 #[cfg(test)]

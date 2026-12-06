@@ -74,10 +74,18 @@ impl Model {
     }
 
     pub(super) fn load(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        // The checkpoint must match every declared name and shape. Copy into the
-        // model's chosen precision (VarStore::load adopts the checkpoint dtype).
+        // The checkpoint must match every declared name and shape, skipping
+        // unused training heads (`vision_model.head.*`, `decoder.ids_*`).
+        // Copy into the model's chosen precision (VarStore::load adopts the
+        // checkpoint dtype).
         let mut parameters = self.vs.variables();
         for (name, source) in Tensor::read_safetensors(path)? {
+            if name.starts_with("vision_encoder.vision_model.head.")
+                || name.starts_with("decoder.ids_norm.")
+                || name.starts_with("decoder.ids_head.")
+            {
+                continue;
+            }
             let mut target = parameters
                 .remove(&name)
                 .ok_or_else(|| anyhow::anyhow!("unexpected Hayai weight {name}"))?;
@@ -423,7 +431,6 @@ struct Siglip2VisionModel {
     embeddings: VisionEmbeddings,
     layers: Vec<VisionEncoderLayer>,
     post_layernorm: LayerNorm,
-    _head: PoolingHead,
 }
 
 impl Siglip2VisionModel {
@@ -438,7 +445,6 @@ impl Siglip2VisionModel {
                 siglip2::HIDDEN_SIZE,
                 siglip2::LAYER_NORM_EPS,
             )?,
-            _head: PoolingHead::new(&(path / "head"))?,
         })
     }
 
@@ -458,37 +464,6 @@ impl Siglip2VisionModel {
             hidden_states = next;
         }
         Ok((states, self.post_layernorm.forward(&hidden_states)?))
-    }
-}
-
-/// Upstream's `Siglip2MultiheadAttentionPoolingHead`, which the encoder
-/// builds as `vision_use_head` is on. Hayai reads the last hidden state, so
-/// the head's weights load but never run.
-/// https://github.com/huggingface/transformers/blob/598d8ba8baaec7fec5a22da0e2844c7bf4ea20e1/src/transformers/models/siglip2/modeling_siglip2.py#L664-L676
-#[derive(Debug)]
-struct PoolingHead {
-    _probe: Tensor,
-    /// `torch.nn.MultiheadAttention`'s packed query, key, and value
-    /// projection, then its output projection.
-    _in_proj_weight: Tensor,
-    _in_proj_bias: Tensor,
-    _out_proj: Linear,
-    _layernorm: LayerNorm,
-    _mlp: VisionMlp,
-}
-
-impl PoolingHead {
-    fn new(path: &nn::Path<'_>) -> Result<Self> {
-        let hidden = siglip2::HIDDEN_SIZE;
-        let attention = path / "attention";
-        Ok(Self {
-            _probe: weight(path, "probe", &[1, 1, hidden])?,
-            _in_proj_weight: weight(&attention, "in_proj_weight", &[3 * hidden, hidden])?,
-            _in_proj_bias: weight(&attention, "in_proj_bias", &[3 * hidden])?,
-            _out_proj: Linear::new(&attention / "out_proj", hidden, hidden, true)?,
-            _layernorm: LayerNorm::new(path / "layernorm", hidden, siglip2::LAYER_NORM_EPS)?,
-            _mlp: VisionMlp::new(&(path / "mlp"))?,
-        })
     }
 }
 
@@ -726,22 +701,11 @@ struct Decoder {
     layers: Vec<DecoderLayer>,
     final_norm: RmsNorm,
     output_head: Linear,
-    /// The IDS classification head, trained alongside the decoder and shipped
-    /// in the checkpoint; the model card says it never runs at inference.
-    _ids_norm: RmsNorm,
-    _ids_head: Linear,
 }
 
 impl Decoder {
     fn new(path: &nn::Path<'_>, config: &HayaiConfig) -> Result<Self> {
         Ok(Self {
-            _ids_norm: RmsNorm::new(&(path / "ids_norm"), config.d_model)?,
-            _ids_head: Linear::new(
-                path / "ids_head",
-                config.d_model,
-                config.num_ids_classes,
-                false,
-            )?,
             projector: Projector::new(&(path / "projector"), config.d_vision, config.d_model)?,
             depth_fusion: DepthFusion::new(&(path / "depth_fusion"), config)?,
             token_embeddings: weight(
@@ -822,26 +786,7 @@ impl Projector {
             .max()
             .unwrap_or(0)
             .max(1);
-        // Upstream `gather_patches`: the r x r neighbours of every merged
-        // token, clamped into the grid, which replicate-pads its bottom and
-        // right edges. Tokens past a crop's own grid gather clamped garbage
-        // that the decoder masks.
-        let mut index = Vec::with_capacity((rows * length * r * r) as usize);
-        for (row, (&[height, width], &[_, merged_width])) in
-            spatial_shapes.iter().zip(&merged).enumerate()
-        {
-            let merged_width = merged_width.max(1);
-            for token in 0..length {
-                let (y, x) = (token / merged_width, token % merged_width);
-                for dy in 0..r {
-                    for dx in 0..r {
-                        let source_y = (y * r + dy).min(height - 1).max(0);
-                        let source_x = (x * r + dx).min(width - 1).max(0);
-                        index.push(row as i64 * patches + source_y * width + source_x);
-                    }
-                }
-            }
-        }
+        let index = super::processor::gather_blocks(spatial_shapes, &merged, patches, length);
         let index = Tensor::f_from_slice(&index)?.f_to_device(visual_features.device())?;
         let tokens = visual_features
             .f_reshape([rows * patches, d_vision])?
@@ -867,20 +812,7 @@ impl Projector {
     fn mix(&self, tokens: &Tensor, merged: &[[i64; 2]]) -> koharu_torch::Result<Tensor> {
         let size = tokens.size();
         let [rows, length, d_model] = [size[0], size[1], size[2]];
-        let mut index = Vec::with_capacity((rows * length * 9) as usize);
-        for (row, &[height, width]) in merged.iter().enumerate() {
-            let (last_y, last_x) = ((height - 1).max(0), (width - 1).max(0));
-            for token in 0..length {
-                let (y, x) = (token / width.max(1), token % width.max(1));
-                let ys = [(y - 1).max(0), y.min(last_y), (y + 1).min(last_y)];
-                let xs = [(x - 1).max(0), x.min(last_x), (x + 1).min(last_x)];
-                for source_y in ys {
-                    for source_x in xs {
-                        index.push(row as i64 * length + source_y * width + source_x);
-                    }
-                }
-            }
-        }
+        let index = super::processor::mix_indices(merged, length);
         let index = Tensor::f_from_slice(&index)?.f_to_device(tokens.device())?;
         let neighbours = tokens
             .f_reshape([rows * length, d_model])?
@@ -952,24 +884,7 @@ fn dual_causal_mask(
     length: i64,
     device: Device,
 ) -> koharu_torch::Result<Tensor> {
-    let mut mask = Vec::with_capacity(merged.len() * 2 * (length * length) as usize);
-    for &[height, width] in merged {
-        let (height, width) = (height.max(1), width.max(1));
-        let valid = height * width;
-        let rank = |token: i64| (width - 1 - token % width) * height + token / width;
-        for vertical in [false, true] {
-            for query in 0..length {
-                for key in 0..length {
-                    let before = match vertical {
-                        false => query >= key,
-                        true => rank(query) >= rank(key),
-                    };
-                    let seen = (before && key < valid) || (query >= valid && key == 0);
-                    mask.push(if seen { 0.0f32 } else { f32::NEG_INFINITY });
-                }
-            }
-        }
-    }
+    let mask = super::processor::dual_causal_mask_planes(merged, length);
     let rows = merged.len() as i64;
     let half = decoder::FLOW_HEADS / 2;
     Tensor::f_from_slice(&mask)?

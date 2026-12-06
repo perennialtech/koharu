@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 use crate::{Stage, resources::ResourceMonitor, stages::Stages};
 
 pub(crate) struct AcceleratorGate {
+    device: koharu_ml::Device,
     resources: Arc<ResourceMonitor>,
     lane: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -16,6 +17,7 @@ impl AcceleratorGate {
         let accelerated = device.backend != koharu_ml::Backend::Cpu
             && device.device_type != koharu_ml::DeviceType::Cpu;
         Self {
+            device: device.clone(),
             resources,
             // Heterogeneous CUDA model pairs took 2.5-4x longer together than
             // back-to-back on the target workload. Keep accelerator work
@@ -36,12 +38,18 @@ impl AcceleratorGate {
         )
     }
 
+    pub(crate) fn release_scratch(&self) {
+        koharu_ml::release_scratch(&self.device);
+    }
+
     pub(crate) async fn recover(&self, stage: Stage, stages: &Stages) -> AcceleratorPermit {
         let permit = self.acquire().await;
         if self.lane.is_none() {
             return permit;
         }
-        if unload_other_models(stage, stages) {
+        let unloaded = unload_other_models(stage, stages);
+        koharu_ml::release_scratch(&self.device);
+        if unloaded {
             let mut changed = self.resources.subscribe();
             let _ = tokio::time::timeout(Duration::from_millis(600), changed.changed()).await;
         }

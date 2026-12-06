@@ -110,7 +110,10 @@ void ktrt_blob_free(ktrt_blob *blob) {
     delete blob;
 }
 
-ktrt_blob *ktrt_build_onnx(char const *path, ktrt_shape_range const *ranges, int32_t range_count) {
+ktrt_blob *ktrt_build_onnx(
+    char const *path,
+    ktrt_shape_range const *ranges,
+    int32_t range_count) {
     if (!initialized()) {
         return nullptr;
     }
@@ -249,13 +252,19 @@ int64_t ktrt_engine_device_memory(ktrt_engine const *engine) {
     return engine->engine->getDeviceMemorySizeV2();
 }
 
-ktrt_context *ktrt_context_create(ktrt_engine *engine, void const *cache, size_t cache_size, int32_t cuda_graph) {
+ktrt_context *ktrt_context_create(
+    ktrt_engine *engine,
+    void const *cache,
+    size_t cache_size,
+    int32_t cuda_graph) {
     auto context = std::make_unique<ktrt_context>();
     context->config.reset(engine->engine->createRuntimeConfig());
     if (!context->config) {
         fail("failed to create a TensorRT-RTX runtime configuration");
         return nullptr;
     }
+    context->config->setExecutionContextAllocationStrategy(
+        nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED);
     context->cache.reset(context->config->createRuntimeCache());
     if (!context->cache) {
         fail("failed to create a TensorRT-RTX runtime cache");
@@ -289,6 +298,10 @@ void ktrt_context_free(ktrt_context *context) {
         context->cache.reset();
     }
     delete context;
+}
+
+void ktrt_context_set_device_memory(ktrt_context *context, void *memory, int64_t size) {
+    context->context->setDeviceMemoryV2(memory, size);
 }
 
 ktrt_blob *ktrt_context_runtime_cache(ktrt_context const *context) {

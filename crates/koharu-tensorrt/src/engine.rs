@@ -247,6 +247,15 @@ impl ExecutionContext {
         Ok(Self { raw })
     }
 
+    /// # Safety
+    ///
+    /// `memory` must be CUDA-aligned device memory of at least `size` bytes
+    /// (or null when `size == 0`), staying live and exclusive to this context
+    /// across any enqueued inference until stream synchronization completes.
+    pub(crate) unsafe fn set_device_memory(&mut self, memory: *mut std::ffi::c_void, size: i64) {
+        unsafe { sys::ktrt_context_set_device_memory(self.raw, memory, size) };
+    }
+
     pub(crate) fn runtime_cache(&self) -> Result<Vec<u8>> {
         // SAFETY: the context is live.
         let blob = Blob(unsafe { sys::ktrt_context_runtime_cache(self.raw) });
