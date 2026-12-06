@@ -94,8 +94,6 @@ pub struct Session {
     saver: Option<Saver>,
     live: Arc<Mutex<Live>>,
     engine: Engine,
-    /// Memory-mapped serialized engine kept for deferred weight loading.
-    deferred_plan: Option<Mmap>,
     names: Vec<CString>,
     device: u32,
     /// Input shapes run so far; `None` for an engine without dynamic inputs,
@@ -141,34 +139,6 @@ impl Session {
         tf32: bool,
         ranges: &[ShapeRange<'_>],
     ) -> Result<Self> {
-        Self::open_inner(onnx, cache_dir, device, cuda_graph, tf32, ranges, false)
-    }
-
-    /// Opens `onnx` with deferred weight loading: deserializes the engine and
-    /// creates its execution context without uploading weights to the GPU.
-    /// Call [`Self::load_weights`] / [`Self::unload_weights`] (or let
-    /// [`Self::run`] load them on demand) to cycle GPU weight residency.
-    #[tracing::instrument(level = "info", skip_all, fields(model = %onnx.display()))]
-    pub fn open_deferred(
-        onnx: &Path,
-        cache_dir: &Path,
-        device: u32,
-        cuda_graph: bool,
-        tf32: bool,
-        ranges: &[ShapeRange<'_>],
-    ) -> Result<Self> {
-        Self::open_inner(onnx, cache_dir, device, cuda_graph, tf32, ranges, true)
-    }
-
-    fn open_inner(
-        onnx: &Path,
-        cache_dir: &Path,
-        device: u32,
-        cuda_graph: bool,
-        tf32: bool,
-        ranges: &[ShapeRange<'_>],
-        deferred_weights: bool,
-    ) -> Result<Self> {
         crate::cudart()?;
         cuda::set_device(device)?;
         fs::create_dir_all(cache_dir)
@@ -181,13 +151,7 @@ impl Session {
             content_hash(onnx, ranges, tf32)?,
             crate::version()?
         );
-        let (engine, plan) = load_engine(
-            onnx,
-            ranges,
-            tf32,
-            &cache_dir.join(format!("{key}.engine")),
-            deferred_weights,
-        )?;
+        let engine = load_engine(onnx, ranges, tf32, &cache_dir.join(format!("{key}.engine")))?;
 
         let (major, minor) = cuda::compute_capability(device)?;
         let cache_path = cache_dir.join(format!(
@@ -204,7 +168,6 @@ impl Session {
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
             cached = !cached.is_empty(),
-            deferred_weights,
             device_memory_bytes = engine.device_memory(),
             "created TensorRT-RTX execution context"
         );
@@ -241,7 +204,6 @@ impl Session {
             saver: None,
             live: Arc::new(Mutex::new(live)),
             engine,
-            deferred_plan: deferred_weights.then_some(plan),
             names,
             device,
             shapes: dynamic.then(HashSet::new),
@@ -257,54 +219,10 @@ impl Session {
         self.engine.device_memory()
     }
 
-    /// Whether the engine's weights are currently resident on the GPU.
-    pub fn are_weights_loaded(&self) -> bool {
-        self.engine.are_weights_loaded()
-    }
-
-    /// Uploads weights from the memory-mapped engine plan onto the GPU for a
-    /// deferred-loading session. No-op when weights are already loaded.
-    pub fn load_weights(&mut self) -> Result<()> {
-        let Some(plan) = self.deferred_plan.as_ref() else {
-            return Ok(());
-        };
-        if self.engine.are_weights_loaded() {
-            return Ok(());
-        }
-        cuda::set_device(self.device)?;
-        let started = Instant::now();
-        // Hold the live context lock while refreshing engine weight bindings.
-        let mut live = lock(&self.live)?;
-        self.engine.load_weights(plan)?;
-        live.bound_memory = None;
-        tracing::debug!(
-            elapsed_ms = started.elapsed().as_secs_f64() * 1e3,
-            plan_bytes = plan.len(),
-            "loaded deferred TensorRT-RTX weights"
-        );
-        Ok(())
-    }
-
-    /// Frees the GPU weights of a deferred-loading session while keeping its
-    /// compiled execution context valid in place. No-op if already unloaded.
-    pub fn unload_weights(&mut self) -> Result<()> {
-        if self.deferred_plan.is_none() || !self.engine.are_weights_loaded() {
-            return Ok(());
-        }
-        cuda::set_device(self.device)?;
-        let mut live = lock(&self.live)?;
-        self.engine.unload_weights()?;
-        live.bound_memory = None;
-        Ok(())
-    }
-
     /// Runs the model on `stream` and returns once the outputs are written.
     /// Every engine tensor must be bound exactly once.
     pub fn run(&mut self, bindings: &[Binding<'_>], stream: &Stream) -> Result<()> {
         cuda::set_device(self.device)?;
-        if self.deferred_plan.is_some() && !self.engine.are_weights_loaded() {
-            self.load_weights()?;
-        }
         let needed = usize::try_from(self.engine.device_memory().max(0))?;
         let scratch_arc = device_scratch(self.device);
         let mut scratch = scratch_arc
@@ -523,16 +441,10 @@ fn map_file(path: &Path) -> Result<Mmap> {
     unsafe { Mmap::map(&file) }.with_context(|| format!("failed to map {}", path.display()))
 }
 
-fn load_engine(
-    onnx: &Path,
-    ranges: &[ShapeRange<'_>],
-    tf32: bool,
-    path: &Path,
-    deferred_weights: bool,
-) -> Result<(Engine, Mmap)> {
+fn load_engine(onnx: &Path, ranges: &[ShapeRange<'_>], tf32: bool, path: &Path) -> Result<Engine> {
     if let Ok(plan) = map_file(path) {
-        match Engine::deserialize(&plan, deferred_weights) {
-            Ok(engine) => return Ok((engine, plan)),
+        match Engine::deserialize(&plan) {
+            Ok(engine) => return Ok(engine),
             // The engine's weights did not fit; rebuilding cannot help, and
             // the caller may free memory and retry.
             Err(error) if out_of_memory(&error) => return Err(error),
@@ -549,8 +461,7 @@ fn load_engine(
     write_atomic(path, &bytes)?;
     drop(bytes);
     let plan = map_file(path)?;
-    let engine = Engine::deserialize(&plan, deferred_weights)?;
-    Ok((engine, plan))
+    Engine::deserialize(&plan)
 }
 
 /// A file's digest, or `None` when it does not exist. Digests are kept by

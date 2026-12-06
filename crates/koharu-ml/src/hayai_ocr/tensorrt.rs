@@ -607,8 +607,11 @@ fn load_tables(path: &Path, vocab_size: usize) -> Result<(Vec<f32>, Vec<u16>)> {
     );
     let position_embedding: Vec<f32> = pos_view
         .data()
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect();
 
     let tok_view = tensors
@@ -623,8 +626,11 @@ fn load_tables(path: &Path, vocab_size: usize) -> Result<(Vec<f32>, Vec<u16>)> {
     }
     let token_embeddings: Vec<u16> = tok_view
         .data()
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
 
     Ok((position_embedding, token_embeddings))

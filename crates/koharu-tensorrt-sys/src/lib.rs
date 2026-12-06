@@ -72,7 +72,7 @@ unsafe extern "C" {
         tf32: i32,
     ) -> *mut ktrt_blob;
 
-    pub fn ktrt_runtime_create(deferred_weights: i32) -> *mut ktrt_runtime;
+    pub fn ktrt_runtime_create() -> *mut ktrt_runtime;
     pub fn ktrt_runtime_free(runtime: *mut ktrt_runtime);
 
     pub fn ktrt_engine_deserialize(
@@ -81,13 +81,6 @@ unsafe extern "C" {
         size: usize,
     ) -> *mut ktrt_engine;
     pub fn ktrt_engine_free(engine: *mut ktrt_engine);
-    pub fn ktrt_engine_are_weights_loaded(engine: *const ktrt_engine) -> i32;
-    pub fn ktrt_engine_load_weights(
-        engine: *mut ktrt_engine,
-        data: *const c_void,
-        size: usize,
-    ) -> i32;
-    pub fn ktrt_engine_unload_weights(engine: *mut ktrt_engine) -> i32;
     pub fn ktrt_engine_io_count(engine: *const ktrt_engine) -> i32;
     pub fn ktrt_engine_io_name(engine: *const ktrt_engine, index: i32) -> *const c_char;
     pub fn ktrt_engine_io_is_input(engine: *const ktrt_engine, name: *const c_char) -> i32;

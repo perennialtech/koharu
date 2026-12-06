@@ -183,7 +183,7 @@ ktrt_blob *ktrt_build_onnx(
     return new ktrt_blob{std::move(memory)};
 }
 
-ktrt_runtime *ktrt_runtime_create(int32_t deferred_weights) {
+ktrt_runtime *ktrt_runtime_create(void) {
     if (!initialized()) {
         return nullptr;
     }
@@ -192,9 +192,6 @@ ktrt_runtime *ktrt_runtime_create(int32_t deferred_weights) {
     if (!runtime) {
         fail("failed to create a TensorRT-RTX runtime");
         return nullptr;
-    }
-    if (deferred_weights != 0) {
-        runtime->setDeferredWeightsLoading(true);
     }
     return new ktrt_runtime{std::move(runtime)};
 }
@@ -216,20 +213,6 @@ ktrt_engine *ktrt_engine_deserialize(ktrt_runtime *runtime, void const *data, si
 
 void ktrt_engine_free(ktrt_engine *engine) {
     delete engine;
-}
-
-int32_t ktrt_engine_are_weights_loaded(ktrt_engine const *engine) {
-    return engine->engine->areWeightsLoaded() ? 1 : 0;
-}
-
-int32_t ktrt_engine_load_weights(ktrt_engine *engine, void const *data, size_t size) {
-    last_error.clear();
-    return engine->engine->loadWeights(data, static_cast<int64_t>(size)) ? 0 : 1;
-}
-
-int32_t ktrt_engine_unload_weights(ktrt_engine *engine) {
-    last_error.clear();
-    return engine->engine->unloadWeights() ? 0 : 1;
 }
 
 int32_t ktrt_engine_io_count(ktrt_engine const *engine) {

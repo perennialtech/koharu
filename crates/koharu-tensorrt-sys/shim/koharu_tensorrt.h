@@ -69,15 +69,12 @@ ktrt_blob *ktrt_build_onnx(
     int32_t range_count,
     int32_t tf32);
 
-ktrt_runtime *ktrt_runtime_create(int32_t deferred_weights);
+ktrt_runtime *ktrt_runtime_create(void);
 void ktrt_runtime_free(ktrt_runtime *runtime);
 
 /* The runtime must outlive every engine deserialized from it. */
 ktrt_engine *ktrt_engine_deserialize(ktrt_runtime *runtime, const void *data, size_t size);
 void ktrt_engine_free(ktrt_engine *engine);
-int32_t ktrt_engine_are_weights_loaded(const ktrt_engine *engine);
-int32_t ktrt_engine_load_weights(ktrt_engine *engine, const void *data, size_t size);
-int32_t ktrt_engine_unload_weights(ktrt_engine *engine);
 int32_t ktrt_engine_io_count(const ktrt_engine *engine);
 const char *ktrt_engine_io_name(const ktrt_engine *engine, int32_t index);
 /* 1 for an input, 0 for an output, -1 for an unknown name. */

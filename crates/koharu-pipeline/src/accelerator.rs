@@ -38,6 +38,10 @@ impl AcceleratorGate {
         )
     }
 
+    pub(crate) fn release_scratch(&self) {
+        koharu_ml::release_scratch(&self.device);
+    }
+
     pub(crate) async fn recover(&self, stage: Stage, stages: &Stages) -> AcceleratorPermit {
         let permit = self.acquire().await;
         if self.lane.is_none() {

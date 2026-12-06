@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -68,11 +69,12 @@ async fn run(arguments: &Arguments) -> Result<()> {
     koharu_ml::init(&features)
         .await
         .context("cannot initialize model runtimes")?;
+    let device = koharu_ml::device(false);
     let worker = Worker {
         pipeline: Pipeline::from_config(
             Config::memory(pipeline_config),
             Config::memory(provider_config),
-            koharu_ml::device(false),
+            device.clone(),
         )?,
         renderer: Renderer::new()?,
         rasterizer: CpuRasterizer::new(),
@@ -111,8 +113,31 @@ async fn run(arguments: &Arguments) -> Result<()> {
         }
     });
 
+    // Unload resident GPU weights after this long with no requests; active
+    // bursts keep every model warm while idle workers release VRAM.
+    const IDLE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
     let _ = replies.send((Reply::Ready, Bytes::new()));
-    while let Some((input, stop)) = queue.recv().await {
+    let mut models_loaded = false;
+    loop {
+        let next = if models_loaded {
+            match tokio::time::timeout(IDLE_UNLOAD_TIMEOUT, queue.recv()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    if worker.pipeline.unload_models().await {
+                        tracing::info!("unloaded idle models to reclaim GPU memory");
+                    }
+                    models_loaded = false;
+                    continue;
+                }
+            }
+        } else {
+            queue.recv().await
+        };
+        let Some((input, stop)) = next else {
+            break;
+        };
+        models_loaded = true;
         let reply = match worker.translate(input, &stop, &replies).await {
             Ok(Some(png)) => (Reply::Translated, png),
             Ok(None) => (Reply::Stopped, Bytes::new()),
@@ -128,6 +153,9 @@ async fn run(arguments: &Arguments) -> Result<()> {
             }
         };
         let _ = replies.send(reply);
+        if queue.is_empty() {
+            koharu_ml::release_scratch(&device);
+        }
     }
     Ok(())
 }
@@ -212,7 +240,7 @@ impl Worker {
             return Ok(None);
         }
         let frame = frame.raster_frame()?;
-        let rasterizer = self.rasterizer;
+        let rasterizer = self.rasterizer.clone();
         tokio::task::spawn_blocking(move || {
             let raster = rasterizer.rasterize(&frame, RasterOptions::default())?;
             Ok(Some(Bytes::from(raster.encode_png()?)))

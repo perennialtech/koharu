@@ -3,7 +3,7 @@
 //! Renders [`Frame`]s without initializing Vulkan/WGPU so server workers keep
 //! GPU memory dedicated to ML inference.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result as AnyResult};
 use image::RgbaImage;
@@ -24,25 +24,66 @@ use crate::{
     native::finish_raster,
 };
 
-/// Stateless CPU frame rasterizer using SIMD-accelerated multithreaded Vello CPU.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CpuRasterizer;
+struct ReusableContext {
+    ctx: RenderContext,
+    resources: Resources,
+}
+
+/// CPU frame rasterizer using SIMD-accelerated multithreaded Vello CPU.
+///
+/// Reuses its internal `RenderContext` (and worker thread pool) plus glyph
+/// cache across frames to avoid per-page thread-pool teardown.
+#[derive(Clone, Default)]
+pub struct CpuRasterizer {
+    state: Arc<Mutex<Option<ReusableContext>>>,
+}
+
+impl std::fmt::Debug for CpuRasterizer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CpuRasterizer")
+            .finish_non_exhaustive()
+    }
+}
 
 impl CpuRasterizer {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     pub fn rasterize(&self, frame: &Frame, options: RasterOptions) -> Result<Raster> {
         let (width, height) = frame.size();
         let (left, top) = frame.origin();
-        let image = rasterize_frame_inner(frame, width, height, options).map_err(Error::backend)?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let image = rasterize_frame_inner(&mut guard, frame, width, height, options)
+            .map_err(Error::backend)?;
         Ok(Raster { image, left, top })
     }
 }
 
+fn ensure_context(
+    slot: &mut Option<ReusableContext>,
+    target_w: u16,
+    target_h: u16,
+) -> (&mut RenderContext, &mut Resources) {
+    let entry = slot.get_or_insert_with(|| ReusableContext {
+        ctx: RenderContext::new(target_w, target_h),
+        resources: Resources::new(),
+    });
+    if entry.ctx.width() != target_w || entry.ctx.height() != target_h {
+        entry.ctx.reset_and_resize(target_w, target_h);
+    } else {
+        entry.ctx.reset();
+    }
+    (&mut entry.ctx, &mut entry.resources)
+}
+
 fn rasterize_frame_inner(
+    slot: &mut Option<ReusableContext>,
     frame: &Frame,
     width: u32,
     height: u32,
@@ -57,8 +98,7 @@ fn rasterize_frame_inner(
     let outer = Affine::scale(f64::from(surface.scale)) * frame.normalization();
     let mut target = Pixmap::new(target_w, target_h);
     let mut target_untouched = true;
-    let mut ctx: Option<RenderContext> = None;
-    let mut resources = Resources::new();
+    let mut prepared_ctx = false;
     let mut pending_draws = false;
 
     for layer in frame.layers() {
@@ -79,7 +119,9 @@ fn rasterize_frame_inner(
             })?;
             if let Some((offset_x, offset_y)) = integer_translation(placement) {
                 if pending_draws {
-                    flush_into(&mut ctx, &mut target, &mut resources);
+                    if let Some(entry) = slot.as_mut() {
+                        flush_into(&mut entry.ctx, &mut target, &mut entry.resources);
+                    }
                     pending_draws = false;
                 }
                 composite_aligned_raster(
@@ -92,41 +134,51 @@ fn rasterize_frame_inner(
                     opacity,
                 );
             } else {
-                let render_ctx = ctx.get_or_insert_with(|| RenderContext::new(target_w, target_h));
+                let (render_ctx, _) = if !prepared_ctx {
+                    prepared_ctx = true;
+                    ensure_context(slot, target_w, target_h)
+                } else {
+                    let entry = slot.as_mut().expect("context initialized");
+                    (&mut entry.ctx, &mut entry.resources)
+                };
                 draw_transformed_raster(render_ctx, image, pixels, placement, opacity)?;
                 pending_draws = true;
                 target_untouched = false;
             }
         } else if let Some(prepared) = layer.prepared_vector() {
-            let render_ctx = ctx.get_or_insert_with(|| RenderContext::new(target_w, target_h));
-            draw_vector_layer(render_ctx, &mut resources, prepared, placement, opacity);
+            let (render_ctx, resources) = if !prepared_ctx {
+                prepared_ctx = true;
+                ensure_context(slot, target_w, target_h)
+            } else {
+                let entry = slot.as_mut().expect("context initialized");
+                (&mut entry.ctx, &mut entry.resources)
+            };
+            draw_vector_layer(render_ctx, resources, prepared, placement, opacity);
             pending_draws = true;
             target_untouched = false;
         }
     }
 
-    if pending_draws {
-        flush_into(&mut ctx, &mut target, &mut resources);
+    if pending_draws && let Some(entry) = slot.as_mut() {
+        flush_into(&mut entry.ctx, &mut target, &mut entry.resources);
     }
 
     let pixels = target.take_rgba8(ImageAlphaType::Alpha);
     finish_raster(pixels, surface, options.downsample_filter)
 }
 
-fn flush_into(ctx: &mut Option<RenderContext>, target: &mut Pixmap, resources: &mut Resources) {
-    if let Some(render_ctx) = ctx.as_mut() {
-        render_ctx.flush();
-        render_ctx.render_with(
-            target,
-            resources,
-            RasterizerSettings {
-                render_mode: RenderMode::OptimizeSpeed,
-                target_init: TargetInit::SrcOver,
-                ..Default::default()
-            },
-        );
-        render_ctx.reset();
-    }
+fn flush_into(render_ctx: &mut RenderContext, target: &mut Pixmap, resources: &mut Resources) {
+    render_ctx.flush();
+    render_ctx.render_with(
+        target,
+        resources,
+        RasterizerSettings {
+            render_mode: RenderMode::OptimizeSpeed,
+            target_init: TargetInit::SrcOver,
+            ..Default::default()
+        },
+    );
+    render_ctx.reset();
 }
 
 fn integer_translation(transform: Affine) -> Option<(i32, i32)> {
@@ -453,7 +505,6 @@ fn stroke_glyphs(
     }
     ctx.set_transform(transform);
     ctx.reset_paint_transform();
-    ctx.set_fill_rule(Fill::NonZero);
     ctx.set_paint(color);
     ctx.set_stroke(stroke.clone());
     let mut builder = ctx

@@ -148,10 +148,10 @@ pub(crate) struct Engine {
 unsafe impl Send for Engine {}
 
 impl Engine {
-    pub(crate) fn deserialize(data: &[u8], deferred_weights: bool) -> Result<Self> {
+    pub(crate) fn deserialize(data: &[u8]) -> Result<Self> {
         crate::cudart()?;
         // SAFETY: the shim is initialized.
-        let runtime = unsafe { sys::ktrt_runtime_create(i32::from(deferred_weights)) };
+        let runtime = unsafe { sys::ktrt_runtime_create() };
         if runtime.is_null() {
             return Err(crate::shim_error("failed to create a TensorRT-RTX runtime"));
         }
@@ -172,28 +172,6 @@ impl Engine {
         };
         engine.tensors = engine.read_tensors()?;
         Ok(engine)
-    }
-
-    pub(crate) fn are_weights_loaded(&self) -> bool {
-        // SAFETY: the engine is live.
-        unsafe { sys::ktrt_engine_are_weights_loaded(self.raw) != 0 }
-    }
-
-    pub(crate) fn load_weights(&mut self, data: &[u8]) -> Result<()> {
-        // SAFETY: the engine is live and `data` is the serialized plan blob
-        // it was deserialized from.
-        crate::check(
-            unsafe { sys::ktrt_engine_load_weights(self.raw, data.as_ptr().cast(), data.len()) },
-            "failed to load TensorRT-RTX engine weights",
-        )
-    }
-
-    pub(crate) fn unload_weights(&mut self) -> Result<()> {
-        // SAFETY: the engine is live and no inference is in flight on its contexts.
-        crate::check(
-            unsafe { sys::ktrt_engine_unload_weights(self.raw) },
-            "failed to unload TensorRT-RTX engine weights",
-        )
     }
 
     fn read_tensors(&self) -> Result<Vec<TensorInfo>> {
