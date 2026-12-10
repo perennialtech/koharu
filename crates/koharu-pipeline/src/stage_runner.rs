@@ -3,7 +3,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
 use koharu_scene::{EntityId, Patch};
 
 use crate::{
@@ -21,15 +20,15 @@ pub(crate) struct StageRunner {
 
 impl StageRunner {
     pub(crate) fn new(
-        config: &PipelineConfig,
+        config: PipelineConfig,
         translator: koharu_translator::Translator,
         device: &koharu_ml::Device,
         resources: Arc<ResourceMonitor>,
-    ) -> Result<Self> {
-        Ok(Self {
-            stages: Stages::new(config, translator, device)?,
+    ) -> Self {
+        Self {
+            stages: Stages::new(config, translator, device),
             accelerator: AcceleratorGate::new(device, resources),
-        })
+        }
     }
 
     #[tracing::instrument(skip_all)]

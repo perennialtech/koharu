@@ -4,22 +4,10 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use koharu_config::Config;
-use koharu_pipeline::{
-    Committer, Operation, Pipeline, PipelineConfig, Progress, Request, Scope, Stage, StageOutput,
-};
+use koharu_pipeline::{Operation, Pipeline, PipelineConfig, Progress, Request, Scope, Stage};
 use koharu_rasterizer::{RasterOptions, Rasterizer};
 use koharu_renderer::Renderer;
 use koharu_scene::{AssetInput, AssetMetadata, AssetRole, At, PageDraft, Session};
-
-struct SessionCommitter<'a>(&'a mut Session);
-
-#[async_trait::async_trait]
-impl Committer for SessionCommitter<'_> {
-    async fn commit(&mut self, output: StageOutput) -> Result<koharu_scene::Snapshot> {
-        Ok(self.0.commit(output.patch).await?.snapshot)
-    }
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -38,11 +26,7 @@ async fn main() -> Result<()> {
         koharu_ml::Feature::TensorRt,
     ];
     koharu_ml::init(&features).await?;
-    let pipeline = Pipeline::from_config(
-        Config::memory(config),
-        Config::memory(Default::default()),
-        koharu_ml::device(false),
-    )?;
+    let pipeline = Pipeline::from_config(config, Default::default(), koharu_ml::device(false))?;
     let renderer = Renderer::new()?;
     let rasterizer = Rasterizer::new()?;
 
@@ -106,7 +90,7 @@ async fn main() -> Result<()> {
                     })),
                     ..Request::default()
                 },
-                &mut SessionCommitter(&mut session),
+                &mut session,
             )
             .await?;
         let [detection, inpainting] = *elapsed.lock().unwrap();

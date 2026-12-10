@@ -98,7 +98,7 @@ pub(crate) fn credential(name: &str) -> Option<String> {
 }
 
 impl ProvidersConfig {
-    pub fn load() -> Result<koharu_config::Config<Self>> {
+    pub fn load() -> Result<Self> {
         koharu_config::load("providers")
     }
 

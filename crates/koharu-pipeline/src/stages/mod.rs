@@ -97,16 +97,16 @@ pub(crate) struct Stages {
 
 impl Stages {
     pub(crate) fn new(
-        config: &PipelineConfig,
+        config: PipelineConfig,
         translator: koharu_translator::Translator,
         device: &koharu_ml::Device,
-    ) -> Result<Self> {
-        Ok(Self {
-            detection: detection::Processor::new(config.detection()?, device.clone()),
-            ocr: ocr::Processor::new(config.ocr.clone(), device.clone()),
-            translation: translation::Processor::new(config.translation.clone(), translator),
-            inpainting: inpainting::Processor::new(config.inpainting()?, device.clone())?,
-        })
+    ) -> Self {
+        Self {
+            detection: detection::Processor::new(config.detection, device.clone()),
+            ocr: ocr::Processor::new(device.clone()),
+            translation: translation::Processor::new(config.translation, translator),
+            inpainting: inpainting::Processor::new(device.clone()),
+        }
     }
 
     fn processor(&self, stage: Stage) -> &dyn StageProcessor {
@@ -167,16 +167,15 @@ mod tests {
 
     #[tokio::test]
     async fn registry_contains_every_stage() {
-        let translator = koharu_translator::Translator::from_config(koharu_config::Config::memory(
+        let translator = koharu_translator::Translator::from_config(
             koharu_translator::ProvidersConfig::default(),
-        ))
-        .unwrap();
-        let stages = Stages::new(
-            &PipelineConfig::default(),
-            translator,
-            &koharu_ml::Device::cpu(),
         )
         .unwrap();
+        let stages = Stages::new(
+            PipelineConfig::default(),
+            translator,
+            &koharu_ml::Device::cpu(),
+        );
 
         assert_eq!(
             Stage::ALL.map(|stage| stages.model(stage)),

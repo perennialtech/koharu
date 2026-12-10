@@ -19,7 +19,7 @@ pub use provider::{Provider, ProvidersConfig};
 
 #[derive(Clone)]
 pub struct Translator {
-    providers: koharu_config::Config<ProvidersConfig>,
+    providers: ProvidersConfig,
     client: reqwest::Client,
 }
 
@@ -32,7 +32,7 @@ pub struct TranslationResult {
 }
 
 impl Translator {
-    pub fn from_config(providers: koharu_config::Config<ProvidersConfig>) -> anyhow::Result<Self> {
+    pub fn from_config(providers: ProvidersConfig) -> anyhow::Result<Self> {
         Ok(Self {
             providers,
             client: koharu_runtime::http_client()?,
@@ -65,13 +65,9 @@ impl Translator {
             request.remove_image();
         }
 
-        let providers = self.providers.read()?.clone();
         let mut failures = Vec::new();
         for &engine in engines {
-            match self
-                .attempt(&providers, engine, &generation, &mut request)
-                .await
-            {
+            match self.attempt(engine, &generation, &mut request).await {
                 Ok(result) => return Ok(result),
                 Err(error) => {
                     let error = anyhow::Error::from(error);
@@ -85,12 +81,11 @@ impl Translator {
 
     async fn attempt(
         &self,
-        providers: &ProvidersConfig,
         engine: Provider,
         generation: &GenerationConfig,
         request: &mut TranslationRequest,
     ) -> Result<TranslationResult> {
-        providers.validate(engine)?;
+        self.providers.validate(engine)?;
         let used_image = Self::uses_image(engine, generation);
         if used_image {
             request.prepare_image()?;
@@ -98,7 +93,7 @@ impl Translator {
         let provider: &'static str = engine.into();
         let expected = request.segments.len();
         let translated =
-            remote::translate(&self.client, providers, engine, generation, request).await?;
+            remote::translate(&self.client, &self.providers, engine, generation, request).await?;
         if translated.len() != expected {
             return Err(Error::SegmentCount {
                 provider,
@@ -128,9 +123,7 @@ mod tests {
 
     #[tokio::test]
     async fn fails_over_through_every_engine_and_reports_each_failure() {
-        let translator =
-            Translator::from_config(koharu_config::Config::memory(ProvidersConfig::default()))
-                .unwrap();
+        let translator = Translator::from_config(ProvidersConfig::default()).unwrap();
         let engines = [Provider::DeepLx, Provider::OpenAiCompatible];
         let error = translator
             .translate(
@@ -174,12 +167,12 @@ mod tests {
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url: url::Url = format!("http://{}", listener.local_addr()?).parse()?;
-        let translator = Translator::from_config(koharu_config::Config::memory(ProvidersConfig {
+        let translator = Translator::from_config(ProvidersConfig {
             openai_compatible_base_url: Some(url.clone()),
             openai_compatible_model: Some("model".into()),
             deeplx_base_url: Some(url),
             ..Default::default()
-        }))?;
+        })?;
         let engines = [Provider::OpenAiCompatible, Provider::DeepLx];
         let translate = translator.translate(
             &engines,

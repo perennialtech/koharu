@@ -22,32 +22,29 @@ use koharu_scene::{
 };
 
 use super::{StageInput, StageProcessor, finish, generation};
-use crate::{InpaintingModel, ModelCell};
+use crate::ModelCell;
 
+const MODEL: &str = "lama";
 const PRODUCER: &str = "dev.koharu.pipeline.inpainting";
 
 pub(super) struct Processor {
-    config: InpaintingModel,
     device: koharu_ml::Device,
     model: ModelCell<Model>,
 }
 
 impl Processor {
-    pub(super) fn new(config: InpaintingModel, device: koharu_ml::Device) -> Result<Self> {
-        Ok(Self {
-            config,
+    pub(super) fn new(device: koharu_ml::Device) -> Self {
+        Self {
             device,
             model: ModelCell::new(),
-        })
+        }
     }
 }
 
 #[async_trait]
 impl StageProcessor for Processor {
     fn model(&self) -> &'static str {
-        match self.config {
-            InpaintingModel::LaMa {} => "lama",
-        }
+        MODEL
     }
 
     fn skip(&self, input: &StageInput) -> Result<bool> {
@@ -73,9 +70,7 @@ impl StageProcessor for Processor {
     }
 
     async fn load(&self) -> Result<()> {
-        self.model
-            .ensure(|| Model::load(self.device.clone(), &self.config))
-            .await
+        self.model.ensure(|| Model::load(self.device.clone())).await
     }
 
     async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {
@@ -89,17 +84,11 @@ impl StageProcessor for Processor {
     }
 }
 
-enum Model {
-    LaMa(Arc<Mutex<LaMa>>),
-}
+struct Model(Arc<Mutex<LaMa>>);
 
 impl Model {
-    async fn load(device: koharu_ml::Device, config: &InpaintingModel) -> Result<Self> {
-        match config {
-            InpaintingModel::LaMa {} => {
-                Ok(Self::LaMa(Arc::new(Mutex::new(LaMa::load(device).await?))))
-            }
-        }
+    async fn load(device: koharu_ml::Device) -> Result<Self> {
+        Ok(Self(Arc::new(Mutex::new(LaMa::load(device).await?))))
     }
 
     async fn run(&self, input: StageInput) -> Result<koharu_scene::Patch> {
@@ -112,47 +101,40 @@ impl Model {
         let source_image = prepared.image.clone();
         let cleanup = prepared.cleanup.take();
         let cleanup_entity = prepared.cleanup_entity;
-        let (model_name, image) = match self {
-            Self::LaMa(model) => {
-                let model = model.clone();
-                (
-                    "lama",
-                    tokio_rayon::spawn(move || -> Result<DynamicImage> {
-                        let model = model
-                            .lock()
-                            .map_err(|_| anyhow!("LaMa model lock is poisoned"))?;
-                        inpaint_tiled(
-                            &prepared.image,
-                            &prepared.mask,
-                            PaperMasks {
-                                text: &prepared.text_mask,
-                                covered: prepared.unscoped_mask.as_ref().unwrap_or(&prepared.mask),
-                            },
-                            &prepared.flat_fill_regions,
-                            LAMA_TILE_CONTEXT,
-                            // A fixed-size LaMa engine gets its crop grown with
-                            // more page context; mirroring a smaller crop out
-                            // to the engine's size would also copy its holes.
-                            |width, height| model.crop_size(width, height),
-                            |image, mask| {
-                                Ok(DynamicImage::ImageRgb8(model.inference(
-                                    image,
-                                    mask,
-                                    &InpaintRequest::default(),
-                                )?))
-                            },
-                        )
-                    })
-                    .await?,
-                )
-            }
-        };
+        let model = self.0.clone();
+        let image = tokio_rayon::spawn(move || -> Result<DynamicImage> {
+            let model = model
+                .lock()
+                .map_err(|_| anyhow!("LaMa model lock is poisoned"))?;
+            inpaint_tiled(
+                &prepared.image,
+                &prepared.mask,
+                PaperMasks {
+                    text: &prepared.text_mask,
+                    covered: prepared.unscoped_mask.as_ref().unwrap_or(&prepared.mask),
+                },
+                &prepared.flat_fill_regions,
+                LAMA_TILE_CONTEXT,
+                // A fixed-size LaMa engine gets its crop grown with
+                // more page context; mirroring a smaller crop out
+                // to the engine's size would also copy its holes.
+                |width, height| model.crop_size(width, height),
+                |image, mask| {
+                    Ok(DynamicImage::ImageRgb8(model.inference(
+                        image,
+                        mask,
+                        &InpaintRequest::default(),
+                    )?))
+                },
+            )
+        })
+        .await?;
         let page = input.page;
         let manual = input.inpainting_mask.is_some();
         let mut edit = if manual {
             input.scene.edit()
         } else {
-            input.scene.edit_as(generation(PRODUCER, model_name)?)
+            input.scene.edit_as(generation(PRODUCER, MODEL)?)
         };
         edit.observe_assets(page)?;
         if let Some(entity) = cleanup_entity {
@@ -1081,7 +1063,7 @@ mod tests {
                 png: Arc::<[u8]>::from([]),
             }),
         );
-        let processor = Processor::new(InpaintingModel::LaMa {}, koharu_ml::Device::cpu()).unwrap();
+        let processor = Processor::new(koharu_ml::Device::cpu());
 
         assert!(processor.skip(&automatic).unwrap());
         assert!(!processor.skip(&manual).unwrap());

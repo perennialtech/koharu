@@ -14,9 +14,3 @@ impl Default for TypesettingConfig {
         }
     }
 }
-
-impl TypesettingConfig {
-    pub fn load() -> anyhow::Result<koharu_config::Config<Self>> {
-        koharu_config::load("typesetting")
-    }
-}

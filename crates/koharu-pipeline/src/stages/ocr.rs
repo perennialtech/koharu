@@ -5,7 +5,7 @@ use super::{
     detection::{GLYPH_MASK, clip_polygon},
     finish, generation,
 };
-use crate::{ModelCell, OcrModel, scope::geometry_extents};
+use crate::{ModelCell, scope::geometry_extents};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use image::{DynamicImage, Rgb, RgbImage};
@@ -26,7 +26,7 @@ pub(super) struct Processor {
 }
 
 impl Processor {
-    pub(super) fn new(_config: OcrModel, device: koharu_ml::Device) -> Self {
+    pub(super) fn new(device: koharu_ml::Device) -> Self {
         Self {
             device,
             model: ModelCell::new(),

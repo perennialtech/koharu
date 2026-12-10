@@ -17,9 +17,7 @@ mod stage;
 mod stage_runner;
 mod stages;
 
-pub use config::{
-    DetectionModel, InpaintingModel, OcrModel, PipelineConfig, ProcessorConfig, TranslationConfig,
-};
+pub use config::{DetectionModel, InpaintingModel, OcrModel, PipelineConfig, TranslationConfig};
 pub use error::{ErrorKind, PipelineError};
 pub use pipeline::Pipeline;
 pub use progress::{Progress, ProgressSink};

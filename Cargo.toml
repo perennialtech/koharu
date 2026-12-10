@@ -35,7 +35,6 @@ koharu-pipeline = { path = "crates/koharu-pipeline" }
 
 # external dependencies
 axum = "0.8.8"
-arc-swap = "1.9.2"
 image = "0.25.10"
 webp = { version = "0.3.1" }
 fast_image_resize = { version = "6.1.0", features = ["image", "rayon"] }
@@ -98,7 +97,6 @@ pollster = "1.0.1"
 vello = "0.11.0"
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "png", "text", "u8_pipeline", "multithreading"] }
 uuid = { version = "1.26.1", features = ["v4", "v7", "serde"] }
-atomicwrites = "0.4.4"
 fs4 = "1.1.0"
 parking_lot = "0.13.0"
 postcard = { version = "1.1.3", features = ["use-std"] }

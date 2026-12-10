@@ -1,120 +1,16 @@
-use anyhow::Result;
 use koharu_translator::{GenerationConfig, Language, Provider};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::stages::KoharuLayoutRFDetrSeg2XLConfig;
 
-#[derive(Clone, Debug, PartialEq, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default)]
 pub struct PipelineConfig {
     pub detection: DetectionModel,
     pub ocr: OcrModel,
     pub translation: TranslationConfig,
     pub inpainting: InpaintingModel,
-    /// Settings for every model are kept independently of the active model.
-    /// The active stage fields above only select which profile is used.
-    pub processor: ProcessorConfig,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct PipelineFile {
-    detection: ModelSelection,
-    ocr: OcrModel,
-    translation: TranslationConfig,
-    inpainting: ModelSelection,
-    #[serde(default)]
-    processor: ProcessorConfig,
-}
-
-impl Default for PipelineFile {
-    fn default() -> Self {
-        Self {
-            detection: ModelSelection {
-                model: "koharu-layout-rfdetr-seg-2xl".to_owned(),
-            },
-            ocr: OcrModel::HayaiOcr,
-            translation: TranslationConfig::default(),
-            inpainting: ModelSelection {
-                model: "lama".to_owned(),
-            },
-            processor: ProcessorConfig::default(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-struct ModelSelection {
-    model: String,
-}
-
-impl Serialize for PipelineConfig {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let detection = match &self.detection {
-            DetectionModel::KoharuLayoutRFDetrSeg2XL(_) => "koharu-layout-rfdetr-seg-2xl",
-        };
-        let inpainting = match &self.inpainting {
-            InpaintingModel::LaMa {} => "lama",
-        };
-        let mut processor = self.processor.clone();
-        let DetectionModel::KoharuLayoutRFDetrSeg2XL(config) = &self.detection;
-        processor
-            .koharu_layout_rfdetr_seg_2xl
-            .get_or_insert_with(|| config.clone());
-        PipelineFile {
-            detection: ModelSelection {
-                model: detection.to_owned(),
-            },
-            ocr: self.ocr.clone(),
-            translation: self.translation.clone(),
-            inpainting: ModelSelection {
-                model: inpainting.to_owned(),
-            },
-            processor,
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for PipelineConfig {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let file = PipelineFile::deserialize(deserializer)?;
-        let detection = match file.detection.model.as_str() {
-            "koharu-layout-rfdetr-seg-2xl" => DetectionModel::KoharuLayoutRFDetrSeg2XL(
-                file.processor
-                    .koharu_layout_rfdetr_seg_2xl
-                    .clone()
-                    .unwrap_or_default(),
-            ),
-            model => {
-                return Err(serde::de::Error::custom(format!(
-                    "unsupported detection model {model}"
-                )));
-            }
-        };
-        let inpainting = match file.inpainting.model.as_str() {
-            "lama" => InpaintingModel::LaMa {},
-            model => {
-                return Err(serde::de::Error::custom(format!(
-                    "unsupported inpainting model {model}"
-                )));
-            }
-        };
-        Ok(Self {
-            detection,
-            ocr: file.ocr,
-            translation: file.translation,
-            inpainting,
-            processor: file.processor,
-        })
-    }
 }
 
 impl Default for PipelineConfig {
@@ -126,12 +22,12 @@ impl Default for PipelineConfig {
             ocr: OcrModel::HayaiOcr,
             translation: TranslationConfig::default(),
             inpainting: InpaintingModel::LaMa {},
-            processor: ProcessorConfig::default(),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[serde(default)]
 pub struct TranslationConfig {
     /// Engines to try in order until one returns a complete translation.
     pub engines: Vec<Provider>,
@@ -153,39 +49,9 @@ impl Default for TranslationConfig {
 }
 
 impl PipelineConfig {
-    pub fn load() -> anyhow::Result<koharu_config::Config<Self>> {
+    pub fn load() -> anyhow::Result<Self> {
         koharu_config::load("pipeline")
     }
-
-    pub fn detection(&self) -> Result<DetectionModel> {
-        match &self.detection {
-            DetectionModel::KoharuLayoutRFDetrSeg2XL(config) => {
-                Ok(DetectionModel::KoharuLayoutRFDetrSeg2XL(
-                    self.processor
-                        .koharu_layout_rfdetr_seg_2xl
-                        .clone()
-                        .unwrap_or_else(|| config.clone()),
-                ))
-            }
-        }
-    }
-
-    pub fn inpainting(&self) -> Result<InpaintingModel> {
-        Ok(self.inpainting.clone())
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        let _ = self.detection()?;
-        let _ = self.inpainting()?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
-#[serde(default)]
-pub struct ProcessorConfig {
-    #[serde(rename = "koharu-layout-rfdetr-seg-2xl")]
-    pub koharu_layout_rfdetr_seg_2xl: Option<KoharuLayoutRFDetrSeg2XLConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
@@ -246,7 +112,7 @@ mod tests {
             DetectionModel::KoharuLayoutRFDetrSeg2XL(_)
         ));
         assert!(matches!(config.ocr, OcrModel::HayaiOcr));
-        assert!(matches!(config.inpainting(), Ok(InpaintingModel::LaMa {})));
+        assert!(matches!(config.inpainting, InpaintingModel::LaMa {}));
     }
 
     #[test]
@@ -280,7 +146,7 @@ mod tests {
             DetectionModel::KoharuLayoutRFDetrSeg2XL(_)
         ));
         assert!(matches!(config.ocr, OcrModel::HayaiOcr));
-        assert!(matches!(config.inpainting(), Ok(InpaintingModel::LaMa {})));
+        assert!(matches!(config.inpainting, InpaintingModel::LaMa {}));
     }
 
     #[test]
@@ -290,7 +156,6 @@ mod tests {
                 [detection]
                 model = "koharu-layout-rfdetr-seg-2xl"
 
-                [processor."koharu-layout-rfdetr-seg-2xl"]
                 text_threshold = 0.25
                 bubble_threshold = 0.45
                 panel_threshold = 0.55
@@ -300,7 +165,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            config.detection().unwrap(),
+            config.detection,
             DetectionModel::KoharuLayoutRFDetrSeg2XL(config)
                 if config.text_threshold == Some(0.25)
                     && config.bubble_threshold == Some(0.45)
@@ -309,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn serializes_model_profiles_under_processor() {
+    fn round_trips_model_settings_under_their_stage() {
         let config = PipelineConfig {
             detection: DetectionModel::KoharuLayoutRFDetrSeg2XL(KoharuLayoutRFDetrSeg2XLConfig {
                 text_threshold: Some(0.25),
@@ -318,16 +183,15 @@ mod tests {
             ocr: OcrModel::HayaiOcr,
             translation: TranslationConfig::default(),
             inpainting: InpaintingModel::LaMa {},
-            processor: ProcessorConfig::default(),
         };
         let document = toml::to_string(&config).unwrap();
         assert!(document.contains("[detection]\nmodel = \"koharu-layout-rfdetr-seg-2xl\""));
-        assert!(document.contains("[processor.koharu-layout-rfdetr-seg-2xl]"));
+        assert!(document.contains("text_threshold = 0.25"));
         assert!(document.contains("[ocr]\nmodel = \"hayai-ocr\""));
         assert!(document.contains("[translation]"));
 
         let restored = toml::from_str::<PipelineConfig>(&document).unwrap();
         assert_eq!(restored.ocr, config.ocr);
-        assert_eq!(restored.detection().unwrap(), config.detection().unwrap());
+        assert_eq!(restored.detection, config.detection);
     }
 }

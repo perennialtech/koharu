@@ -12,10 +12,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
-use koharu_config::Config;
 use koharu_pipeline::{
-    Committer, Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus,
-    Scope, StageOutput, StopToken,
+    Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus, Scope,
+    StopToken,
 };
 use koharu_rasterizer::{CpuRasterizer, RasterOptions};
 use koharu_renderer::Renderer;
@@ -71,11 +70,7 @@ async fn run(arguments: &Arguments) -> Result<()> {
         .context("cannot initialize model runtimes")?;
     let device = koharu_ml::device(false);
     let worker = Worker {
-        pipeline: Pipeline::from_config(
-            Config::memory(pipeline_config),
-            Config::memory(provider_config),
-            device.clone(),
-        )?,
+        pipeline: Pipeline::from_config(pipeline_config, provider_config, device.clone())?,
         renderer: Renderer::new()?,
         rasterizer: CpuRasterizer::new(),
     };
@@ -208,7 +203,6 @@ impl Worker {
         session.commit(patch).await?;
         let page = page.context("page ID was not assigned")?;
         let snapshot = session.snapshot();
-        let mut committer = SessionCommitter(&mut session);
         let progress = replies.clone();
         let report = self
             .pipeline
@@ -229,7 +223,7 @@ impl Worker {
                     })),
                     ..PipelineRequest::default()
                 },
-                &mut committer,
+                &mut session,
             )
             .await?;
         if report.status == RunStatus::Stopped || stop.stopped() {
@@ -246,14 +240,5 @@ impl Worker {
             Ok(Some(Bytes::from(raster.encode_png()?)))
         })
         .await?
-    }
-}
-
-struct SessionCommitter<'a>(&'a mut Session);
-
-#[async_trait::async_trait]
-impl Committer for SessionCommitter<'_> {
-    async fn commit(&mut self, output: StageOutput) -> Result<koharu_scene::Snapshot> {
-        Ok(self.0.commit(output.patch).await?.snapshot)
     }
 }
