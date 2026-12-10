@@ -199,7 +199,7 @@ impl Model {
             cleanup_entity,
             &AssetRole::new("source")?,
             AssetInput::new(
-                Arc::<[u8]>::from(bytes.into_inner()),
+                bytes.into_inner(),
                 "image/png",
                 AssetMetadata {
                     width: Some(width),
@@ -955,7 +955,7 @@ mod tests {
         let encode = |image: &DynamicImage| {
             let mut bytes = Cursor::new(Vec::new());
             image.write_to(&mut bytes, ImageFormat::Png).unwrap();
-            Arc::<[u8]>::from(bytes.into_inner())
+            bytes.into_inner()
         };
         let patch = session
             .snapshot()
@@ -995,7 +995,7 @@ mod tests {
             Arc::new(crate::ImageCache::default()),
             Some(crate::InpaintingMask {
                 page,
-                png: encode(&DynamicImage::ImageLuma8(transient)),
+                png: encode(&DynamicImage::ImageLuma8(transient)).into(),
             }),
         );
 
@@ -1029,7 +1029,7 @@ mod tests {
                     cleanup,
                     &AssetRole::new("source")?,
                     AssetInput::new(
-                        Arc::<[u8]>::from([0]),
+                        vec![0],
                         "image/png",
                         AssetMetadata {
                             width: Some(8),

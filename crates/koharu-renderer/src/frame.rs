@@ -114,9 +114,7 @@ impl Frame {
             .collect::<HashMap<_, _>>();
         self.0
             .prepared
-            .as_ref()
-            .clone()
-            .into_frame_with_raster_sources(&raster_sources)
+            .compile_with_raster_sources(&raster_sources)
             .map_err(|error| Error::Backend(anyhow!(error)))
     }
 
@@ -169,7 +167,7 @@ impl Frame {
                 visible: true,
                 opacity: 1.0,
             },
-            ..layer.0.clone_for_frame()
+            ..(*layer.0).clone()
         }));
         let layers: Arc<[Layer]> = vec![isolated].into();
         let prepared = prepare_frame(
@@ -232,6 +230,7 @@ impl std::fmt::Debug for Layer {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct LayerData {
     pub(crate) entity: EntityId,
     pub(crate) geometry: Geometry,
@@ -242,22 +241,6 @@ pub(crate) struct LayerData {
     pub(crate) placement: Affine,
     pub(crate) node: Arc<RetainedNode>,
     pub(crate) dependencies: Arc<[RenderDependency]>,
-}
-
-impl LayerData {
-    fn clone_for_frame(&self) -> Self {
-        Self {
-            entity: self.entity,
-            geometry: self.geometry.clone(),
-            bounds: self.bounds,
-            presentation: self.presentation,
-            ancestry: self.ancestry.clone(),
-            kind: self.kind.clone(),
-            placement: self.placement,
-            node: self.node.clone(),
-            dependencies: self.dependencies.clone(),
-        }
-    }
 }
 
 impl Layer {
@@ -499,7 +482,7 @@ pub(crate) fn prepare_frame(
             }
             (
                 PreparedLayerKind::Text,
-                PreparedContent::Vector(layer.0.node.scene.as_ref().clone()),
+                PreparedContent::Vector(layer.0.node.scene.clone()),
             )
         } else {
             // Missing raster assets remain in native diagnostics and metadata but

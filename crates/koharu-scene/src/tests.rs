@@ -1130,7 +1130,7 @@ async fn assets_attach_bytes_without_decoding() {
                 page,
                 &role,
                 AssetInput::new(
-                    Arc::<[u8]>::from(&b"encoded image"[..]),
+                    &b"encoded image"[..],
                     "image/test",
                     AssetMetadata {
                         width: Some(10),
@@ -1172,7 +1172,7 @@ async fn repeated_asset_writes_rebase_over_an_unrelated_page_edit() {
                     second_page,
                     &AssetRole::new(role)?,
                     AssetInput::new(
-                        Arc::<[u8]>::from(role.as_bytes()),
+                        role.as_bytes().to_vec(),
                         "image/test",
                         AssetMetadata {
                             width: None,
@@ -1191,7 +1191,7 @@ async fn repeated_asset_writes_rebase_over_an_unrelated_page_edit() {
                 first_page,
                 &AssetRole::new("source")?,
                 AssetInput::new(
-                    Arc::<[u8]>::from(&b"source"[..]),
+                    &b"source"[..],
                     "image/test",
                     AssetMetadata {
                         width: None,
@@ -1296,7 +1296,7 @@ async fn pipeline_component_removal_and_relation_lifecycle_respect_ownership() {
                 left,
                 &role,
                 AssetInput::new(
-                    Arc::<[u8]>::from(&b"user asset"[..]),
+                    &b"user asset"[..],
                     "image/test",
                     AssetMetadata {
                         width: Some(1),

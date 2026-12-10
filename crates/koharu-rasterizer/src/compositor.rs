@@ -1171,7 +1171,7 @@ mod tests {
             },
             resources: vec![resource],
         }
-        .into_frame_with_raster_sources(&HashMap::from([(
+        .compile_with_raster_sources(&HashMap::from([(
             source,
             Arc::from(vec![255; (width * height * 4) as usize]),
         )]))

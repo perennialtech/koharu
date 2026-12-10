@@ -178,30 +178,25 @@ impl Worker {
             engines,
         } = input;
         let mut session = Session::memory().await?;
-        let mut page = None;
-        let patch = session.snapshot().patch(|edit| {
-            let id = edit.add_page(
-                PageDraft::new("page", f64::from(width), f64::from(height)),
-                At::End,
-            )?;
-            edit.set_asset(
-                id,
-                &AssetRole::new("source")?,
-                AssetInput::new(
-                    source.to_vec(),
-                    media_type,
-                    AssetMetadata {
-                        width: Some(width),
-                        height: Some(height),
-                        attributes: BTreeMap::new(),
-                    },
-                ),
-            )?;
-            page = Some(id);
-            Ok(())
-        })?;
-        session.commit(patch).await?;
-        let page = page.context("page ID was not assigned")?;
+        let mut edit = session.snapshot().edit();
+        let page = edit.add_page(
+            PageDraft::new("page", f64::from(width), f64::from(height)),
+            At::End,
+        )?;
+        edit.set_asset(
+            page,
+            &AssetRole::new("source")?,
+            AssetInput::new(
+                source,
+                media_type,
+                AssetMetadata {
+                    width: Some(width),
+                    height: Some(height),
+                    attributes: BTreeMap::new(),
+                },
+            ),
+        )?;
+        session.commit(edit.finish()?).await?;
         let snapshot = session.snapshot();
         let progress = replies.clone();
         let report = self

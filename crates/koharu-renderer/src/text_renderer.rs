@@ -831,7 +831,7 @@ mod tests {
                     },
                     kind: PreparedLayerKind::Text,
                     placement: Affine::IDENTITY.as_coeffs(),
-                    content: PreparedContent::Vector(scene),
+                    content: PreparedContent::Vector(scene.into()),
                     element_frame: None,
                 }],
             },

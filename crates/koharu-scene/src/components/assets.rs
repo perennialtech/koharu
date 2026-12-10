@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
 
 use revision::revisioned;
 use serde::{Deserialize, Serialize};
@@ -59,7 +61,7 @@ impl Asset {
 
 #[derive(Clone, Debug)]
 pub struct AssetInput {
-    pub bytes: Arc<[u8]>,
+    pub bytes: Bytes,
     pub media_type: String,
     pub metadata: AssetMetadata,
 }
@@ -67,7 +69,7 @@ pub struct AssetInput {
 impl AssetInput {
     #[must_use]
     pub fn new(
-        bytes: impl Into<Arc<[u8]>>,
+        bytes: impl Into<Bytes>,
         media_type: impl Into<String>,
         metadata: AssetMetadata,
     ) -> Self {

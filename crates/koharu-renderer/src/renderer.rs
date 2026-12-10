@@ -2372,16 +2372,16 @@ mod tests {
         );
     }
 
-    fn png(width: u32, height: u32, color: [u8; 4]) -> Arc<[u8]> {
+    fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
         let image = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
         let mut bytes = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(image)
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
-        bytes.into_inner().into()
+        bytes.into_inner()
     }
 
-    fn asset(bytes: Arc<[u8]>, width: u32, height: u32) -> AssetInput {
+    fn asset(bytes: Vec<u8>, width: u32, height: u32) -> AssetInput {
         AssetInput::new(
             bytes,
             "image/png",

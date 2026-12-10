@@ -43,30 +43,25 @@ async fn main() -> Result<()> {
             _ => "image/png",
         };
         let mut session = Session::memory().await?;
-        let mut page = None;
-        let patch = session.snapshot().patch(|edit| {
-            let id = edit.add_page(
-                PageDraft::new("page", f64::from(image.width()), f64::from(image.height())),
-                At::End,
-            )?;
-            edit.set_asset(
-                id,
-                &AssetRole::new("source")?,
-                AssetInput::new(
-                    Arc::<[u8]>::from(bytes.as_slice()),
-                    media_type,
-                    AssetMetadata {
-                        width: Some(image.width()),
-                        height: Some(image.height()),
-                        attributes: BTreeMap::new(),
-                    },
-                ),
-            )?;
-            page = Some(id);
-            Ok(())
-        })?;
-        session.commit(patch).await?;
-        let page = page.context("page ID was not assigned")?;
+        let mut edit = session.snapshot().edit();
+        let page = edit.add_page(
+            PageDraft::new("page", f64::from(image.width()), f64::from(image.height())),
+            At::End,
+        )?;
+        edit.set_asset(
+            page,
+            &AssetRole::new("source")?,
+            AssetInput::new(
+                bytes,
+                media_type,
+                AssetMetadata {
+                    width: Some(image.width()),
+                    height: Some(image.height()),
+                    attributes: BTreeMap::new(),
+                },
+            ),
+        )?;
+        session.commit(edit.finish()?).await?;
         let elapsed = Arc::new(std::sync::Mutex::new([Duration::ZERO; 2]));
         let sink = elapsed.clone();
         let snapshot = session.snapshot();
