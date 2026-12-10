@@ -468,7 +468,7 @@ mod tests {
         assert!((sd[0] - (-8.0f32.sqrt() / 64.0)).abs() < 1e-6);
 
         // Degenerate all-empty and all-full masks match Python's constants.
-        assert_eq!(signed_distance(&vec![0.0; 9], 3, 3), vec![-1.0; 9]);
-        assert_eq!(signed_distance(&vec![1.0; 9], 3, 3), vec![1.0; 9]);
+        assert_eq!(signed_distance(&[0.0; 9], 3, 3), vec![-1.0; 9]);
+        assert_eq!(signed_distance(&[1.0; 9], 3, 3), vec![1.0; 9]);
     }
 }
