@@ -44,7 +44,7 @@ pub(crate) fn main(arguments: &Arguments) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     // Returning from main would run libc atexit handlers and the C++ static
-    // destructors of libtorch, ggml-cuda and the NVIDIA Vulkan driver while
+    // destructors of LibTorch and the NVIDIA driver while
     // other threads can still call into those libraries, which crashes with
     // SIGSEGV.
     // SAFETY: nothing after this point needs to run.

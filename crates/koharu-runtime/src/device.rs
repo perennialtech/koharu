@@ -17,7 +17,7 @@ pub enum DeviceType {
     IntegratedGpu,
 }
 
-/// The process-wide device selected for Torch and llama.cpp.
+/// The process-wide device selected for model inference.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub struct Device {
     pub index: usize,

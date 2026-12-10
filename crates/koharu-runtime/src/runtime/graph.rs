@@ -10,7 +10,7 @@ use crate::{
     Device, Hardware,
     runtime::{
         DiscoverablePackage, RuntimePackage,
-        packages::{Cuda, Llama, OnnxRuntime, TensorRt, Torch},
+        packages::{Cuda, OnnxRuntime, TensorRt, Torch},
     },
 };
 
@@ -18,7 +18,6 @@ use crate::{
 pub(crate) enum Component {
     Cuda(Cuda),
     Torch(Torch),
-    Llama(Llama),
     OnnxRuntime(OnnxRuntime),
     TensorRt(TensorRt),
 }
@@ -28,7 +27,6 @@ impl Component {
         match self {
             Self::Cuda(package) => package.dependencies(hardware),
             Self::Torch(package) => package.dependencies(hardware),
-            Self::Llama(package) => package.dependencies(hardware),
             Self::OnnxRuntime(package) => package.dependencies(hardware),
             Self::TensorRt(package) => package.dependencies(hardware),
         }
@@ -38,7 +36,6 @@ impl Component {
         match self {
             Self::Cuda(package) => activate(package).await,
             Self::Torch(package) => activate(package).await,
-            Self::Llama(package) => activate(package).await,
             Self::OnnxRuntime(package) => activate(package).await,
             Self::TensorRt(package) => activate(package).await,
         }
@@ -48,7 +45,6 @@ impl Component {
         match self {
             Self::Cuda(package) => package.label(),
             Self::Torch(package) => package.label(),
-            Self::Llama(package) => package.label(),
             Self::OnnxRuntime(package) => package.label(),
             Self::TensorRt(package) => package.label(),
         }
@@ -71,12 +67,6 @@ impl From<Cuda> for Component {
 impl From<Torch> for Component {
     fn from(value: Torch) -> Self {
         Self::Torch(value)
-    }
-}
-
-impl From<Llama> for Component {
-    fn from(value: Llama) -> Self {
-        Self::Llama(value)
     }
 }
 
@@ -171,9 +161,9 @@ mod tests {
             selected: Some(0),
         };
         let mut plan = Plan::default();
-        let llama = plan.insert(Llama::LinuxCuda.into(), &hardware).unwrap();
+        let onnx = plan.insert(OnnxRuntime::Cuda13.into(), &hardware).unwrap();
         let torch = plan.insert(Torch::Cuda.into(), &hardware).unwrap();
-        plan.sequence(llama, torch);
+        plan.sequence(onnx, torch);
 
         for package in [Cuda::Runtime13, Cuda::Rtc13, Cuda::Blas13] {
             assert_eq!(
@@ -193,6 +183,6 @@ mod tests {
                 .unwrap()
         };
         assert!(position(Cuda::Rtc13.into()) < position(Cuda::Blas13.into()));
-        assert!(position(Cuda::Blas13.into()) < position(Llama::LinuxCuda.into()));
+        assert!(position(Cuda::Blas13.into()) < position(OnnxRuntime::Cuda13.into()));
     }
 }

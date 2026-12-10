@@ -22,8 +22,6 @@ koharu-bindgen = { path = "crates/koharu-bindgen" }
 koharu-config = { path = "crates/koharu-config" }
 koharu-storage = { path = "crates/koharu-storage" }
 koharu-scene = { path = "crates/koharu-scene" }
-koharu-llama = { path = "crates/koharu-llama" }
-koharu-llama-sys = { path = "crates/koharu-llama-sys" }
 koharu-runtime = { path = "crates/koharu-runtime" }
 koharu-torch = { path = "crates/koharu-torch" }
 koharu-torch-sys = { path = "crates/koharu-torch-sys" }
@@ -55,7 +53,6 @@ specta = { version = "=2.0.0-rc.28", features = ["derive", "url", "uuid"] }
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-rayon = "2.1.0"
 tracing = "0.1.44"
-tracing-core = "0.1.36"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "registry"] }
 thiserror = "2.0.21"
 blake3 = "1.8.7"
@@ -68,8 +65,6 @@ zip = { version = "9.0.2", features = ["deflate"] }
 dirs = "7.0.0"
 futures = "0.3.34"
 hf-hub = { git = "https://github.com/huggingface/hf-hub", branch = "main" }
-encoding_rs = "0.8.42"
-enumflags2 = "0.7.12"
 reqwest = { version = "0.13.5", features = ["stream", "json", "form", "blocking", "multipart"] }
 reqwest-middleware = "0.5.2"
 reqwest-retry = "0.9.1"
@@ -86,8 +81,6 @@ tempfile = "3.27.0"
 libloading = "0.9.0"
 cc = "1.5.1"
 nvml-wrapper = "0.13.0"
-minijinja = "3.0.0"
-minijinja-contrib = { version = "3.0.0", features = ["pycompat"] }
 indoc = "2.0.7"
 windows = { version = "0.62.2", features = [
     "Win32",

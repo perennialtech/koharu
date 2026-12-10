@@ -56,8 +56,7 @@ language, instructions, and generation options live under
 generation as detection, OCR, and inpainting. Provider connection settings are
 owned by `koharu-translator` under `[providers]`.
 
-The translation processor delegates provider execution and local-model
-residency to `koharu_translator::Translator`, but the translator does not load
+The translation processor delegates remote provider execution to `koharu_translator::Translator`, but the translator does not load
 or watch workflow configuration. Each result replaces the `Translation`
 component of a semantic `TextContent` entity; the selected target language is
 stored as metadata on that value. The related analysis region and presentation

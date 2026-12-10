@@ -8,7 +8,6 @@ use anyhow::Result;
 
 use crate::{Device, Hardware};
 use graph::{Component, Plan};
-use packages::Llama;
 
 pub use packages::{OnnxRuntime, TensorRt, Torch};
 
@@ -44,7 +43,6 @@ pub(crate) trait DiscoverablePackage: RuntimePackage {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Feature {
     Torch,
-    Llama,
     OnnxRuntime,
     TensorRt,
 }
@@ -78,7 +76,6 @@ impl Runtime {
         for feature in features {
             let Some(node) = (match feature {
                 Feature::Torch => plan.require::<Torch>(hardware)?,
-                Feature::Llama => plan.require::<Llama>(hardware)?,
                 Feature::OnnxRuntime => plan.require::<OnnxRuntime>(hardware)?,
                 Feature::TensorRt => plan.require::<TensorRt>(hardware)?,
             }) else {

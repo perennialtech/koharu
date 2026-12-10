@@ -1,5 +1,4 @@
 use anyhow::{Context, ensure};
-use koharu_llama::llama_backend::LlamaBackend;
 use koharu_runtime::OnnxRuntime;
 use koharu_runtime::{Hardware, Runtime};
 use tokio::sync::OnceCell;
@@ -10,13 +9,10 @@ pub mod comic_text_bubble_detector;
 pub mod hayai_ocr;
 pub mod koharu_layout_rfdetr_seg_2xl;
 pub mod lama;
-pub mod llm;
 
-pub use koharu_llama as llama;
 pub use koharu_runtime::{Backend, Device, DeviceType, Feature};
 pub use koharu_torch as torch;
 
-static LLAMA: OnceCell<LlamaBackend> = OnceCell::const_new();
 static ONNX: OnceCell<ort::environment::Environment> = OnceCell::const_new();
 struct Initialized {
     device: Device,
@@ -39,14 +35,6 @@ pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
                 .await
                 .context("failed to initialize runtimes")?;
 
-            if features.contains(&Feature::Llama) {
-                LLAMA
-                    .get_or_try_init(|| async {
-                        koharu_llama::send_logs_to_tracing(koharu_llama::LogOptions::default());
-                        LlamaBackend::init().context("failed to initialize llama.cpp backend")
-                    })
-                    .await?;
-            }
             if features.contains(&Feature::OnnxRuntime) {
                 ONNX.get_or_try_init(|| async {
                     let library = OnnxRuntime::Cuda13.library().await?;
@@ -100,12 +88,6 @@ pub(crate) fn initialized(feature: Feature) -> bool {
 pub(crate) fn onnx_environment() -> anyhow::Result<&'static ort::environment::Environment> {
     ONNX.get()
         .context("ONNX Runtime was not included in process initialization")
-}
-
-/// Returns the initialized process-wide llama.cpp backend.
-#[must_use]
-pub fn llama_backend() -> Option<&'static LlamaBackend> {
-    LLAMA.get()
 }
 
 /// Releases the shared TensorRT-RTX activation scratch buffer on `device`, if

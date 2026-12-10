@@ -1,20 +1,10 @@
-# Koharu Translator
+# Koharu translator
 
-koharu-translator provides one segment-preserving translation interface for
-local GGUF models and hosted providers.
+Translation engines receive ordered text segments. The translator tries the
+requested engines in order and accepts the first response with one translation
+per segment. A nonblank source requires a nonblank translation.
 
-Model metadata is provider-neutral: each model has a stable provider ID, a
-display name, and (for local models) selectable GGUF quantizations. Every
-provider module owns its connection config, defaults, request mapping, and
-model catalog or discovery.
-
-The crate owns only provider connectivity. Provider settings such as base URLs
-are persisted under `[providers]`; credentials remain in the platform keychain.
-Translation model selection, target language, instructions, and generation
-options belong to the caller. `koharu-pipeline` owns those values as the
-configuration of its translation processor.
-
-`Translator` is an execution engine. A caller supplies a `ModelSelection`,
-`GenerationConfig`, and `TranslationRequest` for each operation. The engine
-keeps the selected local model resident when possible and reads live provider
-connection settings without owning workflow configuration.
+Machine translation engines receive text. Vision-capable engines can also
+receive the page image and request instructions. The server configures provider
+endpoints and model names at startup. See the [server configuration](../../README.md#configuration)
+for credentials and per-request options.

@@ -12,7 +12,6 @@ keywords.workspace = true
 publish.workspace = true
 
 [dependencies]
-koharu-llama = { workspace = true }
 koharu-runtime = { workspace = true }
 koharu-tensorrt = { workspace = true }
 koharu-torch = { workspace = true }
@@ -21,11 +20,8 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 image = { workspace = true }
 imageproc = { workspace = true }
-encoding_rs = { workspace = true }
 fast_image_resize = { workspace = true }
 half = { workspace = true }
-minijinja = { workspace = true }
-minijinja-contrib = { workspace = true }
 ort = { workspace = true }
 rayon = { workspace = true }
 safetensors = { workspace = true }
