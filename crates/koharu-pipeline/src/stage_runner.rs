@@ -1,7 +1,4 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use koharu_scene::{EntityId, Patch};
 
@@ -9,7 +6,6 @@ use crate::{
     ErrorKind, PipelineConfig, PipelineError, Progress, ProgressSink, Stage, StopToken,
     accelerator::AcceleratorGate,
     progress,
-    resources::ResourceMonitor,
     stages::{StageInput, Stages},
 };
 
@@ -23,11 +19,10 @@ impl StageRunner {
         config: PipelineConfig,
         translator: koharu_translator::Translator,
         device: &koharu_ml::Device,
-        resources: Arc<ResourceMonitor>,
     ) -> Self {
         Self {
             stages: Stages::new(config, translator, device),
-            accelerator: AcceleratorGate::new(device, resources),
+            accelerator: AcceleratorGate::new(device),
         }
     }
 

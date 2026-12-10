@@ -10,7 +10,6 @@ mod pipeline;
 mod progress;
 mod report;
 mod request;
-mod resources;
 mod scheduler;
 mod scope;
 mod stage;
@@ -23,7 +22,6 @@ pub use pipeline::Pipeline;
 pub use progress::{Progress, ProgressSink};
 pub use report::{Committer, Report, RunStatus, StageOutput};
 pub use request::{InpaintingMask, Operation, Request, RequestTranslation, StopToken};
-pub use resources::{DeviceResources, ResourceSnapshot};
 pub use scope::{Bounds, Scope};
 pub use stage::Stage;
 pub use stages::{

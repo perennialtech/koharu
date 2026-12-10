@@ -49,6 +49,6 @@ async fn install() -> Result<PathBuf> {
 
 pub(super) async fn activate() -> Result<PathBuf> {
     let library = install().await?.join(ROOT).join(LIBRARY);
-    load_library(&library)?;
+    std::mem::forget(load_library(&library)?);
     Ok(library)
 }

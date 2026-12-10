@@ -51,7 +51,7 @@ async fn install() -> Result<PathBuf> {
 pub(super) async fn activate() -> Result<()> {
     let directory = install().await?;
     for library in LIBRARIES {
-        load_library(directory.join(library))?;
+        std::mem::forget(load_library(directory.join(library))?);
     }
     Ok(())
 }

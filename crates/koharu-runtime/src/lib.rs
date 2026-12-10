@@ -12,7 +12,7 @@ pub mod download;
 
 pub use device::{Backend, Device, DeviceType};
 pub use hardware::gpu;
-pub use runtime::{Feature, initialize};
+pub use runtime::{Feature, cuda_memory, initialize};
 pub use source::HuggingFaceFile;
 pub use store::Store;
 

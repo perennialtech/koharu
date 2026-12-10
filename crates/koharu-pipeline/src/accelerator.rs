@@ -1,38 +1,29 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
-use crate::{Stage, resources::ResourceMonitor, stages::Stages};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+use crate::{Stage, stages::Stages};
 
 pub(crate) struct AcceleratorGate {
     device: koharu_ml::Device,
-    resources: Arc<ResourceMonitor>,
-    lane: Option<Arc<tokio::sync::Semaphore>>,
-}
-
-pub(crate) struct AcceleratorPermit {
-    _lane: Option<tokio::sync::OwnedSemaphorePermit>,
+    lane: Option<Semaphore>,
 }
 
 impl AcceleratorGate {
-    pub(crate) fn new(device: &koharu_ml::Device, resources: Arc<ResourceMonitor>) -> Self {
-        let accelerated = device.backend != koharu_ml::Backend::Cpu
-            && device.device_type != koharu_ml::DeviceType::Cpu;
+    pub(crate) fn new(device: &koharu_ml::Device) -> Self {
         Self {
             device: device.clone(),
-            resources,
-            // Heterogeneous CUDA model pairs took 2.5-4x longer together than
-            // back-to-back on the target workload. Keep accelerator work
-            // serialized while loaded weights remain resident between pages.
-            lane: accelerated.then(|| Arc::new(tokio::sync::Semaphore::new(1))),
+            // Heterogeneous CUDA model pairs took 2.5–4 times longer together
+            // than back-to-back on the target workload.
+            lane: (device.backend == koharu_ml::Backend::Cuda).then(|| Semaphore::new(1)),
         }
     }
 
-    pub(crate) async fn acquire(&self) -> AcceleratorPermit {
-        let Some(lane) = self.lane.as_ref() else {
-            return AcceleratorPermit::cpu();
-        };
-        AcceleratorPermit::accelerator(
-            lane.clone()
-                .acquire_owned()
+    pub(crate) async fn acquire(&self) -> Option<SemaphorePermit<'_>> {
+        Some(
+            self.lane
+                .as_ref()?
+                .acquire()
                 .await
                 .expect("accelerator lane is never closed"),
         )
@@ -42,38 +33,28 @@ impl AcceleratorGate {
         koharu_ml::release_scratch(&self.device);
     }
 
-    pub(crate) async fn recover(&self, stage: Stage, stages: &Stages) -> AcceleratorPermit {
-        let permit = self.acquire().await;
-        if self.lane.is_none() {
-            return permit;
+    pub(crate) async fn recover(
+        &self,
+        requested: Stage,
+        stages: &Stages,
+    ) -> Option<SemaphorePermit<'_>> {
+        let permit = self.acquire().await?;
+        for stage in Stage::ALL {
+            if stage != requested && stages.unload(stage) {
+                tracing::debug!(%stage, "unloaded model while recovering from memory pressure");
+            }
         }
-        let unloaded = unload_other_models(stage, stages);
-        koharu_ml::release_scratch(&self.device);
-        if unloaded {
-            let mut changed = self.resources.subscribe();
-            let _ = tokio::time::timeout(Duration::from_millis(600), changed.changed()).await;
+        self.release_scratch();
+        // Give the driver a sampling interval to reclaim freed allocations.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let device = self.device.index;
+        let sample = tokio::task::spawn_blocking(move || koharu_ml::cuda_memory(device));
+        match tokio::time::timeout(Duration::from_millis(500), sample).await {
+            Ok(Ok(Ok((free, total)))) => {
+                tracing::debug!(device, free, total, "CUDA memory before retry")
+            }
+            result => tracing::debug!(?result, "CUDA memory sample unavailable before retry"),
         }
-        permit
+        Some(permit)
     }
-}
-
-impl AcceleratorPermit {
-    fn accelerator(lane: tokio::sync::OwnedSemaphorePermit) -> Self {
-        Self { _lane: Some(lane) }
-    }
-
-    fn cpu() -> Self {
-        Self { _lane: None }
-    }
-}
-
-fn unload_other_models(requested: Stage, stages: &Stages) -> bool {
-    let mut unloaded = false;
-    for stage in Stage::ALL {
-        if stage != requested && stages.unload(stage) {
-            unloaded = true;
-            tracing::debug!(%stage, "unloaded model while recovering from memory pressure");
-        }
-    }
-    unloaded
 }

@@ -1,6 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::c_int,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use strum::EnumProperty;
 use walkdir::WalkDir;
 
@@ -158,10 +162,36 @@ impl Cuda {
     pub(super) async fn activate(self) -> Result<()> {
         let directory = self.install().await?;
         for library in self.library_paths(&directory)? {
-            load_library(library)?;
+            let library = load_library(library)?;
+            if self == Self::Runtime13 {
+                let _ = CUDART.set(library);
+            } else {
+                std::mem::forget(library);
+            }
         }
         Ok(())
     }
+}
+
+static CUDART: OnceLock<libloading::Library> = OnceLock::new();
+
+/// Samples free and total bytes on a CUDA device after runtime activation.
+pub fn cuda_memory(device: usize) -> Result<(usize, usize)> {
+    let runtime = CUDART.get().context("CUDA runtime is not active")?;
+    let device = c_int::try_from(device)?;
+    let (mut free, mut total) = (0, 0);
+    // The handle owns these CUDA runtime API symbols for the process lifetime.
+    // Device selection and the query must execute on the same thread.
+    unsafe {
+        let select = runtime.get::<unsafe extern "C" fn(c_int) -> c_int>(b"cudaSetDevice\0")?;
+        let query = runtime
+            .get::<unsafe extern "C" fn(*mut usize, *mut usize) -> c_int>(b"cudaMemGetInfo\0")?;
+        let status = select(device);
+        ensure!(status == 0, "cudaSetDevice failed with status {status}");
+        let status = query(&mut free, &mut total);
+        ensure!(status == 0, "cudaMemGetInfo failed with status {status}");
+    }
+    Ok((free, total))
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ pub mod hayai_ocr;
 pub mod koharu_layout_rfdetr_seg_2xl;
 pub mod lama;
 
-pub use koharu_runtime::{Backend, Device, DeviceType, Feature};
+pub use koharu_runtime::{Backend, Device, DeviceType, Feature, cuda_memory};
 
 struct Initialized {
     onnx: Option<ort::environment::Environment>,

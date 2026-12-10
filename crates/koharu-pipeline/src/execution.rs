@@ -13,7 +13,6 @@ use crate::{
     RequestTranslation, RunStatus, Stage, StageOutput, StopToken,
     images::ImageCache,
     progress,
-    resources::ResourceMonitor,
     scheduler::Scheduler,
     scope::NormalizedScope,
     stage_runner::{StageCompletion, StageJob, StageOutcome, StageRunner},
@@ -21,8 +20,7 @@ use crate::{
 };
 
 pub(crate) struct Execution<'a> {
-    runner: Arc<StageRunner>,
-    resources: Arc<ResourceMonitor>,
+    runner: &'a StageRunner,
     committer: &'a mut dyn Committer,
     stop: StopToken,
     progress: Option<ProgressSink>,
@@ -41,8 +39,7 @@ pub(crate) struct Execution<'a> {
 
 impl<'a> Execution<'a> {
     pub(crate) fn new(
-        runner: Arc<StageRunner>,
-        resources: Arc<ResourceMonitor>,
+        runner: &'a StageRunner,
         snapshot: Snapshot,
         request: Request,
         committer: &'a mut dyn Committer,
@@ -75,7 +72,6 @@ impl<'a> Execution<'a> {
 
         Ok(Self {
             runner,
-            resources,
             committer,
             stop: request.stop,
             progress: request.progress,
@@ -98,10 +94,7 @@ impl<'a> Execution<'a> {
             return Ok(self.report(RunStatus::Stopped));
         }
 
-        self.resources.start();
-        self.resources.wait_for_sample().await;
-
-        let runner = self.runner.clone();
+        let runner = self.runner;
         let mut running = FuturesUnordered::new();
         loop {
             while let Some(job) = self.take_ready_job() {

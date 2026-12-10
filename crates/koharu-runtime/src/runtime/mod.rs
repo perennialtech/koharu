@@ -1,4 +1,5 @@
 mod cuda;
+pub use cuda::cuda_memory;
 mod onnx;
 mod tensorrt;
 mod torch;
@@ -63,15 +64,14 @@ pub async fn initialize(features: &[Feature]) -> Result<Option<PathBuf>> {
     Ok(onnx_library)
 }
 
-fn load_library(path: impl AsRef<Path>) -> Result<()> {
+fn load_library(path: impl AsRef<Path>) -> Result<libloading::Library> {
     use libloading::os::unix::{Library, RTLD_LAZY, RTLD_LOCAL};
 
     let path = path.as_ref().canonicalize()?;
     // The process keeps native runtimes resident while model threads use them.
     let library = unsafe { Library::open(Some(&path), RTLD_LAZY | RTLD_LOCAL) }
         .with_context(|| format!("failed to activate {}", path.display()))?;
-    std::mem::forget(library);
-    Ok(())
+    Ok(library.into())
 }
 
 #[cfg(test)]
