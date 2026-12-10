@@ -3795,33 +3795,40 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "skipping for now"]
-    fn layout_baselines_horizontal_follow_font_metrics() -> anyhow::Result<()> {
+    fn multiline_baselines_follow_font_metrics_and_inline_ink_alignment() -> anyhow::Result<()> {
         let font = any_system_font();
         let font_size = 16.0;
-        let layout = TextLayout::new(&font)
-            .with_font_size(font_size)
-            .with_writing_mode(WritingMode::Horizontal)
-            .run("A\nB\nC")?;
-
-        assert!(layout.lines.len() >= 2);
-
         let metrics = font
             .skrifa_ref()?
             .metrics(Size::new(font_size), font.location());
-        let ascent = metrics.ascent;
-        let descent = -metrics.descent;
-        let line_height = (ascent + descent + metrics.leading).max(font_size);
+        let line_height = (metrics.ascent - metrics.descent + metrics.leading).max(font_size);
 
-        let base_x = layout.lines[0].baseline.0;
-        for line in &layout.lines {
-            assert_approx_eq(line.baseline.0, base_x);
+        for mode in [WritingMode::Horizontal, WritingMode::VerticalRl] {
+            let layout = TextLayout::new(&font)
+                .with_font_size(font_size)
+                .with_writing_mode(mode);
+            for text in ["A\nB\nC", "A\nA\nA"] {
+                let run = layout.run(text)?;
+                assert_eq!(run.lines.len(), 3);
+                // Inline origins align visible ink, which can give different
+                // glyphs different baselines. Each must match its isolated line.
+                for (line, text) in run.lines.iter().zip(text.lines()) {
+                    let single = layout.run(text)?;
+                    let expected = single.lines[0].baseline;
+                    match mode {
+                        WritingMode::Horizontal => assert_approx_eq(line.baseline.0, expected.0),
+                        WritingMode::VerticalRl => assert_approx_eq(line.baseline.1, expected.1),
+                    }
+                }
+                for pair in run.lines.windows(2) {
+                    let advance = match mode {
+                        WritingMode::Horizontal => pair[1].baseline.1 - pair[0].baseline.1,
+                        WritingMode::VerticalRl => pair[0].baseline.0 - pair[1].baseline.0,
+                    };
+                    assert_approx_eq(advance, line_height);
+                }
+            }
         }
-        for i in 1..layout.lines.len() {
-            let dy = layout.lines[i].baseline.1 - layout.lines[i - 1].baseline.1;
-            assert_approx_eq(dy, line_height);
-        }
-
         Ok(())
     }
 
@@ -3838,37 +3845,6 @@ mod tests {
         for (line, expected) in layout.lines.iter().zip(["A", "B", "C"]) {
             assert_eq!(&text[line.range.clone()], expected);
             assert_eq!(line.glyphs.len(), 1);
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "skipping for now"]
-    fn layout_baselines_vertical_follow_font_metrics() -> anyhow::Result<()> {
-        let font = any_system_font();
-        let font_size = 16.0;
-        let layout = TextLayout::new(&font)
-            .with_font_size(font_size)
-            .with_writing_mode(WritingMode::VerticalRl)
-            .run("A\nB\nC")?;
-
-        assert!(layout.lines.len() >= 2);
-
-        let metrics = font
-            .skrifa_ref()?
-            .metrics(Size::new(font_size), font.location());
-        let ascent = metrics.ascent;
-        let descent = -metrics.descent;
-        let line_height = (ascent + descent + metrics.leading).max(font_size);
-        let base_y = layout.lines[0].baseline.1;
-        for line in &layout.lines {
-            assert_approx_eq(line.baseline.1, base_y);
-        }
-
-        for i in 1..layout.lines.len() {
-            let dx = layout.lines[i - 1].baseline.0 - layout.lines[i].baseline.0;
-            assert_approx_eq(dx, line_height);
         }
 
         Ok(())
