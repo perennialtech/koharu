@@ -110,17 +110,7 @@ impl TranslationRequest {
     }
 }
 
-pub(crate) struct EncodedImage {
-    pub(crate) data: String,
-}
-
-impl EncodedImage {
-    pub(crate) fn data_url(&self) -> String {
-        format!("data:image/jpeg;base64,{}", self.data)
-    }
-}
-
-pub(crate) fn encode_image(image: &DynamicImage) -> anyhow::Result<EncodedImage> {
+pub(crate) fn image_data_url(image: &DynamicImage) -> anyhow::Result<String> {
     let rgb = image.to_rgb8();
     let mut bytes = Cursor::new(Vec::new());
     JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
@@ -131,9 +121,9 @@ pub(crate) fn encode_image(image: &DynamicImage) -> anyhow::Result<EncodedImage>
             image::ExtendedColorType::Rgb8,
         )
         .context("failed to encode translation image")?;
-    Ok(EncodedImage {
-        data: STANDARD.encode(bytes.into_inner()),
-    })
+    let mut url = String::from("data:image/jpeg;base64,");
+    STANDARD.encode_string(bytes.into_inner(), &mut url);
+    Ok(url)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

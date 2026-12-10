@@ -1,9 +1,8 @@
+mod chat;
 mod deepl;
 mod deeplx;
 mod google;
 mod microsoft;
-mod openai_compatible;
-mod openrouter;
 
 use anyhow::{Context, bail};
 use reqwest::{Client, RequestBuilder, StatusCode, header::HeaderMap};
@@ -33,9 +32,20 @@ pub(crate) async fn translate(
         Provider::DeepL => deepl::translate(client, request).await,
         Provider::DeepLx => deeplx::translate(client, providers, request).await,
         Provider::OpenAiCompatible => {
-            openai_compatible::translate(client, providers, model()?, generation, request).await
+            chat::ChatEndpoint::Compatible(
+                providers
+                    .openai_compatible_base_url
+                    .as_ref()
+                    .context("openai-compatible requires a base URL")?,
+            )
+            .translate(client, model()?, generation, request)
+            .await
         }
-        Provider::OpenRouter => openrouter::translate(client, model()?, generation, request).await,
+        Provider::OpenRouter => {
+            chat::ChatEndpoint::OpenRouter
+                .translate(client, model()?, generation, request)
+                .await
+        }
     }
 }
 
