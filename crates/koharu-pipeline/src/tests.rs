@@ -89,7 +89,7 @@ fn pipeline(translation: TranslationConfig) -> Pipeline {
     Pipeline::from_config(
         config,
         koharu_translator::ProvidersConfig::default(),
-        koharu_ml::Device::cpu(),
+        koharu_ml::Device::Cpu,
     )
     .unwrap()
 }
@@ -246,8 +246,14 @@ mod translation {
             },
             ..Default::default()
         };
-        let pipeline =
-            Pipeline::from_config(config, providers(&listener), koharu_ml::Device::cuda(0))?;
+        let pipeline = Pipeline::from_config(
+            config,
+            providers(&listener),
+            koharu_ml::Device::Cuda {
+                index: 0,
+                compute_capability: 86,
+            },
+        )?;
         let (base, _) = page_with_text(None).await?;
         let stop = StopToken::default();
         let request = Request {
@@ -308,7 +314,7 @@ mod translation {
         let stages = Stages::new(
             PipelineConfig::default(),
             translator,
-            &koharu_ml::Device::cpu(),
+            &koharu_ml::Device::Cpu,
         );
         let role = AssetRole::new("source")?;
         let mt = Provider::DeepLx;

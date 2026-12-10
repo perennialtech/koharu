@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct TypesettingConfig {
     pub font_families: Vec<String>,

@@ -45,7 +45,7 @@ impl StageProcessor for Processor {
     }
 
     async fn load(&self) -> Result<()> {
-        self.model.ensure(|| Model::load(self.device.clone())).await
+        self.model.ensure(|| Model::load(self.device)).await
     }
 
     async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {

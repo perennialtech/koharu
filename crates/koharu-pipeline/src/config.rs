@@ -1,10 +1,9 @@
 use koharu_translator::{GenerationConfig, Language, Provider};
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 use crate::stages::KoharuLayoutRFDetrSeg2XLConfig;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PipelineConfig {
     pub detection: DetectionModel,
@@ -26,13 +25,13 @@ impl Default for PipelineConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranslationConfig {
     /// Engines to try in order until one returns a complete translation.
     pub engines: Vec<Provider>,
     pub generation: GenerationConfig,
-    #[specta(type = String)]
+
     pub target_language: Language,
     pub instructions: Option<String>,
 }
@@ -54,21 +53,21 @@ impl PipelineConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "model")]
 pub enum DetectionModel {
     #[serde(rename = "koharu-layout-rfdetr-seg-2xl")]
     KoharuLayoutRFDetrSeg2XL(KoharuLayoutRFDetrSeg2XLConfig),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "model")]
 pub enum OcrModel {
     #[serde(rename = "hayai-ocr")]
     HayaiOcr,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "model")]
 pub enum InpaintingModel {
     #[serde(rename = "lama")]

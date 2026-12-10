@@ -8,11 +8,10 @@ use koharu_scene::{
     EntityId, FitsTo, FlowsIn, Geometry, Inside, Presents, RecognizedFrom, RelationSpec, Snapshot,
 };
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 use crate::Stage;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, Type)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Bounds {
     pub x: f64,
     pub y: f64,
@@ -46,7 +45,7 @@ impl Bounds {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "scope", content = "value", rename_all = "snake_case")]
 pub enum Scope {
     #[default]

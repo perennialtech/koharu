@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 use crate::{ProgressSink, Scope, Stage};
 use koharu_scene::EntityId;
@@ -14,7 +13,7 @@ pub struct InpaintingMask {
     pub png: Arc<[u8]>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, Type)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
     #[default]

@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 #[derive(
     Clone,
@@ -12,7 +11,6 @@ use specta::Type;
     PartialEq,
     PartialOrd,
     Serialize,
-    Type,
     strum::Display,
     strum::EnumIter,
     strum::EnumString,

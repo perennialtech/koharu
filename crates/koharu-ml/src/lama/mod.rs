@@ -7,7 +7,6 @@ mod tensorrt;
 
 use anyhow::{Context, Result};
 use image::{DynamicImage, GrayImage, RgbImage};
-use koharu_runtime::Backend;
 
 use crate::backend::torch_device;
 
@@ -34,11 +33,8 @@ enum Network {
 
 impl LaMa {
     pub async fn load(device: crate::Device) -> Result<Self> {
-        if device.backend == Backend::Cuda
-            && device.compute_capability() >= 80
-            && crate::initialized(crate::Feature::TensorRt)
-        {
-            let network = tensorrt::Network::load(u32::try_from(device.index)?)
+        if let Some(index) = crate::backend::tensorrt_device(device, 80) {
+            let network = tensorrt::Network::load(index)
                 .await
                 .context("failed to load LaMa-Halo on TensorRT-RTX")?;
             return Ok(Self {

@@ -9,7 +9,6 @@ mod processor;
 
 use anyhow::{Context, Result};
 use image::DynamicImage;
-use koharu_runtime::Backend;
 
 pub use self::processor::{ComicTextBubbleDetection, ComicTextBubbleLabel};
 
@@ -34,15 +33,11 @@ impl ComicTextBubbleDetector {
     pub const RECOMMENDED_BUBBLE_THRESHOLD: f32 = 0.5;
 
     pub async fn load(device: crate::Device) -> Result<Self> {
-        let model = if device.backend == Backend::Cuda
-            && device.compute_capability() >= 75
-            && crate::initialized(crate::Feature::TensorRt)
-        {
+        let model = if let Some(index) = crate::backend::tensorrt_device(device, 75) {
             let path = TENSORRT_MODEL
                 .resolve()
                 .await
                 .context("failed to resolve comic text and bubble detector TensorRT model")?;
-            let index = u32::try_from(device.index)?;
             tokio_rayon::spawn(move || Model::load_tensorrt(index, &path))
                 .await
                 .context("failed to load comic text and bubble detector on TensorRT-RTX")?

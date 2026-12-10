@@ -176,7 +176,7 @@ impl Cuda {
 static CUDART: OnceLock<libloading::Library> = OnceLock::new();
 
 /// Samples free and total bytes on a CUDA device after runtime activation.
-pub fn cuda_memory(device: usize) -> Result<(usize, usize)> {
+pub fn cuda_memory(device: u32) -> Result<(usize, usize)> {
     let runtime = CUDART.get().context("CUDA runtime is not active")?;
     let device = c_int::try_from(device)?;
     let (mut free, mut total) = (0, 0);

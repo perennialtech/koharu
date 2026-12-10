@@ -2,7 +2,6 @@ use std::{fmt, str::FromStr};
 
 use revision::revisioned;
 use serde::{Deserialize, Serialize};
-use specta::Type;
 use uuid::Uuid;
 
 use crate::{Error, Result};
@@ -11,7 +10,7 @@ macro_rules! entity_id {
     ($name:ident) => {
         #[revisioned(revision = 1)]
         #[derive(
-            Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type,
+            Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
         )]
         #[serde(transparent)]
         pub struct $name(Uuid);
@@ -45,9 +44,7 @@ macro_rules! entity_id {
 entity_id!(EntityId);
 entity_id!(RelationId);
 
-#[derive(
-    Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type,
-)]
+#[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProjectId(pub(crate) koharu_storage::DocumentId);
 
@@ -66,7 +63,7 @@ impl FromStr for ProjectId {
 }
 
 #[revisioned(revision = 1)]
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProducerId(String);
 

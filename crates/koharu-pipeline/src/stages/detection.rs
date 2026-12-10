@@ -35,7 +35,6 @@ use koharu_scene::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 use super::{StageInput, StageProcessor, finish, generation};
 use crate::{DetectionModel, ModelCell};
@@ -252,7 +251,7 @@ pub fn replay_detection_page(
     replay
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KoharuLayoutRFDetrSeg2XLConfig {
     pub text_threshold: Option<f32>,
@@ -323,7 +322,7 @@ impl StageProcessor for Processor {
 
     async fn load(&self) -> Result<()> {
         self.model
-            .ensure(|| Model::load(self.device.clone(), &self.config))
+            .ensure(|| Model::load(self.device, &self.config))
             .await
     }
 
@@ -351,7 +350,7 @@ struct Model {
 impl Model {
     async fn load(device: koharu_ml::Device, config: &DetectionModel) -> Result<Self> {
         let DetectionModel::KoharuLayoutRFDetrSeg2XL(config) = config;
-        let network = KoharuLayoutRFDetrSeg2XL::load(device.clone())
+        let network = KoharuLayoutRFDetrSeg2XL::load(device)
             .await?
             .with_bubble_proposals();
         let bubbles = ComicTextBubbleDetector::load(device).await?;
@@ -3299,7 +3298,7 @@ mod tests {
                 bubble_threshold: Some(f32::NAN),
                 panel_threshold: Some(0.55),
             }),
-            koharu_ml::Device::cpu(),
+            koharu_ml::Device::Cpu,
         );
 
         let DetectionModel::KoharuLayoutRFDetrSeg2XL(settings) = &processor.config;
@@ -3338,7 +3337,7 @@ mod tests {
         );
         let processor = Processor::new(
             DetectionModel::KoharuLayoutRFDetrSeg2XL(KoharuLayoutRFDetrSeg2XLConfig::default()),
-            koharu_ml::Device::cpu(),
+            koharu_ml::Device::Cpu,
         );
 
         assert!(processor.skip(&input).unwrap());
@@ -4062,7 +4061,7 @@ mod tests {
         let mut input = StageInput::new(snapshot, page, None, None, Default::default(), None);
         let detector = Processor::new(
             DetectionModel::KoharuLayoutRFDetrSeg2XL(Default::default()),
-            koharu_ml::Device::cpu(),
+            koharu_ml::Device::Cpu,
         );
         let generation = generation(super::PRODUCER, super::MODEL_ID)?;
         for x in [46., 54.] {
@@ -4134,7 +4133,7 @@ mod tests {
         let mut input = StageInput::new(snapshot, page, None, None, Default::default(), None);
         let detector = Processor::new(
             DetectionModel::KoharuLayoutRFDetrSeg2XL(Default::default()),
-            koharu_ml::Device::cpu(),
+            koharu_ml::Device::Cpu,
         );
         for (run, &selection) in selections.iter().enumerate() {
             input.region = selection;

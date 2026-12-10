@@ -3,12 +3,6 @@
 version = 4
 
 [[package]]
-name = "Inflector"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3"
-
-[[package]]
 name = "ab_glyph"
 version = "0.2.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2524,7 +2518,6 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-rayon",
  "tracing",
@@ -2552,7 +2545,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "specta",
  "strum",
  "tempfile",
  "tokio",
@@ -2604,7 +2596,6 @@ dependencies = [
  "serde",
  "serde_json",
  "skrifa 0.49.0",
- "specta",
  "thiserror",
  "tokio",
  "tokio-rayon",
@@ -2636,7 +2627,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "toml",
  "tracing",
  "walkdir",
  "zip",
@@ -2656,7 +2646,6 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
- "specta",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2705,7 +2694,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "revision",
  "serde",
- "specta",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2773,7 +2761,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "specta",
  "strum",
  "thiserror",
  "tokio",
@@ -4959,30 +4946,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "specta"
-version = "2.0.0-rc.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fa60a95f1bed059a9e9b1f4052dfa8fee47813c429223c8590b338f719ac12e"
-dependencies = [
- "rustc_version",
- "specta-macros",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "specta-macros"
-version = "2.0.0-rc.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7eeb2926ce0ef69a996fb8ad805c39936d47b6f02b327eca79cb207645ac8686"
-dependencies = [
- "Inflector",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

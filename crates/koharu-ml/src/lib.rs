@@ -8,7 +8,7 @@ pub mod hayai_ocr;
 pub mod koharu_layout_rfdetr_seg_2xl;
 pub mod lama;
 
-pub use koharu_runtime::{Backend, Device, DeviceType, Feature, cuda_memory};
+pub use koharu_runtime::{Device, Feature, cuda_memory};
 
 struct Initialized {
     onnx: Option<ort::environment::Environment>,
@@ -57,12 +57,12 @@ pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
 #[must_use]
 pub fn device(cpu: bool) -> Device {
     if cpu {
-        Device::cpu()
-    } else if let Some(device) = koharu_runtime::gpu() {
-        device.clone()
+        Device::Cpu
+    } else if let Some((device, _)) = koharu_runtime::gpu() {
+        device
     } else {
         tracing::warn!("GPU is not available, falling back to CPU");
-        Device::cpu()
+        Device::Cpu
     }
 }
 
@@ -84,9 +84,8 @@ pub(crate) fn onnx_environment() -> anyhow::Result<&'static ort::environment::En
 /// Releases the shared TensorRT-RTX activation scratch buffer on `device`, if
 /// TensorRT-RTX was initialized on a CUDA device.
 pub fn release_scratch(device: &Device) {
-    if device.backend == Backend::Cuda
+    if let Device::Cuda { index, .. } = *device
         && initialized(Feature::TensorRt)
-        && let Ok(index) = u32::try_from(device.index)
     {
         koharu_tensorrt::release_scratch(index);
     }

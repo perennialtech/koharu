@@ -34,6 +34,3 @@ fast-glob = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 strum = { workspace = true }
-
-[dev-dependencies]
-toml = { workspace = true }

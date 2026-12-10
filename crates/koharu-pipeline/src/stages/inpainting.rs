@@ -70,7 +70,7 @@ impl StageProcessor for Processor {
     }
 
     async fn load(&self) -> Result<()> {
-        self.model.ensure(|| Model::load(self.device.clone())).await
+        self.model.ensure(|| Model::load(self.device)).await
     }
 
     async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {
@@ -1063,7 +1063,7 @@ mod tests {
                 png: Arc::<[u8]>::from([]),
             }),
         );
-        let processor = Processor::new(koharu_ml::Device::cpu());
+        let processor = Processor::new(koharu_ml::Device::Cpu);
 
         assert!(processor.skip(&automatic).unwrap());
         assert!(!processor.skip(&manual).unwrap());

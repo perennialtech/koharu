@@ -14,7 +14,6 @@ mod tensorrt;
 
 use anyhow::{Context, Result};
 use image::DynamicImage;
-use koharu_runtime::Backend;
 
 pub use self::{
     config::{KoharuLayoutRFDetrSeg2XLConfig, KoharuLayoutThresholds},
@@ -60,14 +59,10 @@ impl KoharuLayoutRFDetrSeg2XL {
         let config = KoharuLayoutRFDetrSeg2XLConfig::from_file(&config_path)?;
         let processor = KoharuLayoutRFDetrImageProcessor::new(&config)?;
         // TensorRT-RTX runs on Turing and newer, in processes that initialized it.
-        let model = if device.backend == Backend::Cuda
-            && device.compute_capability() >= 75
-            && crate::initialized(crate::Feature::TensorRt)
-        {
+        let model = if let Some(index) = crate::backend::tensorrt_device(device, 75) {
             let (network, mask_head) =
                 tokio::try_join!(TENSORRT_NETWORK.resolve(), TENSORRT_MASK_HEAD.resolve())
                     .context("failed to resolve KoharuLayout RF-DETR TensorRT models")?;
-            let index = u32::try_from(device.index)?;
             tokio_rayon::spawn(move || Model::load_tensorrt(index, &network, &mask_head))
                 .await
                 .context("failed to load KoharuLayout RF-DETR on TensorRT-RTX")?
@@ -132,7 +127,7 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("benches/fixtures/object_detection/1.jpg"),
         )?;
-        let mut model = KoharuLayoutRFDetrSeg2XL::load(crate::Device::cpu()).await?;
+        let mut model = KoharuLayoutRFDetrSeg2XL::load(crate::Device::Cpu).await?;
         let result = model.inference(&image)?;
 
         // ONNX Runtime CPU FP32 reference for the 770×1080 page placed at the

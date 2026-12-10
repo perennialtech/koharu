@@ -102,10 +102,10 @@ impl Stages {
         device: &koharu_ml::Device,
     ) -> Self {
         Self {
-            detection: detection::Processor::new(config.detection, device.clone()),
-            ocr: ocr::Processor::new(device.clone()),
+            detection: detection::Processor::new(config.detection, *device),
+            ocr: ocr::Processor::new(*device),
             translation: translation::Processor::new(config.translation, translator),
-            inpainting: inpainting::Processor::new(device.clone()),
+            inpainting: inpainting::Processor::new(*device),
         }
     }
 
@@ -174,7 +174,7 @@ mod tests {
         let stages = Stages::new(
             PipelineConfig::default(),
             translator,
-            &koharu_ml::Device::cpu(),
+            &koharu_ml::Device::Cpu,
         );
 
         assert_eq!(

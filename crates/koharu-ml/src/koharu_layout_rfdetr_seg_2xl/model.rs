@@ -21,7 +21,7 @@ use ort::{
 
 use super::tensorrt::Network;
 use crate::{
-    Backend, Device,
+    Device,
     backend::{Shapes, onnx_session},
 };
 
@@ -128,12 +128,12 @@ impl Onnx {
         // On CUDA the spatial features stay on the device for the mask head
         // instead of a round trip through host memory.
         let mut outputs = OutputSelector::default();
-        if device.backend == Backend::Cuda {
+        if let Device::Cuda { index, .. } = *device {
             let allocator = Allocator::new(
                 &network,
                 MemoryInfo::new(
                     AllocationDevice::CUDA,
-                    i32::try_from(device.index)?,
+                    i32::try_from(index)?,
                     AllocatorType::Device,
                     MemoryType::Default,
                 )?,

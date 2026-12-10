@@ -49,8 +49,8 @@ fn packages(features: &[Feature]) -> Vec<Package> {
 /// installed library path to construct their execution environment.
 pub async fn initialize(features: &[Feature]) -> Result<Option<PathBuf>> {
     ensure!(
-        crate::gpu().is_some(),
-        "no device supports the requested runtime features"
+        !features.contains(&Feature::TensorRt) || crate::gpu().is_some(),
+        "TensorRT requires a supported CUDA device"
     );
     let mut onnx_library = None;
     for package in packages(features) {

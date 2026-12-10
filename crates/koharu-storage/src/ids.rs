@@ -2,13 +2,10 @@ use std::{fmt, str::FromStr};
 
 use revision::revisioned;
 use serde::{Deserialize, Serialize};
-use specta::Type;
 use uuid::Uuid;
 
 #[revisioned(revision = 1)]
-#[derive(
-    Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type,
-)]
+#[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DocumentId(Uuid);
 
@@ -58,10 +55,10 @@ impl fmt::Display for DocumentId {
 
 #[revisioned(revision = 1)]
 #[derive(
-    Copy, Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type,
+    Copy, Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
 )]
 #[serde(transparent)]
-pub struct Revision(#[specta(type = f64)] u64);
+pub struct Revision(u64);
 
 impl Revision {
     pub const ZERO: Self = Self(0);
@@ -91,7 +88,7 @@ macro_rules! hash_id {
     ($name:ident) => {
         #[revisioned(revision = 1)]
         #[derive(
-            Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type,
+            Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
         )]
         #[serde(transparent)]
         pub struct $name([u8; 32]);

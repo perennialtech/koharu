@@ -59,10 +59,10 @@ async fn run(arguments: &Arguments) -> Result<()> {
     let (pipeline_config, provider_config) = arguments.configs()?;
     let probe = koharu_ml::device(false);
     let mut features = vec![koharu_ml::Feature::TensorRt];
-    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 80 {
+    if probe.compute_capability() < 80 {
         features.push(koharu_ml::Feature::Torch);
     }
-    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 75 {
+    if probe.compute_capability() < 75 {
         features.push(koharu_ml::Feature::OnnxRuntime);
     }
     koharu_ml::init(&features)
@@ -70,7 +70,7 @@ async fn run(arguments: &Arguments) -> Result<()> {
         .context("cannot initialize model runtimes")?;
     let device = koharu_ml::device(false);
     let worker = Worker {
-        pipeline: Pipeline::from_config(pipeline_config, provider_config, device.clone())?,
+        pipeline: Pipeline::from_config(pipeline_config, provider_config, device)?,
         renderer: Renderer::new()?,
         rasterizer: CpuRasterizer::new(),
     };

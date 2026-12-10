@@ -1,15 +1,15 @@
 use std::path::Path;
 
 use anyhow::Result;
-use koharu_runtime::{Backend, Device};
+use koharu_runtime::Device;
 use koharu_torch::{Cuda, Kind, nn};
 
 pub(crate) fn torch_device(device: &Device) -> koharu_torch::Device {
-    match device.backend {
-        Backend::Cpu => koharu_torch::Device::Cpu,
-        Backend::Cuda => {
+    match *device {
+        Device::Cpu => koharu_torch::Device::Cpu,
+        Device::Cuda { index, .. } => {
             Cuda::set_user_enabled_cudnn(true);
-            koharu_torch::Device::Cuda(device.index)
+            koharu_torch::Device::Cuda(index as usize)
         }
     }
 }
@@ -19,6 +19,21 @@ pub(crate) fn torch_device(device: &Device) -> koharu_torch::Device {
 pub(crate) enum Shapes {
     Fixed,
     Dynamic,
+}
+
+/// TensorRT execution requires both a supported GPU and the activated runtime.
+pub(crate) fn tensorrt_device(device: Device, minimum_capability: u32) -> Option<u32> {
+    match device {
+        Device::Cuda {
+            index,
+            compute_capability,
+        } if compute_capability >= minimum_capability
+            && crate::initialized(crate::Feature::TensorRt) =>
+        {
+            Some(index)
+        }
+        _ => None,
+    }
 }
 
 /// Opens an ONNX model on `device`. A CUDA device never falls back to the CPU
@@ -37,7 +52,7 @@ pub(crate) fn onnx_session(
     shapes: Shapes,
 ) -> Result<ort::session::Session> {
     let mut builder = ort::session::Session::builder(crate::onnx_environment()?)?;
-    if device.backend == Backend::Cuda {
+    if let Device::Cuda { index, .. } = *device {
         let arena = match shapes {
             Shapes::Fixed => ort::ep::ArenaExtendStrategy::SameAsRequested,
             Shapes::Dynamic => ort::ep::ArenaExtendStrategy::NextPowerOfTwo,
@@ -46,7 +61,7 @@ pub(crate) fn onnx_session(
             .with_memory_pattern(false)
             .map_err(ort::Error::<()>::from)?
             .with_execution_providers([ort::ep::CUDA::default()
-                .with_device_id(i32::try_from(device.index)?)
+                .with_device_id(i32::try_from(index)?)
                 .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Exhaustive)
                 .with_arena_extend_strategy(arena)
                 .with_tf32(false)
