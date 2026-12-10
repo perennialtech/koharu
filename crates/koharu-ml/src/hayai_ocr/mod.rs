@@ -13,7 +13,7 @@ mod model;
 mod processor;
 mod tensorrt;
 
-use crate::backend::TryIntoDevice;
+use crate::backend::torch_device;
 use anyhow::{Context, Result, ensure};
 use image::DynamicImage;
 use koharu_runtime::Backend;
@@ -85,7 +85,7 @@ impl HayaiOcr {
         } else {
             Kind::Float
         };
-        let device: Device = device.try_into_device()?;
+        let device = torch_device(&device);
         let weights = WEIGHTS
             .resolve()
             .await

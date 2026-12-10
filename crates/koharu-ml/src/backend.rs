@@ -4,18 +4,12 @@ use anyhow::Result;
 use koharu_runtime::{Backend, Device};
 use koharu_torch::{Cuda, Kind, nn};
 
-pub(crate) trait TryIntoDevice<T> {
-    fn try_into_device(self) -> Result<T>;
-}
-
-impl TryIntoDevice<koharu_torch::Device> for Device {
-    fn try_into_device(self) -> Result<koharu_torch::Device> {
-        match self.backend {
-            Backend::Cpu => Ok(koharu_torch::Device::Cpu),
-            Backend::Cuda => {
-                Cuda::set_user_enabled_cudnn(true);
-                Ok(koharu_torch::Device::Cuda(self.index))
-            }
+pub(crate) fn torch_device(device: &Device) -> koharu_torch::Device {
+    match device.backend {
+        Backend::Cpu => koharu_torch::Device::Cpu,
+        Backend::Cuda => {
+            Cuda::set_user_enabled_cudnn(true);
+            koharu_torch::Device::Cuda(device.index)
         }
     }
 }

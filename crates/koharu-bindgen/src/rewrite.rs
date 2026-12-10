@@ -16,14 +16,6 @@ struct Function {
 }
 
 pub fn rewrite_bindings(source: &str, library_name: &str) -> Result<String> {
-    rewrite_bindings_for_libraries(source, &[library_name.to_owned()])
-}
-
-pub fn rewrite_bindings_for_libraries(source: &str, library_names: &[String]) -> Result<String> {
-    if library_names.is_empty() {
-        bail!("at least one dynamic library name is required");
-    }
-
     let file = syn::parse_file(source).context("failed to parse bindgen Rust output")?;
     let mut items = Vec::new();
     let mut functions = Vec::new();
@@ -53,7 +45,7 @@ pub fn rewrite_bindings_for_libraries(source: &str, library_names: &[String]) ->
     }
 
     let file_attrs = file.attrs;
-    let helper = loader_tokens(library_names);
+    let helper = loader_tokens(library_name);
     let adapters = functions
         .iter()
         .map(adapter_tokens)
@@ -78,27 +70,10 @@ pub fn rewrite_bindings_for_libraries(source: &str, library_names: &[String]) ->
     Ok(source)
 }
 
-fn loader_tokens(library_names: &[String]) -> TokenStream {
-    let library_names = library_names
-        .iter()
-        .map(|library_name| LitStr::new(library_name, Span::call_site()))
-        .collect::<Vec<_>>();
-
+fn loader_tokens(library_name: &str) -> TokenStream {
     quote! {
-        const __KOHARU_BINDGEN_LIBRARY_NAMES: &[&str] = &[#(#library_names),*];
-
-        static __KOHARU_BINDGEN_LIBRARIES: ::std::sync::OnceLock<::std::vec::Vec<::std::result::Result<::libloading::Library, ::std::string::String>>> =
+        static __KOHARU_BINDGEN_LIBRARY: ::std::sync::OnceLock<::libloading::Library> =
             ::std::sync::OnceLock::new();
-
-        fn __koharu_bindgen_library_file_name(library_name: &str) -> ::std::string::String {
-            if cfg!(target_os = "windows") {
-                ::std::format!("{library_name}.dll")
-            } else if cfg!(target_os = "macos") {
-                ::std::format!("lib{library_name}.dylib")
-            } else {
-                ::std::format!("lib{library_name}.so")
-            }
-        }
 
         fn __koharu_bindgen_bundled_library_paths(
             library_file_name: &str,
@@ -177,39 +152,20 @@ fn loader_tokens(library_names: &[String]) -> TokenStream {
         }
 
         unsafe fn __koharu_bindgen_load<F: Copy>(name: &[u8]) -> F {
-            let libraries = __KOHARU_BINDGEN_LIBRARIES.get_or_init(|| {
-                let libraries: ::std::vec::Vec<_> = __KOHARU_BINDGEN_LIBRARY_NAMES.iter().map(|name| {
-                    let filename = __koharu_bindgen_library_file_name(name);
-                    unsafe { __koharu_bindgen_open_library(&filename) }
-                }).collect();
-                if libraries.iter().all(::std::result::Result::is_err) {
-                    let errors: ::std::vec::Vec<_> = libraries.into_iter()
-                        .filter_map(::std::result::Result::err).collect();
-                    panic!("failed to load any dynamic library for symbol {}: {}",
-                        ::std::string::String::from_utf8_lossy(name).trim_end_matches('\0'),
-                        errors.join("; ")
-                    );
-                }
-                libraries
+            let library = __KOHARU_BINDGEN_LIBRARY.get_or_init(|| {
+                let filename = ::libloading::library_filename(#library_name);
+                let filename = filename.to_string_lossy();
+                unsafe { __koharu_bindgen_open_library(&filename) }
+                    .unwrap_or_else(|error| panic!("failed to open {filename}: {error}"))
             });
-
-            let mut errors = ::std::vec::Vec::new();
-            for (library, library_name) in libraries.iter().zip(__KOHARU_BINDGEN_LIBRARY_NAMES) {
-                match library {
-                    Ok(library) => match unsafe { library.get::<F>(name) } {
-                        Ok(symbol) => return *symbol,
-                        Err(error) => errors.push(::std::format!(
-                            "{library_name}: {}", __koharu_bindgen_error_reason(&error)
-                        )),
-                    },
-                    Err(error) => errors.push(error.clone()),
-                }
-            }
-            panic!(
-                "failed to resolve symbol {}: {}",
-                ::std::string::String::from_utf8_lossy(name).trim_end_matches('\0'),
-                errors.join("; ")
-            )
+            *unsafe { library.get::<F>(name) }.unwrap_or_else(|error| {
+                panic!(
+                    "failed to resolve {} in {}: {}",
+                    ::std::string::String::from_utf8_lossy(name).trim_end_matches('\0'),
+                    #library_name,
+                    __koharu_bindgen_error_reason(&error),
+                )
+            })
         }
 
     }

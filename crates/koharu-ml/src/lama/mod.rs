@@ -8,9 +8,8 @@ mod tensorrt;
 use anyhow::{Context, Result};
 use image::{DynamicImage, GrayImage, RgbImage};
 use koharu_runtime::Backend;
-use koharu_torch::Device;
 
-use crate::backend::TryIntoDevice;
+use crate::backend::torch_device;
 
 pub use self::config::{HDStrategy, InpaintRequest};
 use self::{config::FFCResNetGeneratorConfig, model::Model, processor::InpaintModel};
@@ -46,7 +45,7 @@ impl LaMa {
                 network: Network::TensorRt(Box::new(network)),
             });
         }
-        let device: Device = device.try_into_device()?;
+        let device = torch_device(&device);
         let weights_path = WEIGHTS
             .resolve()
             .await

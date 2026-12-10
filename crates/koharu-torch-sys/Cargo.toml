@@ -21,6 +21,7 @@ libloading = { workspace = true }
 libc = { workspace = true }
 
 [build-dependencies]
+bindgen = { workspace = true }
 anyhow = { workspace = true }
 koharu-bindgen = { workspace = true }
 

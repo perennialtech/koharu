@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
-use koharu_bindgen::Generator;
 
 #[derive(Parser)]
 #[command(
@@ -80,11 +79,5 @@ fn main() -> Result<()> {
         builder = builder.use_core();
     }
 
-    let generator = Generator::new(builder, args.library_name);
-
-    generator
-        .write_to_file(&args.output)
-        .with_context(|| format!("failed to write {}", args.output.display()))?;
-
-    Ok(())
+    koharu_bindgen::write_bindings(builder, &args.library_name, &args.output)
 }
