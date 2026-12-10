@@ -32,3 +32,10 @@ pub struct StageOutput {
 pub trait Committer: Send {
     async fn commit(&mut self, output: StageOutput) -> Result<koharu_scene::Snapshot>;
 }
+
+#[async_trait]
+impl Committer for koharu_scene::Session {
+    async fn commit(&mut self, output: StageOutput) -> Result<koharu_scene::Snapshot> {
+        Ok(self.commit(output.patch).await?.snapshot)
+    }
+}

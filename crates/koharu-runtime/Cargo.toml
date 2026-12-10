@@ -16,12 +16,10 @@ publish = true
 anyhow = { workspace = true }
 backon = { workspace = true }
 dirs = { workspace = true }
-dunce = { workspace = true }
 futures = { workspace = true }
 fs4 = { workspace = true }
 hf-hub = { workspace = true }
 koharu-config = { workspace = true }
-petgraph = { workspace = true }
 reqwest = { workspace = true }
 reqwest-middleware = { workspace = true }
 reqwest-retry = { workspace = true }
@@ -36,6 +34,3 @@ fast-glob = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
 strum = { workspace = true }
-
-[dev-dependencies]
-toml = { workspace = true }

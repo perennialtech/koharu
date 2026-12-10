@@ -141,7 +141,7 @@ fn linear_filtering_does_not_add_borders_to_any_raster_layer() {
         },
         resources: vec![background, resource],
     }
-    .into_frame_with_raster_sources(&HashMap::from([
+    .compile_with_raster_sources(&HashMap::from([
         (background_id, Arc::from(&[255; 12][..])),
         (resource_id, Arc::from(&[255, 0, 0, 255, 0, 0, 0, 0][..])),
     ]))
@@ -283,7 +283,7 @@ fn tiled_layers_composite_like_premultiplied_source_over() {
         },
         resources: vec![below_resource, above_resource],
     }
-    .into_frame_with_raster_sources(&HashMap::from([
+    .compile_with_raster_sources(&HashMap::from([
         (below_id, Arc::from(&below[..])),
         (above_id, Arc::from(&above[..])),
     ]))
@@ -349,14 +349,17 @@ fn vector_layer_edges_blend_partially_over_raster_layers() {
     elements.push(PathElement::Close);
     let mut vector = tiled_layer(3, source, width, height);
     vector.kind = LayerKind::Text;
-    vector.content = PreparedContent::Vector(PreparedScene {
-        commands: vec![PreparedSceneCommand::FillPath(PreparedPath {
-            fill: FillRule::NonZero,
-            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            color: [255, 255, 255, 255],
-            elements,
-        })],
-    });
+    vector.content = PreparedContent::Vector(
+        PreparedScene {
+            commands: vec![PreparedSceneCommand::FillPath(PreparedPath {
+                fill: FillRule::NonZero,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                color: [255, 255, 255, 255],
+                elements,
+            })],
+        }
+        .into(),
+    );
     let frame = PreparedFrameBundle {
         frame: PreparedFrame {
             revision: Revision::new(1),
@@ -369,7 +372,7 @@ fn vector_layer_edges_blend_partially_over_raster_layers() {
         },
         resources: vec![resource],
     }
-    .into_frame_with_raster_sources(&HashMap::from([(source, Arc::from(&blue[..]))]))
+    .compile_with_raster_sources(&HashMap::from([(source, Arc::from(&blue[..]))]))
     .unwrap();
     for image in rasterize_both(&frame) {
         let mut partial = 0;
@@ -405,20 +408,23 @@ fn native_readback_preserves_straight_alpha_for_transparent_layers() {
     raster.placement[4] = 32.0;
     let mut vector = tiled_layer(3, source, width, height);
     vector.kind = LayerKind::Text;
-    vector.content = PreparedContent::Vector(PreparedScene {
-        commands: vec![PreparedSceneCommand::FillPath(PreparedPath {
-            fill: FillRule::NonZero,
-            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            color: [200, 100, 50, 128],
-            elements: vec![
-                PathElement::MoveTo([4.25, 4.25]),
-                PathElement::LineTo([27.75, 4.25]),
-                PathElement::LineTo([27.75, 27.75]),
-                PathElement::LineTo([4.25, 27.75]),
-                PathElement::Close,
-            ],
-        })],
-    });
+    vector.content = PreparedContent::Vector(
+        PreparedScene {
+            commands: vec![PreparedSceneCommand::FillPath(PreparedPath {
+                fill: FillRule::NonZero,
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                color: [200, 100, 50, 128],
+                elements: vec![
+                    PathElement::MoveTo([4.25, 4.25]),
+                    PathElement::LineTo([27.75, 4.25]),
+                    PathElement::LineTo([27.75, 27.75]),
+                    PathElement::LineTo([4.25, 27.75]),
+                    PathElement::Close,
+                ],
+            })],
+        }
+        .into(),
+    );
     let frame = PreparedFrameBundle {
         frame: PreparedFrame {
             revision: Revision::new(1),
@@ -431,7 +437,7 @@ fn native_readback_preserves_straight_alpha_for_transparent_layers() {
         },
         resources: vec![resource],
     }
-    .into_frame_with_raster_sources(&HashMap::from([(source, Arc::from(pixels))]))
+    .compile_with_raster_sources(&HashMap::from([(source, Arc::from(pixels))]))
     .unwrap();
     for image in rasterize_both(&frame) {
         for ((x, y), expected) in [
@@ -454,9 +460,12 @@ fn glyph_frame(font: &PreparedResource, run: PreparedGlyphRun) -> Frame {
     let (width, height) = (96, 96);
     let mut layer = tiled_layer(2, font.id(), width, height);
     layer.kind = LayerKind::Text;
-    layer.content = PreparedContent::Vector(PreparedScene {
-        commands: vec![PreparedSceneCommand::GlyphRun(run)],
-    });
+    layer.content = PreparedContent::Vector(
+        PreparedScene {
+            commands: vec![PreparedSceneCommand::GlyphRun(run)],
+        }
+        .into(),
+    );
     let bundle = PreparedFrameBundle {
         frame: PreparedFrame {
             revision: Revision::ZERO,

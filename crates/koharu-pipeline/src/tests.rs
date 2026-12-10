@@ -87,9 +87,9 @@ fn pipeline(translation: TranslationConfig) -> Pipeline {
         ..PipelineConfig::default()
     };
     Pipeline::from_config(
-        koharu_config::Config::memory(config),
-        koharu_config::Config::memory(koharu_translator::ProvidersConfig::default()),
-        koharu_ml::Device::cpu(),
+        config,
+        koharu_translator::ProvidersConfig::default(),
+        koharu_ml::Device::Cpu,
     )
     .unwrap()
 }
@@ -198,14 +198,14 @@ mod translation {
         Ok((base, page))
     }
 
-    fn providers(listener: &TcpListener) -> koharu_config::Config<ProvidersConfig> {
+    fn providers(listener: &TcpListener) -> ProvidersConfig {
         let url = format!("http://{}", listener.local_addr().unwrap());
-        koharu_config::Config::memory(ProvidersConfig {
+        ProvidersConfig {
             openai_compatible_base_url: Some(url.parse().unwrap()),
             openai_compatible_model: Some("model".into()),
             deeplx_base_url: Some(url.parse().unwrap()),
             ..Default::default()
-        })
+        }
     }
 
     async fn accept_request(
@@ -247,9 +247,12 @@ mod translation {
             ..Default::default()
         };
         let pipeline = Pipeline::from_config(
-            koharu_config::Config::memory(config),
+            config,
             providers(&listener),
-            koharu_ml::Device::cuda(0),
+            koharu_ml::Device::Cuda {
+                index: 0,
+                compute_capability: 86,
+            },
         )?;
         let (base, _) = page_with_text(None).await?;
         let stop = StopToken::default();
@@ -309,10 +312,10 @@ mod translation {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let translator = Translator::from_config(providers(&listener))?;
         let stages = Stages::new(
-            &PipelineConfig::default(),
+            PipelineConfig::default(),
             translator,
-            &koharu_ml::Device::cpu(),
-        )?;
+            &koharu_ml::Device::Cpu,
+        );
         let role = AssetRole::new("source")?;
         let mt = Provider::DeepLx;
         let llm = Provider::OpenAiCompatible;

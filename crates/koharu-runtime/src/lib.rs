@@ -10,9 +10,9 @@ mod store;
 
 pub mod download;
 
-pub use device::{Backend, Device, DeviceType};
-pub use hardware::Hardware;
-pub use runtime::{Feature, OnnxRuntime, Package, Runtime, TensorRt, Torch};
+pub use device::Device;
+pub use hardware::gpu;
+pub use runtime::{Feature, cuda_memory, initialize};
 pub use source::HuggingFaceFile;
 pub use store::Store;
 

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, hint::black_box, io::Cursor, sync::Arc};
+use std::{collections::BTreeMap, hint::black_box, io::Cursor};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use koharu_rasterizer::{RasterOptions, Rasterizer};
@@ -16,13 +16,13 @@ struct Fixture {
     frame: koharu_renderer::Frame,
 }
 
-fn png(width: u32, height: u32, color: [u8; 4]) -> Arc<[u8]> {
+fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     let image = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
     let mut bytes = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image)
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
-    bytes.into_inner().into()
+    bytes.into_inner()
 }
 
 async fn fixture() -> Fixture {

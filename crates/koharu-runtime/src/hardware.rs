@@ -1,11 +1,12 @@
 use std::{
+    cmp::Reverse,
     ffi::{CStr, c_char, c_int, c_uint},
     sync::OnceLock,
 };
 
 use libloading::Library;
 
-use crate::{Backend, Device, DeviceType};
+use crate::Device;
 
 const ATTRIBUTE_INTEGRATED: c_int = 18;
 const ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
@@ -100,7 +101,7 @@ impl Cuda {
         Some(name.to_string_lossy().into_owned())
     }
 
-    fn device(&self, index: c_int) -> Option<Device> {
+    fn candidate(&self, index: c_int) -> Option<Candidate> {
         let mut handle = 0;
         if unsafe { (self.get_device)(&mut handle, index) } != 0 {
             return None;
@@ -113,39 +114,58 @@ impl Cuda {
             return None;
         }
 
-        let name = format!("CUDA{index}");
-        let description = self.description(handle).unwrap_or_else(|| name.clone());
         let mut memory_total = 0;
         if unsafe { (self.get_device_memory)(&mut memory_total, handle) } != 0 {
             memory_total = 0;
         }
         let integrated = self.attribute(handle, ATTRIBUTE_INTEGRATED).unwrap_or(0);
 
-        Some(Device {
-            index: index as usize,
-            name,
-            description,
-            backend: Backend::Cuda,
-            device_type: if integrated != 0 {
-                DeviceType::IntegratedGpu
-            } else {
-                DeviceType::Gpu
-            },
-            memory_total,
-            memory_free: 0,
+        Some(Candidate {
+            index: index as u32,
+            name: self
+                .description(handle)
+                .unwrap_or_else(|| format!("CUDA{index}")),
             compute_capability,
+            memory_total,
+            integrated: integrated != 0,
         })
     }
 }
 
-pub(super) fn probe() -> Vec<Device> {
-    static DRIVER: OnceLock<Option<Cuda>> = OnceLock::new();
-    let Some(driver) = DRIVER.get_or_init(Cuda::load) else {
-        return Vec::new();
-    };
-    (0..driver.device_count)
-        .filter_map(|index| driver.device(index))
-        .collect()
+struct Candidate {
+    name: String,
+    index: u32,
+    compute_capability: u32,
+    memory_total: usize,
+    integrated: bool,
+}
+
+/// Selects the highest-ranked CUDA device without loading managed packages.
+pub fn gpu() -> Option<(Device, &'static str)> {
+    static SELECTED: OnceLock<Option<Candidate>> = OnceLock::new();
+    let best = SELECTED
+        .get_or_init(|| {
+            static DRIVER: OnceLock<Option<Cuda>> = OnceLock::new();
+            let driver = DRIVER.get_or_init(Cuda::load).as_ref()?;
+            (0..driver.device_count)
+                .filter_map(|index| driver.candidate(index))
+                .min_by_key(|c| {
+                    (
+                        c.integrated,
+                        Reverse(c.memory_total),
+                        Reverse(c.compute_capability),
+                        c.index,
+                    )
+                })
+        })
+        .as_ref()?;
+    Some((
+        Device::Cuda {
+            index: best.index,
+            compute_capability: best.compute_capability,
+        },
+        &best.name,
+    ))
 }
 
 fn load_library() -> Option<Library> {

@@ -378,7 +378,7 @@ impl Edit {
         role: &AssetRole,
         value: AssetInput,
     ) -> Result<()> {
-        let bytes = bytes::Bytes::from_owner(value.bytes);
+        let bytes = value.bytes;
         let blob = BlobId::for_bytes(&bytes);
         self.attachments.push((blob, bytes));
         let owner = ComponentOwner::Entity(entity);
@@ -582,15 +582,14 @@ impl Edit {
                 &context,
             )?;
         }
-        let patch = Patch::new(
+        Ok(Patch::new(
             &self.base,
             self.state,
             self.observations.into_iter().collect(),
             self.operations,
             self.attachments,
             None,
-        )?;
-        Ok(patch)
+        ))
     }
 
     fn move_to_position(

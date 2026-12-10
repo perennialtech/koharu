@@ -1,8 +1,9 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
 
 use revision::revisioned;
 use serde::{Deserialize, Serialize};
-use specta::Type;
 
 use crate::{
     BlobId, Error, Result,
@@ -12,7 +13,7 @@ use crate::{
 use super::Origin;
 
 #[revisioned(revision = 1)]
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AssetMetadata {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -20,7 +21,7 @@ pub struct AssetMetadata {
 }
 
 #[revisioned(revision = 1)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
     pub origin: Origin,
     pub blob: BlobId,
@@ -59,7 +60,7 @@ impl Asset {
 
 #[derive(Clone, Debug)]
 pub struct AssetInput {
-    pub bytes: Arc<[u8]>,
+    pub bytes: Bytes,
     pub media_type: String,
     pub metadata: AssetMetadata,
 }
@@ -67,7 +68,7 @@ pub struct AssetInput {
 impl AssetInput {
     #[must_use]
     pub fn new(
-        bytes: impl Into<Arc<[u8]>>,
+        bytes: impl Into<Bytes>,
         media_type: impl Into<String>,
         metadata: AssetMetadata,
     ) -> Self {
@@ -80,7 +81,7 @@ impl AssetInput {
 }
 
 #[revisioned(revision = 1)]
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AssetRole(String);
 

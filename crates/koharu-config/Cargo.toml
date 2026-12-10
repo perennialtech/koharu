@@ -2,7 +2,7 @@
 name = "koharu-config"
 version.workspace = true
 edition.workspace = true
-description = "Extensible typed configuration storage for Koharu."
+description = "Typed startup settings for Koharu."
 license.workspace = true
 authors.workspace = true
 readme.workspace = true
@@ -13,12 +13,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-atomicwrites = { workspace = true }
 dirs = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true }
 toml = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

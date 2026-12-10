@@ -28,10 +28,7 @@ use crate::{
 pub(crate) fn worker_command(executable: &Path) -> Command {
     let mut command = Command::new(executable);
     command.args(std::env::args_os().skip(1)).arg("--worker");
-    // Torch never returns cached CUDA blocks to the driver while llama.cpp
-    // models share the device, and page-sized detection buffers and
-    // variable-size inpainting tiles fragment its cache. Expandable segments
-    // keep that cache close to what is in use.
+    // Expandable segments reduce fragmentation across page and tile sizes.
     if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
         command.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
     }

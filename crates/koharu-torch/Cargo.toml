@@ -21,6 +21,3 @@ ndarray = { workspace = true }
 safetensors = { workspace = true }
 thiserror = { workspace = true }
 zip = { workspace = true }
-
-[features]
-cuda-tests = []

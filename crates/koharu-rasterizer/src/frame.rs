@@ -143,7 +143,7 @@ struct LayerData {
 
 #[cfg(feature = "native")]
 pub(crate) struct PreparedVector {
-    pub(crate) scene: PreparedScene,
+    pub(crate) scene: Arc<PreparedScene>,
     pub(crate) fonts: HashMap<ResourceId, Blob<u8>>,
 }
 
@@ -318,8 +318,8 @@ impl RasterTile {
 }
 
 impl PreparedFrameBundle {
-    pub fn into_frame_with_raster_sources(
-        self,
+    pub fn compile_with_raster_sources(
+        &self,
         raster_sources: &HashMap<ResourceId, Arc<[u8]>>,
     ) -> Result<Frame> {
         self.validate()?;
@@ -352,11 +352,11 @@ pub(crate) fn compile_manifest(
         }
         resources.insert(expected.id, packet.resource());
     }
-    compile_frame(manifest.frame.clone(), &resources, None)
+    compile_frame(&manifest.frame, &resources, None)
 }
 
 fn compile_frame(
-    frame: PreparedFrame,
+    frame: &PreparedFrame,
     resources: &HashMap<ResourceId, &PreparedResource>,
     raster_sources: Option<&HashMap<ResourceId, Arc<[u8]>>>,
 ) -> Result<Frame> {
@@ -368,7 +368,7 @@ fn compile_frame(
         (0.0, 0.0),
         (f64::from(frame.width), f64::from(frame.height)),
     );
-    for prepared in frame.layers {
+    for prepared in &frame.layers {
         let placement = Affine::new(prepared.placement);
         #[cfg(feature = "native")]
         let mut prepared_vector = None;
@@ -465,7 +465,7 @@ fn compile_frame(
         };
         let layer = Layer(Arc::new(LayerData {
             id: prepared.id,
-            geometry: prepared.geometry.into(),
+            geometry: prepared.geometry.as_slice().into(),
             bounds: prepared.bounds,
             local_bounds: prepared.local_bounds,
             presentation: prepared.presentation,
@@ -713,7 +713,7 @@ mod tests {
             resources: vec![resource],
         };
         let frame = bundle
-            .into_frame_with_raster_sources(&HashMap::from([(
+            .compile_with_raster_sources(&HashMap::from([(
                 source_id,
                 Arc::from(&[1, 2, 3, 4][..]),
             )]))

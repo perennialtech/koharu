@@ -13,8 +13,8 @@ async fn main() -> Result<()> {
     let image = image::open(input)?;
     // Upscale the same manga page to stress page-sized mask allocations.
     let large_image = image.resize_exact(2738, 3840, image::imageops::FilterType::Triangle);
-    let device = koharu_ml::device(false);
-    println!("Benchmark device: {}", device.description);
+    let (device, name) = koharu_runtime::gpu().unwrap_or((koharu_ml::Device::Cpu, "CPU"));
+    println!("Benchmark device: {name}");
     let mut model = KoharuLayoutRFDetrSeg2XL::load(device).await?;
 
     black_box(model.inference(&image)?);

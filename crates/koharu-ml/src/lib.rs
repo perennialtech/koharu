@@ -1,7 +1,4 @@
 use anyhow::{Context, ensure};
-use koharu_llama::llama_backend::LlamaBackend;
-use koharu_runtime::OnnxRuntime;
-use koharu_runtime::{Hardware, Runtime};
 use tokio::sync::OnceCell;
 
 mod backend;
@@ -10,16 +7,11 @@ pub mod comic_text_bubble_detector;
 pub mod hayai_ocr;
 pub mod koharu_layout_rfdetr_seg_2xl;
 pub mod lama;
-pub mod llm;
 
-pub use koharu_llama as llama;
-pub use koharu_runtime::{Backend, Device, DeviceType, Feature};
-pub use koharu_torch as torch;
+pub use koharu_runtime::{Device, Feature, cuda_memory};
 
-static LLAMA: OnceCell<LlamaBackend> = OnceCell::const_new();
-static ONNX: OnceCell<ort::environment::Environment> = OnceCell::const_new();
 struct Initialized {
-    device: Device,
+    onnx: Option<ort::environment::Environment>,
     features: Vec<Feature>,
 }
 
@@ -33,23 +25,11 @@ static READY: OnceCell<Initialized> = OnceCell::const_new();
 pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
     let initialized = READY
         .get_or_try_init(|| async {
-            let runtime = Runtime::discover(features.iter().copied())?;
-            let device = runtime
-                .initialize()
+            let library = koharu_runtime::initialize(features)
                 .await
                 .context("failed to initialize runtimes")?;
-
-            if features.contains(&Feature::Llama) {
-                LLAMA
-                    .get_or_try_init(|| async {
-                        koharu_llama::send_logs_to_tracing(koharu_llama::LogOptions::default());
-                        LlamaBackend::init().context("failed to initialize llama.cpp backend")
-                    })
-                    .await?;
-            }
-            if features.contains(&Feature::OnnxRuntime) {
-                ONNX.get_or_try_init(|| async {
-                    let library = OnnxRuntime::Cuda13.library().await?;
+            let onnx = library
+                .map(|library| {
                     ort::init_from(&library)
                         .with_context(|| format!("failed to load {}", library.display()))?
                         .with_name("koharu")
@@ -57,10 +37,9 @@ pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
                         .build()
                         .context("failed to initialize ONNX Runtime")
                 })
-                .await?;
-            }
+                .transpose()?;
             Ok::<Initialized, anyhow::Error>(Initialized {
-                device,
+                onnx,
                 features: features.to_vec(),
             })
         })
@@ -78,14 +57,12 @@ pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
 #[must_use]
 pub fn device(cpu: bool) -> Device {
     if cpu {
-        Device::cpu()
-    } else if let Some(ready) = READY.get() {
-        ready.device.clone()
-    } else if let Some(device) = Hardware::discover().device() {
-        device.clone()
+        Device::Cpu
+    } else if let Some((device, _)) = koharu_runtime::gpu() {
+        device
     } else {
         tracing::warn!("GPU is not available, falling back to CPU");
-        Device::cpu()
+        Device::Cpu
     }
 }
 
@@ -98,22 +75,17 @@ pub(crate) fn initialized(feature: Feature) -> bool {
 
 /// Returns the process-wide ONNX Runtime environment.
 pub(crate) fn onnx_environment() -> anyhow::Result<&'static ort::environment::Environment> {
-    ONNX.get()
+    READY
+        .get()
+        .and_then(|initialized| initialized.onnx.as_ref())
         .context("ONNX Runtime was not included in process initialization")
-}
-
-/// Returns the initialized process-wide llama.cpp backend.
-#[must_use]
-pub fn llama_backend() -> Option<&'static LlamaBackend> {
-    LLAMA.get()
 }
 
 /// Releases the shared TensorRT-RTX activation scratch buffer on `device`, if
 /// TensorRT-RTX was initialized on a CUDA device.
 pub fn release_scratch(device: &Device) {
-    if device.backend == Backend::Cuda
+    if let Device::Cuda { index, .. } = *device
         && initialized(Feature::TensorRt)
-        && let Ok(index) = u32::try_from(device.index)
     {
         koharu_tensorrt::release_scratch(index);
     }

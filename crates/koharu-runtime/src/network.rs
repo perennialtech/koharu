@@ -10,6 +10,7 @@ static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 static HTTP_CONFIG: OnceLock<Config> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
 pub(crate) struct Config {
     connect_timeout: u64,
     pub(crate) read_timeout: u64,
@@ -31,7 +32,6 @@ pub(crate) fn config() -> Result<Config> {
         return Ok(*config);
     }
     let config = koharu_config::load::<Config>("http")?;
-    let config = *config.read()?;
     Ok(*HTTP_CONFIG.get_or_init(|| config))
 }
 

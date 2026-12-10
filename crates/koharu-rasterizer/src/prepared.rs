@@ -120,10 +120,7 @@ impl ResourceId {
 
 impl std::fmt::Display for ResourceId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in self.0 {
-            write!(formatter, "{byte:02x}")?;
-        }
-        Ok(())
+        blake3::Hash::from_bytes(self.0).fmt(formatter)
     }
 }
 
@@ -131,18 +128,9 @@ impl std::str::FromStr for ResourceId {
     type Err = Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        if value.len() != 64 {
-            return Err(Error::invalid(
-                "resource id must contain exactly 64 hexadecimal characters",
-            ));
-        }
-        let mut bytes = [0; 32];
-        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            let high = hex_nibble(pair[0])?;
-            let low = hex_nibble(pair[1])?;
-            bytes[index] = high << 4 | low;
-        }
-        Ok(Self(bytes))
+        blake3::Hash::from_hex(value)
+            .map(|hash| Self(*hash.as_bytes()))
+            .map_err(|error| Error::invalid(error.to_string()))
     }
 }
 
@@ -223,10 +211,12 @@ impl PreparedFrameBundle {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let mut references = Vec::with_capacity(self.resources.len());
         for resource in &self.resources {
             resource.validate()?;
+            references.push(resource.reference());
         }
-        self.manifest().map(|_| ())
+        validate_frame(&self.frame, &references)
     }
 }
 
@@ -504,7 +494,7 @@ impl PreparedElementFrame {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PreparedContent {
     Raster(PreparedRaster),
-    Vector(PreparedScene),
+    Vector(Arc<PreparedScene>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -914,17 +904,6 @@ fn validate_frame(frame: &PreparedFrame, resource_refs: &[PreparedResourceRef]) 
         ));
     }
     Ok(())
-}
-
-fn hex_nibble(byte: u8) -> Result<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(Error::invalid(
-            "resource id contains a non-hexadecimal character",
-        )),
-    }
 }
 
 fn validate_surface(width: u32, height: u32) -> Result<()> {

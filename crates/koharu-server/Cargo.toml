@@ -13,12 +13,10 @@ publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
 clap = { workspace = true }
 futures = { workspace = true }
 image = { workspace = true }
-koharu-config = { workspace = true }
 koharu-ml = { workspace = true }
 koharu-pipeline = { workspace = true }
 koharu-rasterizer = { workspace = true, features = ["native"] }

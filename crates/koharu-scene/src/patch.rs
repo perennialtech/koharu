@@ -455,7 +455,6 @@ pub struct Patch {
     pub(crate) operations: Arc<[Operation]>,
     pub(crate) attachments: Arc<[(BlobId, bytes::Bytes)]>,
     pub(crate) label: Option<Arc<str>>,
-    fingerprint: koharu_storage::PatchId,
 }
 
 impl Patch {
@@ -466,17 +465,8 @@ impl Patch {
         operations: Vec<Operation>,
         attachments: Vec<(BlobId, bytes::Bytes)>,
         label: Option<Arc<str>>,
-    ) -> Result<Self> {
-        let identity = PatchIdentity {
-            project: base.state.document,
-            base: base.state.revision,
-            observations: observations.clone(),
-            operations: operations.clone(),
-            attachments: attachments.iter().map(|(blob, _)| *blob).collect(),
-            label: label.as_deref().map(str::to_owned),
-        };
-        let fingerprint = koharu_storage::PatchId::for_bytes(&revision::to_vec(&identity)?);
-        Ok(Self {
+    ) -> Self {
+        Self {
             project: base.state.document,
             base_revision: base.state.revision,
             base_state: base.state.clone(),
@@ -485,8 +475,7 @@ impl Patch {
             operations: Arc::from(operations),
             attachments: Arc::from(attachments),
             label,
-            fingerprint,
-        })
+        }
     }
 
     #[must_use]
@@ -497,7 +486,6 @@ impl Patch {
     #[must_use]
     pub fn with_label(mut self, label: impl Into<Arc<str>>) -> Self {
         self.label = Some(label.into());
-        self.rehash();
         self
     }
 
@@ -513,7 +501,17 @@ impl Patch {
 
     #[must_use]
     pub fn fingerprint(&self) -> crate::PatchId {
-        self.fingerprint
+        let identity = PatchIdentity {
+            project: self.project,
+            base: self.base_revision,
+            observations: self.observations.to_vec(),
+            operations: self.operations.to_vec(),
+            attachments: self.attachments.iter().map(|(blob, _)| *blob).collect(),
+            label: self.label.as_deref().map(str::to_owned),
+        };
+        koharu_storage::PatchId::for_bytes(
+            &revision::to_vec(&identity).expect("patch identity is serializable"),
+        )
     }
 
     pub fn validate_on(&self, snapshot: &Snapshot) -> Result<()> {
@@ -534,28 +532,13 @@ impl Patch {
         for operation in self.operations.iter() {
             operation.apply(&mut state)?;
         }
-        Self::new(
-            snapshot,
-            state,
-            self.observations.to_vec(),
-            self.operations.to_vec(),
-            self.attachments.to_vec(),
-            self.label.clone(),
-        )
-    }
-
-    fn rehash(&mut self) {
-        let identity = PatchIdentity {
+        Ok(Self {
             project: self.project,
-            base: self.base_revision,
-            observations: self.observations.to_vec(),
-            operations: self.operations.to_vec(),
-            attachments: self.attachments.iter().map(|(blob, _)| *blob).collect(),
-            label: self.label.as_deref().map(str::to_owned),
-        };
-        self.fingerprint = koharu_storage::PatchId::for_bytes(
-            &revision::to_vec(&identity).expect("patch identity is serializable"),
-        );
+            base_revision: snapshot.state.revision,
+            base_state: snapshot.state.clone(),
+            state: Arc::new(state),
+            ..self.clone()
+        })
     }
 }
 

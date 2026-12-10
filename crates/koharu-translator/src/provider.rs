@@ -1,6 +1,5 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use specta::Type;
 use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 use url::Url;
 
@@ -17,7 +16,6 @@ use url::Url;
     PartialEq,
     Serialize,
     Deserialize,
-    Type,
     VariantArray,
 )]
 pub enum Provider {
@@ -72,7 +70,7 @@ impl Provider {
 }
 
 /// Endpoint settings for providers. Credentials come from the environment.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProvidersConfig {
     /// DeepLX server root, such as `http://deeplx:1188`.
@@ -98,7 +96,7 @@ pub(crate) fn credential(name: &str) -> Option<String> {
 }
 
 impl ProvidersConfig {
-    pub fn load() -> Result<koharu_config::Config<Self>> {
+    pub fn load() -> Result<Self> {
         koharu_config::load("providers")
     }
 

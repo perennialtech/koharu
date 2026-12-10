@@ -12,10 +12,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
-use koharu_config::Config;
 use koharu_pipeline::{
-    Committer, Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus,
-    Scope, StageOutput, StopToken,
+    Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus, Scope,
+    StopToken,
 };
 use koharu_rasterizer::{CpuRasterizer, RasterOptions};
 use koharu_renderer::Renderer;
@@ -44,7 +43,7 @@ pub(crate) fn main(arguments: &Arguments) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     // Returning from main would run libc atexit handlers and the C++ static
-    // destructors of libtorch, ggml-cuda and the NVIDIA Vulkan driver while
+    // destructors of LibTorch and the NVIDIA driver while
     // other threads can still call into those libraries, which crashes with
     // SIGSEGV.
     // SAFETY: nothing after this point needs to run.
@@ -60,10 +59,10 @@ async fn run(arguments: &Arguments) -> Result<()> {
     let (pipeline_config, provider_config) = arguments.configs()?;
     let probe = koharu_ml::device(false);
     let mut features = vec![koharu_ml::Feature::TensorRt];
-    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 80 {
+    if probe.compute_capability() < 80 {
         features.push(koharu_ml::Feature::Torch);
     }
-    if probe.backend != koharu_ml::Backend::Cuda || probe.compute_capability() < 75 {
+    if probe.compute_capability() < 75 {
         features.push(koharu_ml::Feature::OnnxRuntime);
     }
     koharu_ml::init(&features)
@@ -71,11 +70,7 @@ async fn run(arguments: &Arguments) -> Result<()> {
         .context("cannot initialize model runtimes")?;
     let device = koharu_ml::device(false);
     let worker = Worker {
-        pipeline: Pipeline::from_config(
-            Config::memory(pipeline_config),
-            Config::memory(provider_config),
-            device.clone(),
-        )?,
+        pipeline: Pipeline::from_config(pipeline_config, provider_config, device)?,
         renderer: Renderer::new()?,
         rasterizer: CpuRasterizer::new(),
     };
@@ -183,32 +178,26 @@ impl Worker {
             engines,
         } = input;
         let mut session = Session::memory().await?;
-        let mut page = None;
-        let patch = session.snapshot().patch(|edit| {
-            let id = edit.add_page(
-                PageDraft::new("page", f64::from(width), f64::from(height)),
-                At::End,
-            )?;
-            edit.set_asset(
-                id,
-                &AssetRole::new("source")?,
-                AssetInput::new(
-                    source.to_vec(),
-                    media_type,
-                    AssetMetadata {
-                        width: Some(width),
-                        height: Some(height),
-                        attributes: BTreeMap::new(),
-                    },
-                ),
-            )?;
-            page = Some(id);
-            Ok(())
-        })?;
-        session.commit(patch).await?;
-        let page = page.context("page ID was not assigned")?;
+        let mut edit = session.snapshot().edit();
+        let page = edit.add_page(
+            PageDraft::new("page", f64::from(width), f64::from(height)),
+            At::End,
+        )?;
+        edit.set_asset(
+            page,
+            &AssetRole::new("source")?,
+            AssetInput::new(
+                source,
+                media_type,
+                AssetMetadata {
+                    width: Some(width),
+                    height: Some(height),
+                    attributes: BTreeMap::new(),
+                },
+            ),
+        )?;
+        session.commit(edit.finish()?).await?;
         let snapshot = session.snapshot();
-        let mut committer = SessionCommitter(&mut session);
         let progress = replies.clone();
         let report = self
             .pipeline
@@ -229,7 +218,7 @@ impl Worker {
                     })),
                     ..PipelineRequest::default()
                 },
-                &mut committer,
+                &mut session,
             )
             .await?;
         if report.status == RunStatus::Stopped || stop.stopped() {
@@ -246,14 +235,5 @@ impl Worker {
             Ok(Some(Bytes::from(raster.encode_png()?)))
         })
         .await?
-    }
-}
-
-struct SessionCommitter<'a>(&'a mut Session);
-
-#[async_trait::async_trait]
-impl Committer for SessionCommitter<'_> {
-    async fn commit(&mut self, output: StageOutput) -> Result<koharu_scene::Snapshot> {
-        Ok(self.0.commit(output.patch).await?.snapshot)
     }
 }

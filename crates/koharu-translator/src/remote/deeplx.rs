@@ -132,7 +132,7 @@ mod tests {
         let texts = [
             "a".repeat(900),
             "b".repeat(600),
-            "c".repeat(1),
+            "c".to_owned(),
             "d".repeat(2000),
         ]
         .map(String::from)

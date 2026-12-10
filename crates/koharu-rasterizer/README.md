@@ -1,16 +1,12 @@
-# koharu-rasterizer
+# Koharu rasterizer
 
-`koharu-rasterizer` owns Koharu's backend-neutral prepared display list and the
-shared Vello/WGPU compositor. Its default `native` feature additionally exposes
-reusable headless GPU readback and export supersampling.
+A prepared frame describes ordered raster and vector layers. Fonts and encoded
+images are content-addressed. The same display list feeds CPU rasterization
+and Vello/WGPU composition. Raster tiles have 1,024-pixel logical edges and
+one-pixel sampling gutters along interior boundaries.
 
-The common graph deliberately does not depend on the scene, storage, renderer,
-Tokio, or Rayon. Native semantic rendering resolves those concerns into an
-in-memory `PreparedFrameBundle`. Browser transport encodes a lightweight
-`PreparedFrameManifest` and independently addressable, content-hashed
-`PreparedResourcePacket`s so resources can persist across frame and page
-changes without resending their payloads. Raster layers are prepared as
-canonical 1024-pixel logical tiles with one-pixel interior sampling gutters,
-so each packet and GPU texture stays bounded while filtered composition remains
-seam-free. Native readback composes the same tiles into the full-resolution
-export surface.
+For native rendering, compile a bundle with its decoded raster sources, then
+pass the frame to `CpuRasterizer` or `Rasterizer` for GPU readback. Both
+support supersampled export. For transport, encode a frame manifest and send
+the resource packets missing from the receiver's store. Compiling the manifest
+checks resource identity and dimensions.

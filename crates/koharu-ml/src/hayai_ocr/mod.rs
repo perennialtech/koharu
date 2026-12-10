@@ -13,10 +13,9 @@ mod model;
 mod processor;
 mod tensorrt;
 
-use crate::backend::TryIntoDevice;
+use crate::backend::torch_device;
 use anyhow::{Context, Result, ensure};
 use image::DynamicImage;
-use koharu_runtime::Backend;
 use koharu_torch::{Device, Kind};
 use rayon::prelude::*;
 
@@ -66,26 +65,22 @@ impl HayaiOcr {
             config.vocab_size
         );
 
-        if device.backend == Backend::Cuda
-            && device.compute_capability() >= 80
-            && crate::initialized(crate::Feature::TensorRt)
-        {
-            let network =
-                tensorrt::Network::load(u32::try_from(device.index)?, &config, &tokenizer)
-                    .await
-                    .context("failed to load Hayai OCR on TensorRT-RTX")?;
+        if let Some(index) = crate::backend::tensorrt_device(device, 80) {
+            let network = tensorrt::Network::load(index, &config, &tokenizer)
+                .await
+                .context("failed to load Hayai OCR on TensorRT-RTX")?;
             return Ok(Self {
                 network: Network::TensorRt(Box::new(network)),
                 tokenizer,
             });
         }
 
-        let kind = if device.backend == Backend::Cuda && device.compute_capability() >= 80 {
+        let kind = if device.compute_capability() >= 80 {
             Kind::BFloat16
         } else {
             Kind::Float
         };
-        let device: Device = device.try_into_device()?;
+        let device = torch_device(&device);
         let weights = WEIGHTS
             .resolve()
             .await

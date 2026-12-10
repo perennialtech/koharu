@@ -175,7 +175,7 @@ impl Session {
             operations,
             Vec::new(),
             Some(label),
-        )?;
+        );
         self.commit(patch).await
     }
 

@@ -1,8 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    io::Cursor,
-    sync::{Arc, LazyLock},
-};
+use std::{collections::BTreeMap, io::Cursor, sync::LazyLock};
 
 use koharu_rasterizer::{PREPARED_RASTER_TILE_DIMENSION, RasterOptions, Rasterizer};
 use koharu_renderer::{ImageKind, LayerKind, Renderer};
@@ -20,21 +16,21 @@ fn rasterizer() -> &'static Rasterizer {
     &RASTERIZER
 }
 
-fn png(width: u32, height: u32, color: [u8; 4]) -> Arc<[u8]> {
+fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
     let image = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
     let mut bytes = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image)
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
-    bytes.into_inner().into()
+    bytes.into_inner()
 }
 
-fn png_image(image: image::RgbaImage) -> Arc<[u8]> {
+fn png_image(image: image::RgbaImage) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image)
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
-    bytes.into_inner().into()
+    bytes.into_inner()
 }
 
 #[tokio::test]

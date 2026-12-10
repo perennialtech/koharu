@@ -57,9 +57,9 @@ impl RenderAuditor {
     pub fn new() -> Result<Self> {
         Ok(Self {
             // Use production font fallback with the locally installed fonts.
-            renderer: Renderer::from_config(koharu_config::Config::memory(TypesettingConfig {
+            renderer: Renderer::with_typesetting(TypesettingConfig {
                 font_families: Vec::new(),
-            }))?,
+            }),
             rasterizer: Rasterizer::new()
                 .context("render audit requires a WGPU graphics adapter")?,
         })

@@ -8,7 +8,6 @@ use std::{
 };
 
 use anyhow::{Context, anyhow};
-use arc_swap::ArcSwap;
 use futures::future::try_join_all;
 use icu_properties::{
     CodePointMapData,
@@ -71,7 +70,7 @@ pub struct Renderer {
 }
 
 struct RendererInner {
-    typesetting: Arc<ArcSwap<TypesettingConfig>>,
+    typesetting: TypesettingConfig,
     fonts: Arc<Fonts>,
     images: Mutex<ImageCache>,
     image_loads: Mutex<HashMap<BlobId, Weak<ImageLoad>>>,
@@ -88,33 +87,15 @@ impl std::fmt::Debug for Renderer {
 impl Renderer {
     /// Creates a renderer without discovering fonts, reading blobs, or initializing a GPU.
     pub fn new() -> Result<Self> {
-        Self::from_config(TypesettingConfig::load().map_err(Error::Backend)?)
+        Ok(Self::with_typesetting(
+            koharu_config::load("typesetting").map_err(Error::Backend)?,
+        ))
     }
 
-    pub fn from_config(config: koharu_config::Config<TypesettingConfig>) -> Result<Self> {
-        let renderer = Self::with_typesetting(config.read().map_err(Error::Backend)?.clone());
-        let watched = renderer.inner.typesetting.clone();
-        let _watcher = tokio::runtime::Handle::try_current()
-            .context("renderer requires a Tokio runtime")
-            .map_err(Error::Backend)?
-            .spawn(async move {
-                let mut changes = config.subscribe();
-                while changes.changed().await.is_ok() {
-                    match config.read() {
-                        Ok(config) => {
-                            watched.store(Arc::new(config.clone()));
-                        }
-                        Err(error) => tracing::error!(%error, "failed to reload typesetting"),
-                    }
-                }
-            });
-        Ok(renderer)
-    }
-
-    fn with_typesetting(typesetting: TypesettingConfig) -> Self {
+    pub fn with_typesetting(typesetting: TypesettingConfig) -> Self {
         Self {
             inner: Arc::new(RendererInner {
-                typesetting: Arc::new(ArcSwap::from_pointee(typesetting)),
+                typesetting,
                 fonts: Arc::new(Fonts::new()),
                 images: Mutex::new(ImageCache::new()),
                 image_loads: Mutex::new(HashMap::new()),
@@ -537,7 +518,6 @@ struct CompiledPage {
 
 impl Renderer {
     fn compile(&self, snapshot: &Snapshot, page: EntityId) -> Result<CompiledPage> {
-        let typesetting = self.inner.typesetting.load();
         let page_value = snapshot.page(page)?.page()?;
         let (width, height) = surface_size(&page_value)?;
         let source_role = AssetRole::new("source")?;
@@ -548,7 +528,7 @@ impl Renderer {
             width,
             height,
             source_role: &source_role,
-            font_families: &typesetting.font_families,
+            font_families: &self.inner.typesetting.font_families,
             balloon_flows: flow_plan.placements,
             layers: Vec::new(),
             dependencies: BTreeSet::from([
@@ -2392,16 +2372,16 @@ mod tests {
         );
     }
 
-    fn png(width: u32, height: u32, color: [u8; 4]) -> Arc<[u8]> {
+    fn png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
         let image = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
         let mut bytes = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(image)
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
-        bytes.into_inner().into()
+        bytes.into_inner()
     }
 
-    fn asset(bytes: Arc<[u8]>, width: u32, height: u32) -> AssetInput {
+    fn asset(bytes: Vec<u8>, width: u32, height: u32) -> AssetInput {
         AssetInput::new(
             bytes,
             "image/png",

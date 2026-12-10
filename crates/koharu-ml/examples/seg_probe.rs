@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
     .await?;
     let device = koharu_ml::device(std::env::var("CPU").is_ok());
     let t = Instant::now();
-    let mut layout = KoharuLayoutRFDetrSeg2XL::load(device.clone()).await?;
+    let mut layout = KoharuLayoutRFDetrSeg2XL::load(device).await?;
     let mut comic = ComicTextBubbleDetector::load(device).await?;
     eprintln!("load_ms={}", t.elapsed().as_millis());
     let mut production = layout.recommended_thresholds();
