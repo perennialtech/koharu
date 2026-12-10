@@ -1,6 +1,4 @@
 use anyhow::{Context, ensure};
-use koharu_runtime::OnnxRuntime;
-use koharu_runtime::{Hardware, Runtime};
 use tokio::sync::OnceCell;
 
 mod backend;
@@ -11,11 +9,9 @@ pub mod koharu_layout_rfdetr_seg_2xl;
 pub mod lama;
 
 pub use koharu_runtime::{Backend, Device, DeviceType, Feature};
-pub use koharu_torch as torch;
 
-static ONNX: OnceCell<ort::environment::Environment> = OnceCell::const_new();
 struct Initialized {
-    device: Device,
+    onnx: Option<ort::environment::Environment>,
     features: Vec<Feature>,
 }
 
@@ -29,15 +25,11 @@ static READY: OnceCell<Initialized> = OnceCell::const_new();
 pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
     let initialized = READY
         .get_or_try_init(|| async {
-            let runtime = Runtime::discover(features.iter().copied())?;
-            let device = runtime
-                .initialize()
+            let library = koharu_runtime::initialize(features)
                 .await
                 .context("failed to initialize runtimes")?;
-
-            if features.contains(&Feature::OnnxRuntime) {
-                ONNX.get_or_try_init(|| async {
-                    let library = OnnxRuntime::Cuda13.library().await?;
+            let onnx = library
+                .map(|library| {
                     ort::init_from(&library)
                         .with_context(|| format!("failed to load {}", library.display()))?
                         .with_name("koharu")
@@ -45,10 +37,9 @@ pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
                         .build()
                         .context("failed to initialize ONNX Runtime")
                 })
-                .await?;
-            }
+                .transpose()?;
             Ok::<Initialized, anyhow::Error>(Initialized {
-                device,
+                onnx,
                 features: features.to_vec(),
             })
         })
@@ -67,9 +58,7 @@ pub async fn init(features: &[Feature]) -> anyhow::Result<()> {
 pub fn device(cpu: bool) -> Device {
     if cpu {
         Device::cpu()
-    } else if let Some(ready) = READY.get() {
-        ready.device.clone()
-    } else if let Some(device) = Hardware::discover().device() {
+    } else if let Some(device) = koharu_runtime::gpu() {
         device.clone()
     } else {
         tracing::warn!("GPU is not available, falling back to CPU");
@@ -86,7 +75,9 @@ pub(crate) fn initialized(feature: Feature) -> bool {
 
 /// Returns the process-wide ONNX Runtime environment.
 pub(crate) fn onnx_environment() -> anyhow::Result<&'static ort::environment::Environment> {
-    ONNX.get()
+    READY
+        .get()
+        .and_then(|initialized| initialized.onnx.as_ref())
         .context("ONNX Runtime was not included in process initialization")
 }
 

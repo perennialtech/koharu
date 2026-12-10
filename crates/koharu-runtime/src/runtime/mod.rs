@@ -1,45 +1,14 @@
-mod graph;
-mod loader;
-mod packages;
+mod cuda;
+mod onnx;
+mod tensorrt;
+mod torch;
 
-use std::{fmt::Display, hash::Hash, path::PathBuf};
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
+use cuda::Cuda;
 
-use crate::{Device, Hardware};
-use graph::{Component, Plan};
-
-pub use packages::{OnnxRuntime, TensorRt, Torch};
-
-mod sealed {
-    pub trait Sealed {}
-}
-
-/// An immutable package managed by Koharu's runtime store.
-#[allow(async_fn_in_trait)]
-pub trait Package: sealed::Sealed + Copy + Display + Send + Sync + 'static {
-    async fn install(self) -> Result<PathBuf>;
-}
-
-pub(crate) trait RuntimePackage: Package + std::fmt::Debug + Eq + Hash {
-    const NAME: &'static str;
-
-    fn dependencies(self, _hardware: &Hardware) -> Result<Vec<Component>> {
-        Ok(Vec::new())
-    }
-
-    async fn activate(self) -> Result<()>;
-
-    fn label(self) -> String {
-        format!("{} {self}", Self::NAME)
-    }
-}
-
-pub(crate) trait DiscoverablePackage: RuntimePackage {
-    fn discover(hardware: &Hardware) -> Option<Self>;
-}
-
-/// A process-wide runtime capability requested by a consumer.
+/// Native runtimes requested by the model backends.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Feature {
     Torch,
@@ -47,54 +16,90 @@ pub enum Feature {
     TensorRt,
 }
 
-/// A discovered, dependency-ordered runtime plan.
-#[derive(Debug)]
-pub struct Runtime {
-    plan: Plan,
-    hardware: Hardware,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Package {
+    Cuda(Cuda),
+    Backend(Feature),
 }
 
-impl Runtime {
-    pub fn discover(features: impl IntoIterator<Item = Feature>) -> Result<Self> {
-        let features = features.into_iter().collect::<Vec<_>>();
-        let hardware = Hardware::discover();
-        for candidate in hardware.candidates() {
-            if let Some(plan) = Self::plan(&features, &candidate)? {
-                return Ok(Self {
-                    plan,
-                    hardware: candidate,
-                });
+fn packages(features: &[Feature]) -> Vec<Package> {
+    let mut packages = Vec::new();
+    for &feature in features {
+        let dependencies = match feature {
+            Feature::Torch => torch::CUDA,
+            Feature::OnnxRuntime => onnx::CUDA,
+            Feature::TensorRt => tensorrt::CUDA,
+        };
+        for package in dependencies
+            .iter()
+            .copied()
+            .map(Package::Cuda)
+            .chain([Package::Backend(feature)])
+        {
+            if !packages.contains(&package) {
+                packages.push(package);
             }
         }
-        anyhow::bail!("no device supports the requested runtime features")
     }
+    packages
+}
 
-    fn plan(features: &[Feature], hardware: &Hardware) -> Result<Option<Plan>> {
-        let mut plan = Plan::default();
-        let mut previous = None;
-
-        for feature in features {
-            let Some(node) = (match feature {
-                Feature::Torch => plan.require::<Torch>(hardware)?,
-                Feature::OnnxRuntime => plan.require::<OnnxRuntime>(hardware)?,
-                Feature::TensorRt => plan.require::<TensorRt>(hardware)?,
-            }) else {
-                return Ok(None);
-            };
-            if let Some(previous) = previous
-                && previous != node
-            {
-                plan.sequence(previous, node);
-            }
-            previous = Some(node);
+/// Activates the requested runtimes in order. ONNX Runtime consumers need the
+/// installed library path to construct their execution environment.
+pub async fn initialize(features: &[Feature]) -> Result<Option<PathBuf>> {
+    ensure!(
+        crate::gpu().is_some(),
+        "no device supports the requested runtime features"
+    );
+    let mut onnx_library = None;
+    for package in packages(features) {
+        match package {
+            Package::Cuda(cuda) => cuda.activate().await?,
+            Package::Backend(Feature::Torch) => torch::activate().await?,
+            Package::Backend(Feature::TensorRt) => tensorrt::activate().await?,
+            Package::Backend(Feature::OnnxRuntime) => onnx_library = Some(onnx::activate().await?),
         }
-        Ok(Some(plan))
     }
+    Ok(onnx_library)
+}
 
-    /// Installs and activates packages, then returns the process-wide device.
-    #[tracing::instrument(skip_all)]
-    pub async fn initialize(self) -> Result<Device> {
-        let device = self.hardware.device().cloned().unwrap_or_else(Device::cpu);
-        self.plan.initialize(device).await
+fn load_library(path: impl AsRef<Path>) -> Result<()> {
+    use libloading::os::unix::{Library, RTLD_LAZY, RTLD_LOCAL};
+
+    let path = path.as_ref().canonicalize()?;
+    // The process keeps native runtimes resident while model threads use them.
+    let library = unsafe { Library::open(Some(&path), RTLD_LAZY | RTLD_LOCAL) }
+        .with_context(|| format!("failed to activate {}", path.display()))?;
+    std::mem::forget(library);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_dependencies_are_shared_and_ordered() {
+        let order = packages(&[Feature::OnnxRuntime, Feature::Torch, Feature::TensorRt]);
+        for cuda in [Cuda::Runtime13, Cuda::Rtc13, Cuda::Blas13] {
+            assert_eq!(
+                order
+                    .iter()
+                    .filter(|&&package| package == Package::Cuda(cuda))
+                    .count(),
+                1
+            );
+        }
+        let position = |package| order.iter().position(|&p| p == package).unwrap();
+        assert!(position(Package::Cuda(Cuda::Rtc13)) < position(Package::Cuda(Cuda::Blas13)));
+        assert!(
+            position(Package::Cuda(Cuda::Blas13))
+                < position(Package::Backend(Feature::OnnxRuntime))
+        );
+        assert!(position(Package::Cuda(Cuda::Sparse12)) < position(Package::Cuda(Cuda::Solver12)));
+        assert!(
+            position(Package::Backend(Feature::OnnxRuntime))
+                < position(Package::Backend(Feature::Torch))
+        );
     }
 }

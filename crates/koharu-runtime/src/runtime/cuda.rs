@@ -5,8 +5,8 @@ use strum::EnumProperty;
 use walkdir::WalkDir;
 
 use crate::{
-    Hardware, Store,
-    runtime::{Package, RuntimePackage, graph::Component, loader, sealed},
+    Store,
+    runtime::load_library,
     source::{SHARED_LIBRARIES, Wheel, install_archive},
 };
 
@@ -140,11 +140,7 @@ impl Cuda {
             .map(|(name, path)| path.with_context(|| format!("missing CUDA library {name}")))
             .collect()
     }
-}
 
-impl sealed::Sealed for Cuda {}
-
-impl Package for Cuda {
     async fn install(self) -> Result<PathBuf> {
         let wheel = self.wheel();
         let target = Store::root().join("cuda").join(wheel.directory());
@@ -158,26 +154,11 @@ impl Package for Cuda {
         )
         .await
     }
-}
 
-impl RuntimePackage for Cuda {
-    const NAME: &'static str = "CUDA";
-
-    fn dependencies(self, _hardware: &Hardware) -> Result<Vec<Component>> {
-        let packages = match self {
-            Self::Blas13 => vec![Self::Rtc13],
-            Self::Fft12 | Self::Sparse12 => vec![Self::JitLink13],
-            Self::Solver12 => vec![Self::JitLink13, Self::Blas13, Self::Sparse12],
-            Self::Dnn925 => vec![Self::Blas13],
-            Self::Runtime13 | Self::Rand10 | Self::Rtc13 | Self::JitLink13 => Vec::new(),
-        };
-        Ok(packages.into_iter().map(Component::Cuda).collect())
-    }
-
-    async fn activate(self) -> Result<()> {
+    pub(super) async fn activate(self) -> Result<()> {
         let directory = self.install().await?;
         for library in self.library_paths(&directory)? {
-            loader::load(library, false)?;
+            load_library(library)?;
         }
         Ok(())
     }

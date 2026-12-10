@@ -56,7 +56,6 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "registry"] }
 thiserror = "2.0.21"
 blake3 = "1.8.7"
-dunce = "1.0.5"
 rayon = "1.12.0"
 # disables `esaxx_fast` feature which is conflicting with `ort`
 strum = { version = "0.28.0", features = ["derive"] }
@@ -70,7 +69,6 @@ reqwest-middleware = "0.5.2"
 reqwest-retry = "0.9.1"
 toml = "1.1.6"
 url = { version = "2.5.8", features = ["serde"] }
-petgraph = "0.8.3"
 imbl = "7.0.2"
 hashbrown = "0.17.1"
 slotmap = "1.1.1"
