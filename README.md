@@ -4,13 +4,11 @@ Koharu is a headless manga translation server. Send it a JPEG, PNG, or WebP page
 
 ## How the pipeline works
 
-Most automatic manga translators draw blunt rectangles over speech bubbles, erase half the surrounding art, misread crowded columns, and stamp tiny low-contrast text back on top. Koharu avoids each of those failure modes:
-
-1. **Dual-detector layout and reading order:** Combines high-resolution RF-DETR Seg 2XL (up to 1920 px) for panels, text masks, and bubbles with ogkalu's RT-DETRv2 comic detector to catch speech bubbles that RF-DETR misses. Duplicate nested bubbles are collapsed, dialogue is matched to its owning balloon, and panels and text blocks are ordered by page gutters so translations read in the right sequence.
-2. **Tight source-ink masks and typography measurement:** Fits each mask to the actual source ink instead of wiping whole bounding boxes, keeping crossing line art, screentones, and translucent bubbles intact. From those strokes, Koharu measures writing direction, ink color, outline color, font scale, and tilt angle so slanted lettering follows its real angle instead of snapping to diagonal artifacts.
-3. **Neighbor-blanked OCR:** Runs [Hayai OCR v2.7 Supernova](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) (Japanese, Chinese, Korean, and English) on de-tilted crops after masking out neighboring text regions. Adjacent columns and nearby balloons cannot bleed into the current block's transcription.
-4. **Ordered translation failover:** Supports key-free machine translation (`google-web`, `microsoft-edge`), self-hosted `deeplx`, API translators (`deepl`, `google-cloud`, `azure`), and vision-capable LLMs (`openrouter`, `openai-compatible` with strict structured outputs). Engines are tried in order and fail over automatically. LLM engines also receive the page image and optional per-request instructions.
-5. **Art-preserving cleanup and legible typesetting:** Plain-paper speech bubbles are filled locally without smearing crossing borders, while free text sitting directly over illustration is removed with LaMa inpainting. Translations are typeset with page-coordinated dialogue sizing, speech-bubble contour fitting, collision avoidance, outline strokes, and WCAG-checked contrast so lettering stays readable over both white bubbles and busy color artwork.
+1. RF-DETR finds panels, text masks, and bubbles. A second comic detector supplies additional bubble proposals. The pipeline matches text to bubbles and orders it by panel and page geometry.
+2. Source-ink masks guide cleanup and measurements of writing direction, color, outlines, scale, and tilt.
+3. [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) reads de-tilted crops with neighboring text masked out.
+4. The configured translation engines run in order until one returns a complete translation. Vision-capable engines also receive the page image and optional instructions.
+5. The pipeline fills plain-paper bubbles locally and uses LaMa on illustrated regions. The renderer fits translated text to the page and bubble geometry, then exports a PNG on the CPU.
 
 ## Docker
 
