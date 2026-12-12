@@ -7,7 +7,7 @@ use slotmap::{DenseSlotMap, new_key_type};
 use smallvec::SmallVec;
 
 use crate::{
-    BlobId, EntityId, EntityOrigin, Error, Page, Relation, RelationId, Result,
+    BlobId, ComponentOwner, EntityId, EntityOrigin, Error, Page, Relation, RelationId, Result,
     component::{ComponentKey, ComponentRecord, StoredComponent, ValidationContext},
     schema,
 };
@@ -40,36 +40,28 @@ pub(crate) struct EntityNode {
     pub(crate) components: Components,
 }
 
-impl EntityNode {
-    fn component(&self, key: &ComponentKey) -> Option<&ComponentRecord> {
-        self.components
-            .binary_search_by(|(candidate, _)| candidate.cmp(key))
-            .ok()
-            .map(|index| &self.components[index].1)
-    }
+fn component<'a>(components: &'a Components, key: &ComponentKey) -> Option<&'a ComponentRecord> {
+    components
+        .binary_search_by(|(candidate, _)| candidate.cmp(key))
+        .ok()
+        .map(|index| &components[index].1)
+}
 
-    fn set_component(
-        &mut self,
-        key: ComponentKey,
-        value: ComponentRecord,
-    ) -> Option<ComponentRecord> {
-        match self
-            .components
-            .binary_search_by(|(candidate, _)| candidate.cmp(&key))
-        {
-            Ok(index) => Some(std::mem::replace(&mut self.components[index].1, value)),
-            Err(index) => {
-                self.components.insert(index, (key, value));
-                None
-            }
+// Components stay sorted for lookup and deterministic checkpoint encoding.
+fn replace(
+    components: &mut Components,
+    key: &ComponentKey,
+    value: Option<ComponentRecord>,
+) -> Option<ComponentRecord> {
+    let index = components.binary_search_by(|(candidate, _)| candidate.cmp(key));
+    match (index, value) {
+        (Ok(index), Some(value)) => Some(std::mem::replace(&mut components[index].1, value)),
+        (Ok(index), None) => Some(components.remove(index).1),
+        (Err(index), Some(value)) => {
+            components.insert(index, (key.clone(), value));
+            None
         }
-    }
-
-    fn remove_component(&mut self, key: &ComponentKey) -> Option<ComponentRecord> {
-        self.components
-            .binary_search_by(|(candidate, _)| candidate.cmp(key))
-            .ok()
-            .map(|index| self.components.remove(index).1)
+        (Err(_), None) => None,
     }
 }
 
@@ -108,14 +100,6 @@ impl PageState {
 
     pub(crate) fn entity(&self, id: EntityId) -> Result<&EntityNode> {
         Ok(&self.entities[self.key(id)?])
-    }
-
-    pub(crate) fn component(
-        &self,
-        id: EntityId,
-        key: &ComponentKey,
-    ) -> Result<Option<&ComponentRecord>> {
-        Ok(self.entity(id)?.component(key))
     }
 
     pub(crate) fn insert_entity(
@@ -216,34 +200,24 @@ impl PageState {
             .expect("parent and child indexes agree");
         self.entities[parent].children.remove(position);
 
-        let mut keys = Vec::new();
-        let mut stack = vec![root];
-        while let Some(key) = stack.pop() {
-            keys.push(key);
-            stack.extend(self.entities[key].children.iter().rev().copied());
-        }
-        let entities = keys
-            .iter()
-            .map(|key| {
-                let entity = &self.entities[*key];
-                DetachedEntity {
-                    id: entity.id,
-                    parent: (*key != root).then(|| {
-                        self.entities[entity.parent.expect("subtree child has a parent")].id
-                    }),
-                    components: entity.components.clone(),
-                }
-            })
-            .collect();
-
+        // Remove children before their parents so local parent keys remain valid.
+        let keys: Vec<_> = self.walk(root).collect();
+        let mut entities = Vec::with_capacity(keys.len());
         for key in keys.into_iter().rev() {
-            let entity = self.entities[key].id;
             self.unindex_entity(key);
-            self.keys.remove(&entity);
-            self.entities
+            let entity = self
+                .entities
                 .remove(key)
                 .expect("collected subtree entity exists");
+            self.keys.remove(&entity.id);
+            entities.push(DetachedEntity {
+                id: entity.id,
+                parent: (key != root)
+                    .then(|| self.entities[entity.parent.expect("subtree child has a parent")].id),
+                components: entity.components,
+            });
         }
+        entities.reverse();
         self.bump_epoch();
         Ok(DetachedSubtree { entities })
     }
@@ -267,110 +241,56 @@ impl PageState {
             return Err(Error::invalid("invalid detached subtree"));
         }
 
-        let mut inserted = HashMap::with_capacity(subtree.entities.len());
-        let mut root = None;
         for entity in subtree.entities {
             let parent_key = match entity.parent {
-                Some(parent) => Some(
-                    *inserted
-                        .get(&parent)
-                        .ok_or_else(|| Error::invalid("detached subtree is not in preorder"))?,
-                ),
-                None if root.is_none() => {
-                    root = Some(entity.id);
-                    Some(parent)
-                }
-                None => return Err(Error::invalid("detached subtree has multiple roots")),
+                Some(id) => self.key(id)?,
+                None => parent,
             };
             let key = self.entities.insert(EntityNode {
                 id: entity.id,
-                parent: parent_key,
+                parent: Some(parent_key),
                 children: Vec::new(),
                 components: entity.components,
             });
             self.keys.insert(entity.id, key);
-            inserted.insert(entity.id, key);
-            if let Some(parent_key) = parent_key
-                && parent_key != parent
-            {
+            if parent_key == parent {
+                self.entities[parent].children.insert(position, key);
+            } else {
                 self.entities[parent_key].children.push(key);
             }
             self.index_entity(key);
         }
-        let root = root.expect("non-empty subtree has a root");
-        self.entities[parent]
-            .children
-            .insert(position, inserted[&root]);
         self.bump_epoch();
         Ok(())
     }
 
-    pub(crate) fn set_component(
-        &mut self,
-        id: EntityId,
-        key: ComponentKey,
-        value: ComponentRecord,
-    ) -> Result<Option<ComponentRecord>> {
-        let entity = self.key(id)?;
-        let previous = self.entities[entity].set_component(key.clone(), value);
-        if previous.is_none() {
-            self.component_index.entry(key).or_default().insert(entity);
-        }
-        self.bump_epoch();
-        Ok(previous)
+    fn walk(&self, root: LocalEntityKey) -> impl Iterator<Item = LocalEntityKey> + '_ {
+        let mut stack = vec![root];
+        std::iter::from_fn(move || {
+            let key = stack.pop()?;
+            stack.extend(self.entities[key].children.iter().rev().copied());
+            Some(key)
+        })
     }
 
-    pub(crate) fn remove_component(
-        &mut self,
-        id: EntityId,
-        key: &ComponentKey,
-    ) -> Result<Option<ComponentRecord>> {
-        let entity = self.key(id)?;
-        let previous = self.entities[entity].remove_component(key);
-        if previous.is_some()
-            && let Some(values) = self.component_index.get_mut(key)
-        {
-            values.remove(&entity);
-            if values.is_empty() {
-                self.component_index.remove(key);
-            }
-        }
-        if previous.is_some() {
-            self.bump_epoch();
-        }
-        Ok(previous)
-    }
-
-    pub(crate) fn ordered_ids(&self) -> Vec<EntityId> {
-        let mut result = Vec::with_capacity(self.entities.len());
-        let mut stack = vec![self.root];
-        while let Some(key) = stack.pop() {
-            let entity = &self.entities[key];
-            result.push(entity.id);
-            stack.extend(entity.children.iter().rev().copied());
-        }
-        result
+    pub(crate) fn ordered_entities(&self) -> impl Iterator<Item = &EntityNode> {
+        self.walk(self.root).map(|key| &self.entities[key])
     }
 
     pub(crate) fn descendants(&self, id: EntityId) -> Result<Vec<EntityId>> {
-        let root = self.key(id)?;
-        let mut result = Vec::new();
-        let mut stack = vec![root];
-        while let Some(key) = stack.pop() {
-            let entity = &self.entities[key];
-            result.push(entity.id);
-            stack.extend(entity.children.iter().rev().copied());
-        }
-        Ok(result)
+        Ok(self
+            .walk(self.key(id)?)
+            .map(|key| self.entities[key].id)
+            .collect())
     }
 
     pub(crate) fn entities_with(&self, key: &ComponentKey) -> Vec<EntityId> {
         let Some(matches) = self.component_index.get(key) else {
             return Vec::new();
         };
-        self.ordered_ids()
-            .into_iter()
-            .filter(|id| self.keys.get(id).is_some_and(|key| matches.contains(key)))
+        self.walk(self.root)
+            .filter(|key| matches.contains(key))
+            .map(|key| self.entities[key].id)
             .collect()
     }
 
@@ -384,16 +304,11 @@ impl PageState {
     }
 
     fn unindex_entity(&mut self, key: LocalEntityKey) {
-        let components = self.entities[key]
-            .components
-            .iter()
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for component in components {
-            if let Some(values) = self.component_index.get_mut(&component) {
+        for (component, _) in &self.entities[key].components {
+            if let Some(values) = self.component_index.get_mut(component) {
                 values.remove(&key);
                 if values.is_empty() {
-                    self.component_index.remove(&component);
+                    self.component_index.remove(component);
                 }
             }
         }
@@ -408,32 +323,6 @@ impl PageState {
 pub(crate) struct RelationState {
     pub(crate) value: Relation,
     pub(crate) components: Components,
-}
-
-impl RelationState {
-    fn component(&self, key: &ComponentKey) -> Option<&ComponentRecord> {
-        self.components
-            .binary_search_by(|(candidate, _)| candidate.cmp(key))
-            .ok()
-            .map(|index| &self.components[index].1)
-    }
-
-    fn set_component(
-        &mut self,
-        key: ComponentKey,
-        value: ComponentRecord,
-    ) -> Option<ComponentRecord> {
-        match self
-            .components
-            .binary_search_by(|(candidate, _)| candidate.cmp(&key))
-        {
-            Ok(index) => Some(std::mem::replace(&mut self.components[index].1, value)),
-            Err(index) => {
-                self.components.insert(index, (key, value));
-                None
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -499,67 +388,88 @@ impl State {
         self.page_containing(id)?.entity(id)
     }
 
-    pub(crate) fn child_ids(&self, parent: EntityId) -> Result<Vec<EntityId>> {
+    pub(crate) fn child_ids(
+        &self,
+        parent: EntityId,
+    ) -> Result<impl ExactSizeIterator<Item = EntityId> + '_> {
         let page = self.page_containing(parent)?;
         Ok(page
             .entity(parent)?
             .children
             .iter()
-            .map(|child| page.entities[*child].id)
-            .collect())
+            .map(|child| page.entities[*child].id))
     }
 
     pub(crate) fn component(
         &self,
-        id: EntityId,
+        owner: ComponentOwner,
         key: &ComponentKey,
     ) -> Result<Option<&ComponentRecord>> {
-        self.page_containing(id)?.component(id, key)
+        let components = match owner {
+            ComponentOwner::Project => self.project_components.as_ref(),
+            ComponentOwner::Entity(id) => &self.entity(id)?.components,
+            ComponentOwner::Relation(id) => {
+                &self
+                    .relations
+                    .get(&id)
+                    .ok_or(Error::RelationNotFound(id))?
+                    .components
+            }
+        };
+        Ok(component(components, key))
     }
 
-    pub(crate) fn relation_component(
-        &self,
-        id: RelationId,
-        key: &ComponentKey,
-    ) -> Result<Option<&ComponentRecord>> {
-        Ok(self
-            .relations
-            .get(&id)
-            .ok_or(Error::RelationNotFound(id))?
-            .component(key))
-    }
-
-    pub(crate) fn project_component(&self, key: &ComponentKey) -> Option<&ComponentRecord> {
-        self.project_components
-            .binary_search_by(|(candidate, _)| candidate.cmp(key))
-            .ok()
-            .map(|index| &self.project_components[index].1)
-    }
-
-    pub(crate) fn set_project_component(
+    pub(crate) fn replace_component(
         &mut self,
-        key: ComponentKey,
-        value: ComponentRecord,
-    ) -> Option<ComponentRecord> {
-        let components = Arc::make_mut(&mut self.project_components);
-        match components.binary_search_by(|(candidate, _)| candidate.cmp(&key)) {
-            Ok(index) => Some(std::mem::replace(&mut components[index].1, value)),
-            Err(index) => {
-                components.insert(index, (key, value));
-                None
+        owner: ComponentOwner,
+        key: &ComponentKey,
+        value: Option<ComponentRecord>,
+    ) -> Result<()> {
+        let writing = value.is_some();
+        match owner {
+            ComponentOwner::Project => {
+                replace(Arc::make_mut(&mut self.project_components), key, value);
+            }
+            ComponentOwner::Entity(id) => {
+                let page = self.page_mut(self.page_for(id)?)?;
+                let entity = page.key(id)?;
+                let previous = replace(&mut page.entities[entity].components, key, value);
+                match (previous.is_some(), writing) {
+                    (false, true) => {
+                        page.component_index
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(entity);
+                    }
+                    (true, false) => {
+                        let values = page
+                            .component_index
+                            .get_mut(key)
+                            .expect("component is indexed");
+                        values.remove(&entity);
+                        if values.is_empty() {
+                            page.component_index.remove(key);
+                        }
+                    }
+                    (false, false) => return Ok(()),
+                    (true, true) => {}
+                }
+                page.bump_epoch();
+            }
+            ComponentOwner::Relation(id) => {
+                let relation = self
+                    .relations
+                    .get_mut(&id)
+                    .map(Arc::make_mut)
+                    .ok_or(Error::RelationNotFound(id))?;
+                let previous = replace(&mut relation.components, key, value);
+                if writing || previous.is_some() {
+                    let endpoints = relation.value.clone();
+                    self.bump_incident_pages(&endpoints);
+                }
             }
         }
-    }
-
-    pub(crate) fn remove_project_component(
-        &mut self,
-        key: &ComponentKey,
-    ) -> Option<ComponentRecord> {
-        let components = Arc::make_mut(&mut self.project_components);
-        components
-            .binary_search_by(|(candidate, _)| candidate.cmp(key))
-            .ok()
-            .map(|index| components.remove(index).1)
+        Ok(())
     }
 
     pub(crate) fn insert_page(
@@ -690,25 +600,6 @@ impl State {
         Ok((Some(page.entities[parent].id), position))
     }
 
-    pub(crate) fn set_entity_component(
-        &mut self,
-        id: EntityId,
-        key: ComponentKey,
-        value: ComponentRecord,
-    ) -> Result<Option<ComponentRecord>> {
-        let page = self.page_for(id)?;
-        self.page_mut(page)?.set_component(id, key, value)
-    }
-
-    pub(crate) fn remove_entity_component(
-        &mut self,
-        id: EntityId,
-        key: &ComponentKey,
-    ) -> Result<Option<ComponentRecord>> {
-        let page = self.page_for(id)?;
-        self.page_mut(page)?.remove_component(id, key)
-    }
-
     pub(crate) fn insert_relation(&mut self, id: RelationId, value: Relation) -> Result<()> {
         if self.relations.contains_key(&id) {
             return Err(Error::invalid("relation already exists"));
@@ -762,63 +653,13 @@ impl State {
         Ok(previous)
     }
 
-    pub(crate) fn set_relation_component(
-        &mut self,
-        id: RelationId,
-        key: ComponentKey,
-        value: ComponentRecord,
-    ) -> Result<Option<ComponentRecord>> {
-        let relation = self
-            .relations
-            .get_mut(&id)
-            .map(Arc::make_mut)
-            .ok_or(Error::RelationNotFound(id))?;
-        let endpoints = relation.value.clone();
-        let previous = relation.set_component(key, value);
-        self.bump_incident_pages(&endpoints);
-        Ok(previous)
-    }
-
-    pub(crate) fn remove_relation_component(
-        &mut self,
-        id: RelationId,
-        key: &ComponentKey,
-    ) -> Result<Option<ComponentRecord>> {
-        let relation = self
-            .relations
-            .get_mut(&id)
-            .map(Arc::make_mut)
-            .ok_or(Error::RelationNotFound(id))?;
-        let endpoints = relation.value.clone();
-        let result = relation
-            .components
-            .binary_search_by(|(candidate, _)| candidate.cmp(key))
-            .ok()
-            .map(|index| relation.components.remove(index).1);
-        if result.is_some() {
-            self.bump_incident_pages(&endpoints);
-        }
-        Ok(result)
-    }
-
     pub(crate) fn referenced_blobs(&self) -> BTreeSet<BlobId> {
-        self.project_components
-            .iter()
+        let entities = self.pages.values().flat_map(|page| page.entities.values());
+        std::iter::once(self.project_components.as_ref())
+            .chain(entities.map(|entity| &entity.components))
+            .chain(self.relations.values().map(|relation| &relation.components))
+            .flatten()
             .flat_map(|(_, value)| value.blob_refs.iter().copied())
-            .chain(self.pages.values().flat_map(|page| {
-                page.entities.values().flat_map(|entity| {
-                    entity
-                        .components
-                        .iter()
-                        .flat_map(|(_, value)| value.blob_refs.iter().copied())
-                })
-            }))
-            .chain(self.relations.values().flat_map(|relation| {
-                relation
-                    .components
-                    .iter()
-                    .flat_map(|(_, value)| value.blob_refs.iter().copied())
-            }))
             .collect()
     }
 
@@ -835,15 +676,11 @@ impl State {
                         id: *page_id,
                         epoch: page.epoch,
                         entities: page
-                            .ordered_ids()
-                            .into_iter()
-                            .map(|id| {
-                                let entity = page.entity(id).expect("ordered entity exists");
-                                StoredEntity {
-                                    id,
-                                    parent: entity.parent.map(|parent| page.entities[parent].id),
-                                    components: store_components(&entity.components),
-                                }
+                            .ordered_entities()
+                            .map(|entity| StoredEntity {
+                                id: entity.id,
+                                parent: entity.parent.map(|parent| page.entities[parent].id),
+                                components: store_components(&entity.components),
                             })
                             .collect(),
                     }
@@ -913,32 +750,24 @@ impl State {
         Ok(state)
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         let record_exists = |id| self.contains_entity(id);
         let blob_exists = |_id| true;
         let context = ValidationContext::new(&record_exists, &blob_exists);
         schema::validate_components(&self.project_components, &context)?;
+        let marker = crate::component::key::<Page>()?;
+        let origin = crate::component::key::<EntityOrigin>()?;
         for page_id in self.page_order.iter().copied() {
             let page = self.page(page_id)?;
-            if page
-                .component(page_id, &crate::component::key::<Page>()?)?
-                .is_none()
-            {
+            if component(&page.entities[page.root].components, &marker).is_none() {
                 return Err(Error::invalid("page marker is missing"));
             }
-            for id in page.ordered_ids() {
-                let entity = page.entity(id)?;
-                if entity
-                    .component(&crate::component::key::<EntityOrigin>()?)
-                    .is_none()
-                {
+            for entity in page.ordered_entities() {
+                let id = entity.id;
+                if component(&entity.components, &origin).is_none() {
                     return Err(Error::invalid("entity origin is missing"));
                 }
-                if id != page_id
-                    && entity
-                        .component(&crate::component::key::<Page>()?)
-                        .is_some()
-                {
+                if id != page_id && component(&entity.components, &marker).is_some() {
                     return Err(Error::invalid("nested entity carries a page marker"));
                 }
                 schema::validate_components(&entity.components, &context)?;
@@ -946,8 +775,8 @@ impl State {
             }
             validate_depth(page)?;
         }
-        for relation in self.relations.values() {
-            schema::validate_relation(self, &relation.value, &context)?;
+        for (&id, relation) in &self.relations {
+            schema::validate_relation(self, Some(id), &relation.value, &context)?;
             schema::validate_components(&relation.components, &context)?;
         }
         Ok(())

@@ -5,7 +5,7 @@ use revision::revisioned;
 use crate::{
     BlobId, ComponentOwner, EntityId, Error, ProjectId, Relation, RelationId, RelationKind, Result,
     Snapshot,
-    component::{ComponentKey, StoredComponent},
+    component::{ComponentKey, ComponentRecord, StoredComponent},
     state::{State, StoredComponentEntry, load_components, store_components},
 };
 
@@ -168,14 +168,21 @@ impl Operation {
                 before,
                 after,
             } => {
-                let current = component(state, *owner, key)?.map(|value| value.to_stored());
+                let current = state.component(*owner, key)?.map(|value| value.to_stored());
                 if current != *before {
                     return Err(Error::PatchConflict(format!(
                         "component {} changed",
                         key.kind
                     )));
                 }
-                replace_component(state, *owner, key.clone(), after.clone()).map(|_| ())
+                state.replace_component(
+                    *owner,
+                    key,
+                    after
+                        .clone()
+                        .map(ComponentRecord::from_stored)
+                        .transpose()?,
+                )
             }
             Self::InsertRelation {
                 id,
@@ -184,10 +191,10 @@ impl Operation {
             } => {
                 state.insert_relation(*id, value.clone())?;
                 for entry in components {
-                    state.set_relation_component(
-                        *id,
-                        entry.key.clone(),
-                        crate::component::ComponentRecord::from_stored(entry.value.clone())?,
+                    state.replace_component(
+                        ComponentOwner::Relation(*id),
+                        &entry.key,
+                        Some(ComponentRecord::from_stored(entry.value.clone())?),
                     )?;
                 }
                 Ok(())
@@ -377,7 +384,9 @@ impl Observation {
                 }
             }
             Self::Children { parent, children } => {
-                if !state.contains_entity(*parent) || state.child_ids(*parent)? != *children {
+                if !state.contains_entity(*parent)
+                    || state.child_ids(*parent)?.ne(children.iter().copied())
+                {
                     return Err(Error::PatchConflict(format!(
                         "children of entity {parent} changed"
                     )));
@@ -421,7 +430,9 @@ impl Observation {
                 key,
                 fingerprint,
             } => {
-                let current = component(state, *owner, key)?.map(|value| value.fingerprint());
+                let current = state
+                    .component(*owner, key)?
+                    .map(|value| value.fingerprint());
                 if current != *fingerprint {
                     return Err(Error::PatchConflict(format!(
                         "observed component {} changed",
@@ -528,10 +539,7 @@ impl Patch {
         for observation in self.observations.iter() {
             observation.validate(snapshot)?;
         }
-        let mut state = (*snapshot.state).clone();
-        for operation in self.operations.iter() {
-            operation.apply(&mut state)?;
-        }
+        let state = apply_operations(&snapshot.state, &self.operations)?;
         Ok(Self {
             project: self.project,
             base_revision: snapshot.state.revision,
@@ -548,35 +556,4 @@ pub(crate) fn apply_operations(state: &State, operations: &[Operation]) -> Resul
         operation.apply(&mut next)?;
     }
     Ok(next)
-}
-
-fn component<'a>(
-    state: &'a State,
-    owner: ComponentOwner,
-    key: &ComponentKey,
-) -> Result<Option<&'a crate::component::ComponentRecord>> {
-    match owner {
-        ComponentOwner::Project => Ok(state.project_component(key)),
-        ComponentOwner::Entity(id) => state.component(id, key),
-        ComponentOwner::Relation(id) => state.relation_component(id, key),
-    }
-}
-
-fn replace_component(
-    state: &mut State,
-    owner: ComponentOwner,
-    key: ComponentKey,
-    value: Option<StoredComponent>,
-) -> Result<Option<crate::component::ComponentRecord>> {
-    let value = value
-        .map(crate::component::ComponentRecord::from_stored)
-        .transpose()?;
-    match (owner, value) {
-        (ComponentOwner::Project, Some(value)) => Ok(state.set_project_component(key, value)),
-        (ComponentOwner::Project, None) => Ok(state.remove_project_component(&key)),
-        (ComponentOwner::Entity(id), Some(value)) => state.set_entity_component(id, key, value),
-        (ComponentOwner::Entity(id), None) => state.remove_entity_component(id, &key),
-        (ComponentOwner::Relation(id), Some(value)) => state.set_relation_component(id, key, value),
-        (ComponentOwner::Relation(id), None) => state.remove_relation_component(id, &key),
-    }
 }

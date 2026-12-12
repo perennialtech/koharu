@@ -69,9 +69,7 @@ pub(crate) struct ComponentKey {
 impl ComponentKey {
     pub(crate) fn new(kind: impl Into<String>) -> Result<Self> {
         let kind = kind.into();
-        if kind.len() > 255 || !kind.contains('.') || !valid_name(&kind, true) {
-            return Err(Error::invalid("component key is invalid"));
-        }
+        crate::id::validate_namespaced(&kind, "component key")?;
         Ok(Self { kind })
     }
 }
@@ -96,11 +94,7 @@ pub(crate) struct ComponentRecord {
 }
 
 impl ComponentRecord {
-    pub(crate) fn from_stored(mut stored: StoredComponent) -> Result<Self> {
-        stored.record_refs.sort_unstable();
-        stored.record_refs.dedup();
-        stored.blob_refs.sort_unstable();
-        stored.blob_refs.dedup();
+    pub(crate) fn from_stored(stored: StoredComponent) -> Result<Self> {
         Self::new(
             stored.schema,
             stored.payload,
@@ -229,17 +223,4 @@ fn fingerprint(
         hasher.update(id.as_bytes());
     }
     *hasher.finalize().as_bytes()
-}
-
-fn valid_name(value: &str, namespaced: bool) -> bool {
-    !value.is_empty()
-        && !value.contains('\0')
-        && value.is_ascii()
-        && (!namespaced || value.contains('.'))
-        && value.split('.').all(|segment| {
-            !segment.is_empty()
-                && segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        })
 }

@@ -48,13 +48,13 @@ impl Session {
             Bytes::from(encode_checkpoint(&state)?),
         )
         .await?;
-        Self::assemble(storage, state).await
+        Self::assemble(storage, Some(state)).await
     }
 
     #[tracing::instrument(level = "info", skip_all, fields(path = %path.as_ref().display()))]
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let storage = koharu_storage::Session::open(path).await?;
-        Self::recover(storage).await
+        Self::assemble(storage, None).await
     }
 
     pub async fn memory() -> Result<Self> {
@@ -63,7 +63,7 @@ impl Session {
         let storage =
             koharu_storage::Session::memory(document, Bytes::from(encode_checkpoint(&state)?))
                 .await?;
-        Self::assemble(storage, state).await
+        Self::assemble(storage, Some(state)).await
     }
 
     #[must_use]
@@ -183,21 +183,15 @@ impl Session {
         self.storage.collect_garbage().await.map_err(Into::into)
     }
 
-    async fn assemble(storage: koharu_storage::Session, state: State) -> Result<Self> {
+    async fn assemble(storage: koharu_storage::Session, initial: Option<State>) -> Result<Self> {
         let stored = storage.load().await?;
-        let current = Snapshot::new(Arc::new(state), stored)?;
-        Ok(Self {
-            storage,
-            current,
-            history: BTreeMap::new(),
-        })
-    }
-
-    async fn recover(storage: koharu_storage::Session) -> Result<Self> {
-        let stored = storage.load().await?;
-        let checkpoint: StoredState = revision::from_slice(stored.payload())?;
-        let state = State::from_checkpoint(stored.document_id(), stored.revision(), checkpoint)?;
-        state.validate()?;
+        let state = match initial {
+            Some(state) => state,
+            None => {
+                let checkpoint: StoredState = revision::from_slice(stored.payload())?;
+                State::from_checkpoint(stored.document_id(), stored.revision(), checkpoint)?
+            }
+        };
         let current = Snapshot::new(Arc::new(state), stored)?;
         Ok(Self {
             storage,

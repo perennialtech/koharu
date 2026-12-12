@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
@@ -16,7 +17,7 @@ use crate::{BlobId, Error, Result, durability};
 const MMAP_MIN_BYTES: u64 = 256 * 1024;
 
 pub(crate) struct BlobStore {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     _lock: File,
     _temporary: Option<TempDir>,
     leases: Mutex<Vec<Weak<BTreeSet<BlobId>>>>,
@@ -53,22 +54,22 @@ impl BlobStore {
             inner: Arc::new(BlobScope {
                 store: self.clone(),
                 lease,
-                available: Arc::new(available),
+                available,
             }),
         })
     }
 
-    pub(crate) fn verify_references(&self, ids: &BTreeSet<BlobId>) -> Result<()> {
+    pub(crate) fn verify_references(&self, ids: impl Iterator<Item = BlobId>) -> Result<()> {
         for id in ids {
-            if !self.path(*id).try_exists()? {
-                return Err(Error::BlobNotFound(*id));
+            if !self.path(id).try_exists()? {
+                return Err(Error::BlobNotFound(id));
             }
         }
         Ok(())
     }
 
-    pub(crate) fn persist(&self, blobs: &Blobs) -> Result<()> {
-        for id in blobs.inner.lease.iter().copied() {
+    pub(crate) fn persist(self: &Arc<Self>, blobs: &Blobs) -> Result<Blobs> {
+        for id in blobs.ids() {
             let target = self.path(id);
             if target.try_exists()? {
                 continue;
@@ -80,12 +81,13 @@ impl BlobStore {
                 .ok_or(Error::BlobNotFound(id))?;
             durability::publish(&target, bytes)?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn durable_scope(self: &Arc<Self>, ids: BTreeSet<BlobId>) -> Result<Blobs> {
-        self.verify_references(&ids)?;
-        self.scope(ids, BTreeMap::new())
+        Ok(Blobs {
+            inner: Arc::new(BlobScope {
+                store: self.clone(),
+                lease: blobs.inner.lease.clone(),
+                available: BTreeMap::new(),
+            }),
+        })
     }
 
     pub(crate) fn collect(&self, saved: BTreeSet<BlobId>) -> Result<(usize, u64)> {
@@ -143,7 +145,7 @@ impl BlobStore {
 struct BlobScope {
     store: Arc<BlobStore>,
     lease: Arc<BTreeSet<BlobId>>,
-    available: Arc<BTreeMap<BlobId, Bytes>>,
+    available: BTreeMap<BlobId, Bytes>,
 }
 
 /// The complete blob closure of one immutable state.
@@ -229,13 +231,15 @@ impl AsRef<[u8]> for MappedBlob {
 }
 
 fn map_or_read(path: &Path, lease: Arc<BTreeSet<BlobId>>) -> Result<Bytes> {
-    let file = File::open(path)?;
+    let mut file = File::open(path)?;
     let length = file.metadata()?.len();
     if length == 0 {
         return Ok(Bytes::new());
     }
     if length < MMAP_MIN_BYTES {
-        return fs::read(path).map(Bytes::from).map_err(Into::into);
+        let mut bytes = Vec::with_capacity(length as usize);
+        file.read_to_end(&mut bytes)?;
+        return Ok(Bytes::from(bytes));
     }
     // SAFETY: published blob paths are immutable. Koharu never truncates or
     // overwrites them, and the retained lease excludes the file from GC until

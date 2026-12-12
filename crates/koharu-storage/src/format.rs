@@ -4,7 +4,6 @@ use std::{
 };
 
 use revision::revisioned;
-use serde::{Deserialize, Serialize};
 
 use crate::{BlobId, DocumentId, Error, Result, Revision, durability};
 
@@ -14,7 +13,7 @@ const HEADER_BYTES: usize = 8 + 4 + 8 + 32;
 const MAX_STATE_BYTES: usize = 512 * 1024 * 1024;
 
 #[revisioned(revision = 1)]
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub(crate) struct StoredState {
     pub(crate) document: DocumentId,
     pub(crate) revision: Revision,
@@ -49,33 +48,29 @@ pub(crate) fn path(root: &Path, slot: Slot) -> PathBuf {
 }
 
 pub(crate) fn load(root: &Path, slot: Slot) -> Result<Option<StoredState>> {
-    let path = path(root, slot);
-    if !path.try_exists()? {
-        return Ok(None);
+    match fs::read(path(root, slot)) {
+        Ok(bytes) => decode(&bytes).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    let bytes = fs::read(path)?;
-    decode(&bytes).map(Some)
 }
 
 pub(crate) fn save(root: &Path, slot: Slot, state: &StoredState) -> Result<()> {
-    let bytes = encode(state)?;
-    durability::publish(&path(root, slot), &bytes)
-}
-
-fn encode(state: &StoredState) -> Result<Vec<u8>> {
     validate(state)?;
-    let body = revision::to_vec(state)?;
+    // Reserve space for document metadata and each revisioned 32-byte blob ID.
+    let mut bytes =
+        Vec::with_capacity(HEADER_BYTES + 64 + 33 * state.blobs.len() + state.payload.len());
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.resize(HEADER_BYTES, 0);
+    revision::to_writer(&mut bytes, state)?;
+    let (header, body) = bytes.split_at_mut(HEADER_BYTES);
     if body.len() > MAX_STATE_BYTES {
         return Err(Error::invalid("state exceeds the maximum encoded size"));
     }
-    let checksum = blake3::hash(&body);
-    let mut encoded = Vec::with_capacity(HEADER_BYTES + body.len());
-    encoded.extend_from_slice(MAGIC);
-    encoded.extend_from_slice(&VERSION.to_le_bytes());
-    encoded.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    encoded.extend_from_slice(checksum.as_bytes());
-    encoded.extend_from_slice(&body);
-    Ok(encoded)
+    header[12..20].copy_from_slice(&(body.len() as u64).to_le_bytes());
+    header[20..].copy_from_slice(blake3::hash(body).as_bytes());
+    durability::publish(&path(root, slot), &bytes)
 }
 
 fn decode(encoded: &[u8]) -> Result<StoredState> {

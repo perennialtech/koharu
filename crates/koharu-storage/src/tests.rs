@@ -159,3 +159,29 @@ async fn rejects_stale_saves() {
         Err(Error::RevisionConflict { .. })
     ));
 }
+
+#[tokio::test]
+async fn concurrent_writers_cannot_publish_the_same_revision_twice() {
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::create(root.path(), DocumentId::new(), Bytes::new())
+        .await
+        .unwrap();
+    let state = session.load().await.unwrap();
+    let proposal = |payload| {
+        state
+            .update(Revision::new(1), Bytes::from_static(payload), [], [])
+            .unwrap()
+    };
+    let left = proposal(b"left");
+    let right = proposal(b"right");
+    let (a, b) = tokio::join!(session.save(&left), session.save(&right));
+    let payload = match (a, b) {
+        (Ok(saved), Err(Error::RevisionConflict { .. }))
+        | (Err(Error::RevisionConflict { .. }), Ok(saved)) => saved.payload().clone(),
+        other => panic!("expected one commit and one conflict, got {other:?}"),
+    };
+    assert_eq!(session.load().await.unwrap().payload(), &payload);
+    drop((left, right, state, session));
+    let reopened = Session::open(root.path()).await.unwrap();
+    assert_eq!(reopened.load().await.unwrap().payload(), &payload);
+}
