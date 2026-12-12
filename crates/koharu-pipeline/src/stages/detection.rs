@@ -210,7 +210,7 @@ impl ReplayedDetectionPage {
         scene: koharu_scene::Snapshot,
         page: EntityId,
     ) -> Result<koharu_scene::Patch> {
-        let input = StageInput::new(scene, page, None, None, Default::default(), None);
+        let input = StageInput::new(scene, page);
         let generation = generation(PRODUCER, MODEL_ID)?;
         let mut edit = input.scene.edit_as(generation.clone());
         edit.observe_subtree(page)?;
@@ -326,7 +326,7 @@ impl StageProcessor for Processor {
             .await
     }
 
-    async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {
+    async fn process(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
         self.model
             .lock()
             .await
@@ -369,11 +369,11 @@ impl Model {
         })
     }
 
-    async fn run(&self, input: StageInput) -> Result<koharu_scene::Patch> {
+    async fn run(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
         let image = input.require_page_image().await?;
         let output = self.detect(image.clone()).await?;
         build_patch(
-            &input,
+            input,
             &image,
             output,
             &generation(PRODUCER, MODEL_ID)?,
@@ -3327,14 +3327,7 @@ mod tests {
             .unwrap();
         let snapshot = session.commit(patch).await.unwrap().snapshot;
         let page = page.unwrap();
-        let input = StageInput::new(
-            snapshot,
-            page,
-            None,
-            None,
-            std::sync::Arc::new(crate::ImageCache::default()),
-            None,
-        );
+        let input = StageInput::new(snapshot, page);
         let processor = Processor::new(
             DetectionModel::KoharuLayoutRFDetrSeg2XL(KoharuLayoutRFDetrSeg2XLConfig::default()),
             koharu_ml::Device::Cpu,
@@ -3368,7 +3361,7 @@ mod tests {
         })?;
         let snapshot = session.commit(create).await?.snapshot;
         let page = page.unwrap();
-        let input = StageInput::new(snapshot, page, None, None, Default::default(), None);
+        let input = StageInput::new(snapshot, page);
         let patch = super::build_patch(
             &input,
             &image::DynamicImage::new_rgb8(100, 100),
@@ -3453,7 +3446,7 @@ mod tests {
         let mut edit = session.snapshot().edit();
         let page = edit.add_page(PageDraft::new("page", 96., 96.), At::End)?;
         let snapshot = session.commit(edit.finish()?).await?.snapshot;
-        let input = StageInput::new(snapshot, page, None, None, Default::default(), None);
+        let input = StageInput::new(snapshot, page);
         let patch = super::build_patch(
             &input,
             &image::DynamicImage::from(image),
@@ -3821,7 +3814,7 @@ mod tests {
         let mut create = session.snapshot().edit();
         let page = create.add_page(PageDraft::new("page", 100., 80.), At::End)?;
         let snapshot = session.commit(create.finish()?).await?.snapshot;
-        let mut input = StageInput::new(snapshot, page, None, None, Default::default(), None);
+        let mut input = StageInput::new(snapshot, page);
         let detector = generation(super::PRODUCER, super::MODEL_ID)?;
         let image = RgbImage::from_fn(100, 80, |x, y| {
             let first = (14..24).contains(&y) && ((12..17).contains(&x) || (22..27).contains(&x));
@@ -3944,7 +3937,7 @@ mod tests {
         let mut create = session.snapshot().edit();
         let page = create.add_page(PageDraft::new("page", 100., 80.), At::End)?;
         let snapshot = session.commit(create.finish()?).await?.snapshot;
-        let mut input = StageInput::new(snapshot, page, None, None, Default::default(), None);
+        let mut input = StageInput::new(snapshot, page);
         let image = image::DynamicImage::new_rgb8(100, 80);
         let detector = generation(super::PRODUCER, super::MODEL_ID)?;
         let mut original_balloon = None;
@@ -4058,7 +4051,7 @@ mod tests {
         let mut create = session.snapshot().edit();
         let page = create.add_page(PageDraft::new("page", 96., 96.), At::End)?;
         let snapshot = session.commit(create.finish()?).await?.snapshot;
-        let mut input = StageInput::new(snapshot, page, None, None, Default::default(), None);
+        let mut input = StageInput::new(snapshot, page);
         let detector = Processor::new(
             DetectionModel::KoharuLayoutRFDetrSeg2XL(Default::default()),
             koharu_ml::Device::Cpu,
@@ -4130,7 +4123,7 @@ mod tests {
         let snapshot = session.commit(create).await?.snapshot;
         let page = page.unwrap();
         let source = DynamicImage::from(source);
-        let mut input = StageInput::new(snapshot, page, None, None, Default::default(), None);
+        let mut input = StageInput::new(snapshot, page);
         let detector = Processor::new(
             DetectionModel::KoharuLayoutRFDetrSeg2XL(Default::default()),
             koharu_ml::Device::Cpu,
@@ -4492,7 +4485,7 @@ mod tests {
         let (image, detection) = outlined_text(3, [0, 0, 0], [255, 255, 255]);
         let inferred = infer_typography(&image, &detection);
         let generation = generation(super::PRODUCER, super::MODEL_ID).unwrap();
-        let input = StageInput::new(snapshot.clone(), page, None, None, Default::default(), None);
+        let input = StageInput::new(snapshot.clone(), page);
         let mut layer = None;
         let patch = snapshot
             .patch(|edit| {

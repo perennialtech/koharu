@@ -48,7 +48,7 @@ impl StageProcessor for Processor {
         self.model.ensure(|| Model::load(self.device)).await
     }
 
-    async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {
+    async fn process(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
         self.model
             .lock()
             .await
@@ -66,11 +66,11 @@ impl Model {
         Ok(Self(Arc::new(Mutex::new(HayaiOcr::load(device).await?))))
     }
 
-    async fn run(&self, input: StageInput) -> Result<koharu_scene::Patch> {
+    async fn run(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
         let generation = generation(PRODUCER, MODEL)?;
         let mut edit = input.scene.edit_as(generation.clone());
         let source = input.require_page_image().await?;
-        let targets = prepare_targets(&input, &mut edit, &source).await?;
+        let targets = prepare_targets(input, &mut edit, &source).await?;
         if targets.is_empty() {
             return finish(edit);
         }
@@ -658,14 +658,8 @@ mod tests {
                     Rgb([201, 176, 143])
                 }
             });
-            let input = StageInput::new(
-                snapshot,
-                page,
-                Some(std::sync::Arc::new([target].into())),
-                None,
-                Default::default(),
-                None,
-            );
+            let mut input = StageInput::new(snapshot, page);
+            input.entities = Some(std::sync::Arc::new([target].into()));
             Ok(Self {
                 session,
                 input,

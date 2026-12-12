@@ -60,96 +60,65 @@ pub enum Scope {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NormalizedScope {
-    pages: Arc<[EntityId]>,
-    entities: Option<Arc<BTreeSet<EntityId>>>,
-    region: Option<(EntityId, Bounds)>,
+    pub pages: Vec<EntityId>,
+    pub entities: Option<Arc<BTreeSet<EntityId>>>,
+    pub region: Option<Bounds>,
 }
 
 impl NormalizedScope {
     pub(crate) fn new(snapshot: &Snapshot, scope: &Scope, stages: &[Stage]) -> Result<Self> {
-        if matches!(scope, Scope::Entities(_))
-            && stages
-                .iter()
-                .any(|stage| matches!(stage, Stage::Detection | Stage::Inpainting))
-        {
-            bail!("detection and inpainting do not support entity-only scope");
-        }
-
-        match scope {
-            Scope::Project => Ok(Self {
-                pages: snapshot.pages().map(|page| page.id()).collect(),
-                entities: None,
-                region: None,
-            }),
-            Scope::Pages(requested) => {
-                if requested.is_empty() {
+        let mut entities = None;
+        let selected = match scope {
+            Scope::Project => None,
+            Scope::Pages(ids) => {
+                if ids.is_empty() {
                     bail!("page scope is empty");
                 }
-                let requested = requested.iter().copied().collect::<BTreeSet<_>>();
-                for id in &requested {
-                    snapshot.page(*id)?;
+                let pages = ids.iter().copied().collect::<BTreeSet<_>>();
+                for &id in &pages {
+                    snapshot.page(id)?;
                 }
-                let pages = snapshot
-                    .pages()
-                    .map(|page| page.id())
-                    .filter(|id| requested.contains(id))
-                    .collect::<Arc<[_]>>();
-                Ok(Self {
-                    pages,
-                    entities: None,
-                    region: None,
-                })
+                Some(pages)
             }
             Scope::Region { page, bounds } => {
                 snapshot.page(*page)?;
                 bounds.validate()?;
-                Ok(Self {
-                    pages: Arc::from([*page]),
+                return Ok(Self {
+                    pages: vec![*page],
                     entities: None,
-                    region: Some((*page, *bounds)),
-                })
+                    region: Some(*bounds),
+                });
             }
-            Scope::Entities(requested) => {
-                if requested.is_empty() {
+            Scope::Entities(ids) => {
+                if stages
+                    .iter()
+                    .any(|stage| matches!(stage, Stage::Detection | Stage::Inpainting))
+                {
+                    bail!("detection and inpainting do not support entity-only scope");
+                }
+                if ids.is_empty() {
                     bail!("entity scope is empty");
                 }
-                let requested = requested.iter().copied().collect::<BTreeSet<_>>();
-                let mut page_set = BTreeSet::new();
-                for entity in &requested {
-                    snapshot.entity(*entity)?;
-                    page_set.insert(containing_page(snapshot, *entity)?);
-                }
+                let mut pages = BTreeSet::new();
                 let mut hierarchy = BTreeSet::new();
-                for entity in requested {
-                    hierarchy.extend(snapshot.subtree(entity)?.map(|entity| entity.id()));
+                for id in ids.iter().copied().collect::<BTreeSet<_>>() {
+                    pages.insert(snapshot.page_for(id)?);
+                    hierarchy.extend(snapshot.subtree(id)?.map(|entity| entity.id()));
                 }
-                let entities = semantic_closure(snapshot, hierarchy);
-                let pages = snapshot
-                    .pages()
-                    .map(|page| page.id())
-                    .filter(|id| page_set.contains(id))
-                    .collect::<Arc<[_]>>();
-                Ok(Self {
-                    pages,
-                    entities: Some(Arc::new(entities)),
-                    region: None,
-                })
+                entities = Some(Arc::new(semantic_closure(snapshot, hierarchy)));
+                Some(pages)
             }
-        }
-    }
-
-    pub(crate) fn pages(&self) -> &[EntityId] {
-        &self.pages
-    }
-
-    pub(crate) fn entities(&self) -> Option<Arc<BTreeSet<EntityId>>> {
-        self.entities.clone()
-    }
-
-    pub(crate) fn region(&self, page: EntityId) -> Option<Bounds> {
-        debug_assert!(self.pages.contains(&page));
-        self.region
-            .and_then(|(candidate, bounds)| (candidate == page).then_some(bounds))
+        };
+        let pages = snapshot
+            .pages()
+            .map(|page| page.id())
+            .filter(|id| selected.as_ref().is_none_or(|pages| pages.contains(id)))
+            .collect();
+        Ok(Self {
+            pages,
+            entities,
+            region: None,
+        })
     }
 }
 
@@ -189,7 +158,7 @@ pub(crate) fn contains_entity(
     region: Option<Bounds>,
     entity: EntityId,
 ) -> Result<bool> {
-    if containing_page(snapshot, entity)? != page {
+    if snapshot.page_for(entity)? != page {
         return Ok(false);
     }
     if let Some(entities) = entities {
@@ -201,17 +170,6 @@ pub(crate) fn contains_entity(
     Ok(snapshot
         .component::<Geometry>(entity)?
         .is_some_and(|geometry| bounds.intersects(&geometry)))
-}
-
-fn containing_page(snapshot: &Snapshot, mut entity: EntityId) -> Result<EntityId> {
-    loop {
-        if snapshot.page(entity).is_ok() {
-            return Ok(entity);
-        }
-        entity = snapshot
-            .parent(entity)?
-            .ok_or_else(|| anyhow::anyhow!("entity is not contained by a page"))?;
-    }
 }
 
 pub(crate) fn geometry_extents(geometry: &Geometry) -> Option<(f64, f64, f64, f64)> {

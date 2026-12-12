@@ -3,18 +3,12 @@
 //! The server starts it and kills it with SIGKILL, so nothing here shuts down
 //! cleanly: the kernel and driver reclaim device memory when the process dies.
 
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
 use koharu_pipeline::{
-    Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus, Scope,
-    StopToken,
+    Pipeline, PipelineError, Request as PipelineRequest, RequestTranslation, RunStatus, StopToken,
 };
 use koharu_rasterizer::{CpuRasterizer, RasterOptions};
 use koharu_renderer::Renderer;
@@ -27,48 +21,23 @@ use crate::{
     wire::{self, Reply, Request},
 };
 
-pub(crate) fn main(arguments: &Arguments) -> ! {
-    let result = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(anyhow::Error::from)
-        .and_then(|runtime| runtime.block_on(run(arguments)));
-    let code = match result {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("Error: {error:?}");
-            1
-        }
-    };
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    // Returning from main would run libc atexit handlers and the C++ static
-    // destructors of LibTorch and the NVIDIA driver while
-    // other threads can still call into those libraries, which crashes with
-    // SIGSEGV.
-    // SAFETY: nothing after this point needs to run.
-    unsafe { libc::_exit(code) }
-}
-
-/// Loads the models, then translates pages until the server closes the
-/// socket.
-async fn run(arguments: &Arguments) -> Result<()> {
+/// Initializes the runtimes, then translates pages until the server closes the socket.
+pub(crate) async fn run(arguments: &Arguments) -> Result<()> {
     let (mut reader, mut writer) = wire::stdin_socket()
         .context("worker stdin is not a socket")?
         .into_split();
     let (pipeline_config, provider_config) = arguments.configs()?;
-    let probe = koharu_ml::device(false);
+    let device = koharu_ml::device(false);
     let mut features = vec![koharu_ml::Feature::TensorRt];
-    if probe.compute_capability() < 80 {
+    if device.compute_capability() < 80 {
         features.push(koharu_ml::Feature::Torch);
     }
-    if probe.compute_capability() < 75 {
+    if device.compute_capability() < 75 {
         features.push(koharu_ml::Feature::OnnxRuntime);
     }
     koharu_ml::init(&features)
         .await
         .context("cannot initialize model runtimes")?;
-    let device = koharu_ml::device(false);
     let worker = Worker {
         pipeline: Pipeline::from_config(pipeline_config, provider_config, device)?,
         renderer: Renderer::new()?,
@@ -87,23 +56,19 @@ async fn run(arguments: &Arguments) -> Result<()> {
     });
 
     // `Stop` arrives while a translation runs, so another task reads.
-    let current = Arc::new(Mutex::new(StopToken::default()));
     let (pages, mut queue) = mpsc::unbounded_channel();
-    tokio::spawn({
-        let current = current.clone();
-        async move {
-            while let Ok((request, body)) = wire::receive(&mut reader).await {
-                match request {
-                    Request::Translate(mut input) => {
-                        input.source = body;
-                        let stop = StopToken::default();
-                        *current.lock().unwrap() = stop.clone();
-                        if pages.send((input, stop)).is_err() {
-                            break;
-                        }
+    tokio::spawn(async move {
+        let mut current = StopToken::default();
+        while let Ok((request, body)) = wire::receive(&mut reader).await {
+            match request {
+                Request::Translate(mut input) => {
+                    input.source = body;
+                    current = StopToken::default();
+                    if pages.send((input, current.clone())).is_err() {
+                        break;
                     }
-                    Request::Stop => current.lock().unwrap().stop(),
                 }
+                Request::Stop => current.stop(),
             }
         }
     });
@@ -196,15 +161,13 @@ impl Worker {
                 },
             ),
         )?;
-        session.commit(edit.finish()?).await?;
-        let snapshot = session.snapshot();
+        let snapshot = session.commit(edit.finish()?).await?.snapshot;
         let progress = replies.clone();
         let report = self
             .pipeline
             .execute(
                 snapshot,
                 PipelineRequest {
-                    scope: Scope::Pages(vec![page]),
                     translation: Some(RequestTranslation {
                         target_language: language,
                         instructions,

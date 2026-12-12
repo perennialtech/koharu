@@ -3,15 +3,22 @@ use std::time::{Duration, Instant};
 use koharu_scene::{EntityId, Patch};
 
 use crate::{
-    ErrorKind, PipelineConfig, PipelineError, Progress, ProgressSink, Stage, StopToken,
+    ErrorKind, PipelineConfig, PipelineError, Progress, Request, Stage,
     accelerator::AcceleratorGate,
-    progress,
     stages::{StageInput, Stages},
 };
 
 pub(crate) struct StageRunner {
     stages: Stages,
     accelerator: AcceleratorGate,
+}
+
+pub(crate) struct StageCompletion {
+    pub page: EntityId,
+    pub stage: Stage,
+    pub model: &'static str,
+    pub elapsed: Duration,
+    pub patch: Result<Option<Patch>, PipelineError>,
 }
 
 impl StageRunner {
@@ -27,17 +34,75 @@ impl StageRunner {
     }
 
     #[tracing::instrument(skip_all)]
-    pub(crate) async fn run(&self, job: StageJob) -> StageCompletion {
+    pub(crate) async fn run(
+        &self,
+        stage: Stage,
+        input: StageInput,
+        request: &Request,
+    ) -> StageCompletion {
         let started = Instant::now();
-        let page = job.input.page();
-        let model = self.stages.model(job.stage).to_owned();
-        let run = self.run_with_recovery(&job, &model);
+        let page = input.page;
+        let processor = self.stages.processor(stage);
+        let model = processor.model();
+        let stop = &request.stop;
+        let fail = |kind, error: anyhow::Error| {
+            processor.unload();
+            let message = match kind {
+                ErrorKind::ModelLoad => format!("failed to load {model}"),
+                _ => format!("{model} failed"),
+            };
+            PipelineError::new(kind, Some(stage), error.context(message))
+        };
+
+        let run = async {
+            if stop.stopped()
+                || processor
+                    .skip(&input)
+                    .map_err(|e| fail(ErrorKind::Processing, e))?
+            {
+                return Ok(None);
+            }
+
+            let mut permit = self.accelerator.acquire().await;
+            let mut retried = false;
+            while !stop.stopped() {
+                request.emit(Progress::Loading {
+                    page,
+                    stage,
+                    model: model.into(),
+                });
+                let (kind, error) = match processor.load().await {
+                    Err(error) => (ErrorKind::ModelLoad, error),
+                    Ok(()) if stop.stopped() => break,
+                    Ok(()) => {
+                        request.emit(Progress::Running {
+                            page,
+                            stage,
+                            model: model.into(),
+                        });
+                        match processor.process(&input).await {
+                            Ok(patch) => return Ok((!patch.is_empty()).then_some(patch)),
+                            Err(error) => (ErrorKind::Processing, error),
+                        }
+                    }
+                };
+                if retried || stop.stopped() || !is_out_of_memory(&error) {
+                    return Err(fail(kind, error));
+                }
+                drop(permit);
+                tracing::warn!(%stage, %page, %error, "retrying stage after memory pressure");
+                permit = self.accelerator.recover(stage, &self.stages).await;
+                retried = true;
+            }
+            Ok(None)
+        };
+
         // Hosted requests can be dropped. Native stages must keep their permit
         // until blocking inference returns.
-        let outcome = if job.stage == Stage::Translation {
+        let patch = if stage == Stage::Translation {
             tokio::select! {
                 biased;
-                () = job.stop.cancelled() => Ok(StageOutcome::Stopped),
+                () = stop.cancelled() => Ok(None),
                 outcome = run => outcome,
             }
         } else {
@@ -45,128 +110,21 @@ impl StageRunner {
         };
         StageCompletion {
             page,
-            stage: job.stage,
+            stage,
             model,
             elapsed: started.elapsed(),
-            outcome,
+            patch,
         }
-    }
-
-    async fn run_with_recovery(
-        &self,
-        job: &StageJob,
-        model: &str,
-    ) -> std::result::Result<StageOutcome, PipelineError> {
-        if job.stop.stopped() {
-            return Ok(StageOutcome::Stopped);
-        }
-        let skip = self.stages.skip(job.stage, &job.input).map_err(|error| {
-            self.stage_error(
-                job.stage,
-                model,
-                AttemptFailure {
-                    kind: ErrorKind::Processing,
-                    error,
-                },
-            )
-        })?;
-        if skip {
-            return Ok(StageOutcome::Skipped);
-        }
-        let permit = self.accelerator.acquire().await;
-        if job.stop.stopped() {
-            return Ok(StageOutcome::Stopped);
-        }
-        let first = self.load_and_process(job, model).await;
-        let failure = match first {
-            Ok(outcome) => return Ok(outcome),
-            Err(failure) if is_out_of_memory(&failure.error) && !job.stop.stopped() => failure,
-            Err(failure) => return Err(self.stage_error(job.stage, model, failure)),
-        };
-
-        drop(permit);
-        tracing::warn!(stage = %job.stage, page = %job.input.page(), error = %failure.error, "retrying stage after memory pressure");
-        let _permit = self.accelerator.recover(job.stage, &self.stages).await;
-        if job.stop.stopped() {
-            return Ok(StageOutcome::Stopped);
-        }
-        match self.load_and_process(job, model).await {
-            Ok(outcome) => Ok(outcome),
-            Err(failure) => Err(self.stage_error(job.stage, model, failure)),
-        }
-    }
-
-    async fn load_and_process(
-        &self,
-        job: &StageJob,
-        model: &str,
-    ) -> std::result::Result<StageOutcome, AttemptFailure> {
-        progress::emit(
-            job.progress.as_ref(),
-            Progress::Loading {
-                page: job.input.page(),
-                stage: job.stage,
-                model: model.to_owned(),
-            },
-        );
-        self.stages
-            .load(job.stage)
-            .await
-            .map_err(|error| AttemptFailure {
-                kind: ErrorKind::ModelLoad,
-                error,
-            })?;
-        if job.stop.stopped() {
-            return Ok(StageOutcome::Stopped);
-        }
-        progress::emit(
-            job.progress.as_ref(),
-            Progress::Running {
-                page: job.input.page(),
-                stage: job.stage,
-                model: model.to_owned(),
-            },
-        );
-        self.stages
-            .process(job.stage, job.input.clone())
-            .await
-            .map(|patch| {
-                if patch.is_empty() {
-                    StageOutcome::Skipped
-                } else {
-                    StageOutcome::Patch(patch)
-                }
-            })
-            .map_err(|error| AttemptFailure {
-                kind: ErrorKind::Processing,
-                error,
-            })
     }
 
     pub(crate) fn unload_all(&self) -> bool {
         let mut unloaded = false;
         for stage in Stage::ALL {
-            if self.stages.unload(stage) {
-                unloaded = true;
-            }
+            unloaded |= self.stages.processor(stage).unload();
         }
         self.accelerator.release_scratch();
         unloaded
     }
-
-    fn stage_error(&self, stage: Stage, model: &str, failure: AttemptFailure) -> PipelineError {
-        self.stages.unload(stage);
-        let message = match failure.kind {
-            ErrorKind::ModelLoad => format!("failed to load {model}"),
-            _ => format!("{model} failed"),
-        };
-        PipelineError::new(failure.kind, Some(stage), failure.error.context(message))
-    }
-}
-
-struct AttemptFailure {
-    kind: ErrorKind,
-    error: anyhow::Error,
 }
 
 fn is_out_of_memory(error: &anyhow::Error) -> bool {
@@ -181,43 +139,6 @@ fn is_out_of_memory(error: &anyhow::Error) -> bool {
             // reports only this.
             || message.contains("failed to allocate memory for requested buffer")
     })
-}
-
-pub(crate) struct StageJob {
-    stage: Stage,
-    input: StageInput,
-    stop: StopToken,
-    progress: Option<ProgressSink>,
-}
-
-impl StageJob {
-    pub(crate) fn new(
-        stage: Stage,
-        input: StageInput,
-        stop: StopToken,
-        progress: Option<ProgressSink>,
-    ) -> Self {
-        Self {
-            stage,
-            input,
-            stop,
-            progress,
-        }
-    }
-}
-
-pub(crate) enum StageOutcome {
-    Patch(Patch),
-    Skipped,
-    Stopped,
-}
-
-pub(crate) struct StageCompletion {
-    pub(crate) page: EntityId,
-    pub(crate) stage: Stage,
-    pub(crate) model: String,
-    pub(crate) elapsed: Duration,
-    pub(crate) outcome: std::result::Result<StageOutcome, PipelineError>,
 }
 
 #[cfg(test)]

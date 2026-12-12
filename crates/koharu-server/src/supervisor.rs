@@ -19,7 +19,7 @@ use tokio::{
 };
 
 use crate::{
-    jobs::{Failure, Job, Status},
+    jobs::{Failure, Job},
     wire::{self, Reply, Request},
 };
 
@@ -133,7 +133,8 @@ impl Worker {
     /// Relays the running job's progress, cancellation and result. Returns
     /// false if the worker died or shutdown began first.
     async fn finish(&mut self, job: &Job, shutdown: &mut watch::Receiver<bool>) -> bool {
-        let mut state = job.subscribe();
+        let cancelled = job.cancelled();
+        tokio::pin!(cancelled);
         let mut stopping = false;
         loop {
             tokio::select! {
@@ -155,12 +156,10 @@ impl Worker {
                     }
                     Some((Reply::Ready, _)) | None => return false,
                 },
-                _ = state.changed(), if !stopping => {
-                    if job.status() == Status::Cancelling {
-                        stopping = true;
-                        if wire::send(&mut self.writer, &Request::Stop, &[]).await.is_err() {
-                            return false;
-                        }
+                () = &mut cancelled, if !stopping => {
+                    stopping = true;
+                    if wire::send(&mut self.writer, &Request::Stop, &[]).await.is_err() {
+                        return false;
                     }
                 }
             }
@@ -175,7 +174,7 @@ mod tests {
     use koharu_translator::Language;
 
     use super::*;
-    use crate::jobs::{Input, Jobs};
+    use crate::jobs::{Input, Jobs, Status};
 
     const FAKE_WORKER: &str = "KOHARU_FAKE_WORKER";
 
@@ -246,11 +245,11 @@ mod tests {
         let next = jobs.submit(page(None)).unwrap().id;
 
         assert_eq!(
-            wait_until_finished(&jobs, crashed).await.status(),
+            wait_until_finished(&jobs, crashed).await.snapshot().status,
             Status::Failed
         );
         let next = wait_until_finished(&jobs, next).await;
-        assert_eq!(next.status(), Status::Completed);
+        assert_eq!(next.snapshot().status, Status::Completed);
         assert_eq!(next.result().unwrap(), "png");
 
         jobs.shutdown();
