@@ -4,6 +4,8 @@
 //! https://github.com/Sanster/IOPaint/blob/61a759fb3f332bacdce8b2813f4837495c9b86e0/iopaint/model/base.py#L57-L192
 //! https://github.com/Sanster/IOPaint/blob/61a759fb3f332bacdce8b2813f4837495c9b86e0/iopaint/helper.py#L187-L267
 
+use std::borrow::Cow;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use fast_image_resize::{
     FilterType, ResizeAlg, ResizeOptions,
@@ -25,11 +27,6 @@ use super::{
 const HALO_RING_RADIUS: u8 = 6;
 const SIGNED_DIST_MAX: f32 = 64.0;
 
-#[derive(Debug)]
-pub(super) struct InpaintModel {
-    device: Device,
-}
-
 /// IOPaint's HD strategies around `forward`, which inpaints one crop.
 pub(super) fn inpaint(
     image: &DynamicImage,
@@ -37,7 +34,9 @@ pub(super) fn inpaint(
     config: &InpaintRequest,
     mut forward: impl FnMut(&RgbImage, &GrayImage) -> Result<RgbImage>,
 ) -> Result<RgbImage> {
-    let image = image.to_rgb8();
+    let image = image
+        .as_rgb8()
+        .map_or_else(|| Cow::Owned(image.to_rgb8()), Cow::Borrowed);
     ensure!(
         image.dimensions() == mask.dimensions(),
         "image and mask dimensions differ: image={:?}, mask={:?}",
@@ -63,16 +62,21 @@ pub(super) fn inpaint(
                     config.hd_strategy_crop_margin,
                 );
                 let [left, top, right, bottom] = crop_box;
-                let crop_image =
-                    image::imageops::crop_imm(&image, left, top, right - left, bottom - top)
-                        .to_image();
+                let crop_image = image::imageops::crop_imm(
+                    image.as_ref(),
+                    left,
+                    top,
+                    right - left,
+                    bottom - top,
+                )
+                .to_image();
                 let crop_mask =
                     image::imageops::crop_imm(mask, left, top, right - left, bottom - top)
                         .to_image();
                 crop_results.push((forward(&crop_image, &crop_mask)?, crop_box));
             }
 
-            let mut result = image;
+            let mut result = image.into_owned();
             for (crop_result, [left, top, _, _]) in crop_results {
                 image::imageops::replace(&mut result, &crop_result, left.into(), top.into());
             }
@@ -111,59 +115,53 @@ pub(super) fn inpaint(
     }
 }
 
-impl InpaintModel {
-    pub(super) fn new(device: Device) -> Self {
-        Self { device }
-    }
-
-    pub(super) fn pad_forward(
-        &self,
-        model: &Model,
-        image: &RgbImage,
-        mask: &GrayImage,
-    ) -> Result<RgbImage> {
-        let width = image.width();
-        let height = image.height();
-        let pad_width = ceil_modulo(width, 8);
-        let pad_height = ceil_modulo(height, 8);
-        let image_tensor = Tensor::from_slice(image.as_raw())
-            .view([i64::from(height), i64::from(width), 3])
-            .to_device(self.device)
-            .permute([2, 0, 1])
-            .unsqueeze(0)
-            .contiguous();
-        let mask_pixels = mask.as_raw();
-        let mut padded_mask = vec![0f32; pad_width as usize * pad_height as usize];
-        for y in 0..pad_height as usize {
-            let src_row = symmetric_index(y as u32, height) as usize * width as usize;
-            let dst_row = y * pad_width as usize;
-            for x in 0..pad_width as usize {
-                let src_x = symmetric_index(x as u32, width) as usize;
-                padded_mask[dst_row + x] = if mask_pixels[src_row + src_x] > 0 {
-                    1.0
-                } else {
-                    0.0
-                };
-            }
+pub(super) fn pad_forward(
+    model: &Model,
+    device: Device,
+    image: &RgbImage,
+    mask: &GrayImage,
+) -> Result<RgbImage> {
+    let width = image.width();
+    let height = image.height();
+    let pad_width = ceil_modulo(width, 8);
+    let pad_height = ceil_modulo(height, 8);
+    let image_tensor = Tensor::from_slice(image.as_raw())
+        .view([i64::from(height), i64::from(width), 3])
+        .to_device(device)
+        .permute([2, 0, 1])
+        .unsqueeze(0)
+        .contiguous();
+    let mask_pixels = mask.as_raw();
+    let mut padded_mask = vec![0f32; pad_width as usize * pad_height as usize];
+    for y in 0..pad_height as usize {
+        let src_row = symmetric_index(y as u32, height) as usize * width as usize;
+        let dst_row = y * pad_width as usize;
+        for x in 0..pad_width as usize {
+            let src_x = symmetric_index(x as u32, width) as usize;
+            padded_mask[dst_row + x] = if mask_pixels[src_row + src_x] > 0 {
+                1.0
+            } else {
+                0.0
+            };
         }
-        let sdist = signed_distance(&padded_mask, pad_width as usize, pad_height as usize);
-        let model_image = pad_img_to_modulo(image_tensor.to_kind(Kind::Float) / 255.0, 8);
-        let model_mask = Tensor::from_slice(&padded_mask)
-            .view([1, 1, i64::from(pad_height), i64::from(pad_width)])
-            .to_device(self.device);
-        let model_sdist = Tensor::from_slice(&sdist)
-            .view([1, 1, i64::from(pad_height), i64::from(pad_width)])
-            .to_device(self.device);
-        let output = (model
-            .forward(&model_image, &model_mask, &model_sdist)
-            .narrow(2, 0, i64::from(height))
-            .narrow(3, 0, i64::from(width))
-            .clamp(0.0, 1.0)
-            * 255.0)
-            .round()
-            .to_kind(Kind::Uint8);
-        post_process(&output, width, height)
     }
+    let sdist = signed_distance(&padded_mask, pad_width as usize, pad_height as usize);
+    let model_image = pad_img_to_modulo(image_tensor.to_kind(Kind::Float) / 255.0, 8);
+    let model_mask = Tensor::from_slice(&padded_mask)
+        .view([1, 1, i64::from(pad_height), i64::from(pad_width)])
+        .to_device(device);
+    let model_sdist = Tensor::from_slice(&sdist)
+        .view([1, 1, i64::from(pad_height), i64::from(pad_width)])
+        .to_device(device);
+    let output = (model
+        .forward(&model_image, &model_mask, &model_sdist)
+        .narrow(2, 0, i64::from(height))
+        .narrow(3, 0, i64::from(width))
+        .clamp(0.0, 1.0)
+        * 255.0)
+        .round()
+        .to_kind(Kind::Uint8);
+    post_process(&output, width, height)
 }
 
 /// Exact normalized 2D Euclidean signed distance matching

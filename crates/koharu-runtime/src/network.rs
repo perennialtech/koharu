@@ -35,7 +35,12 @@ pub(crate) fn config() -> Result<Config> {
     Ok(*HTTP_CONFIG.get_or_init(|| config))
 }
 
-pub(crate) fn http() -> Result<Client> {
+/// Builds the shared client used by remote APIs and long-running model requests.
+///
+/// Connection setup follows the shared HTTP policy. Response reads have no
+/// implicit timeout or retry, so callers retain cancellation ownership and
+/// non-idempotent generation requests are never replayed automatically.
+pub fn http() -> Result<Client> {
     if let Some(client) = HTTP_CLIENT.get() {
         return Ok(client.clone());
     }

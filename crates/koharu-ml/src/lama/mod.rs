@@ -11,7 +11,7 @@ use image::{DynamicImage, GrayImage, RgbImage};
 use crate::backend::torch_device;
 
 pub use self::config::{HDStrategy, InpaintRequest};
-use self::{config::FFCResNetGeneratorConfig, model::Model, processor::InpaintModel};
+use self::{config::FFCResNetGeneratorConfig, model::Model};
 
 crate::model_repository!("8q0sb/koharu-lab" @ "4d2d827c179118892f12b90e221f7e6e4d0f3619" {
     WEIGHTS = "manga-inpaint/runs/v12_tpu_v11bb_s4khalo/best_val_ema.safetensors"
@@ -26,7 +26,7 @@ pub struct LaMa {
 enum Network {
     Torch {
         model: Box<Model>,
-        processor: InpaintModel,
+        device: koharu_torch::Device,
     },
     TensorRt(Box<tensorrt::Network>),
 }
@@ -41,19 +41,20 @@ impl LaMa {
                 network: Network::TensorRt(Box::new(network)),
             });
         }
-        let device = torch_device(&device);
+        let (device, kind) = torch_device(device);
         let weights_path = WEIGHTS
             .resolve()
             .await
             .context("failed to resolve LaMa-Halo weights")?;
-        let mut model = Model::new(&FFCResNetGeneratorConfig::default(), device);
+        let _guard = koharu_torch::no_grad_guard();
+        let mut model = Model::new(&FFCResNetGeneratorConfig::default(), device, kind);
         model
             .load(&weights_path)
             .context("failed to load LaMa-Halo safetensors")?;
         Ok(Self {
             network: Network::Torch {
                 model: Box::new(model),
-                processor: InpaintModel::new(device),
+                device,
             },
         })
     }
@@ -75,9 +76,9 @@ impl LaMa {
         config: &InpaintRequest,
     ) -> Result<RgbImage> {
         match &self.network {
-            Network::Torch { model, processor } => koharu_torch::no_grad(|| {
+            Network::Torch { model, device } => koharu_torch::no_grad(|| {
                 processor::inpaint(image, mask, config, |image, mask| {
-                    processor.pad_forward(model, image, mask)
+                    processor::pad_forward(model, *device, image, mask)
                 })
             }),
             Network::TensorRt(network) => processor::inpaint(image, mask, config, |image, mask| {

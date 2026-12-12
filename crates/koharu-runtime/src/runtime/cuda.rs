@@ -5,7 +5,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use strum::EnumProperty;
 use walkdir::WalkDir;
 
 use crate::{
@@ -14,117 +13,98 @@ use crate::{
     source::{SHARED_LIBRARIES, Wheel, install_archive},
 };
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, strum::Display, strum::EnumProperty)]
-pub(crate) enum Cuda {
-    #[strum(
-        serialize = "runtime-13",
-        props(
-            project = "nvidia-cuda-runtime",
-            version = "13.3.29",
-            platform = "manylinux2014_x86_64.manylinux_2_17_x86_64",
-            libraries = "libcudart.so.13"
-        )
-    )]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Cuda {
     Runtime13,
-    #[strum(
-        serialize = "cublas-13",
-        props(
-            project = "nvidia-cublas",
-            version = "13.6.0.2",
-            platform = "manylinux_2_27_x86_64",
-            libraries = "libcublasLt.so.13,libcublas.so.13"
-        )
-    )]
     Blas13,
-    #[strum(
-        serialize = "cufft-12",
-        props(
-            project = "nvidia-cufft",
-            version = "12.3.0.29",
-            platform = "manylinux2014_x86_64.manylinux_2_17_x86_64",
-            libraries = "libcufft.so.12"
-        )
-    )]
     Fft12,
-    #[strum(
-        serialize = "curand-10",
-        props(
-            project = "nvidia-curand",
-            version = "10.4.3.29",
-            platform = "manylinux_2_27_x86_64",
-            libraries = "libcurand.so.10"
-        )
-    )]
     Rand10,
-    #[strum(
-        serialize = "cudnn-9.25",
-        props(
-            project = "nvidia-cudnn-cu13",
-            version = "9.25.1.1",
-            platform = "manylinux_2_27_x86_64",
-            libraries = "libcudnn.so.9,libcudnn_adv.so.9,libcudnn_cnn.so.9,libcudnn_engines_precompiled.so.9,libcudnn_engines_runtime_compiled.so.9,libcudnn_engines_tensor_ir.so.9,libcudnn_ext.so.9,libcudnn_graph.so.9,libcudnn_heuristic.so.9,libcudnn_ops.so.9"
-        )
-    )]
     Dnn925,
-    #[strum(
-        serialize = "nvrtc-13",
-        props(
-            project = "nvidia-cuda-nvrtc",
-            version = "13.3.33",
-            platform = "manylinux2010_x86_64.manylinux_2_12_x86_64",
-            libraries = "libnvrtc-builtins.so.13.3,libnvrtc.so.13"
-        )
-    )]
     Rtc13,
-    #[strum(
-        serialize = "nvjitlink-13",
-        props(
-            project = "nvidia-nvjitlink",
-            version = "13.3.33",
-            platform = "manylinux2010_x86_64.manylinux_2_12_x86_64",
-            libraries = "libnvJitLink.so.13"
-        )
-    )]
     JitLink13,
-    #[strum(
-        serialize = "cusparse-12",
-        props(
-            project = "nvidia-cusparse",
-            version = "12.8.2.51",
-            platform = "manylinux2014_x86_64.manylinux_2_17_x86_64",
-            libraries = "libcusparse.so.12"
-        )
-    )]
     Sparse12,
-    #[strum(
-        serialize = "cusolver-12",
-        props(
-            project = "nvidia-cusolver",
-            version = "12.2.6.9",
-            platform = "manylinux_2_27_x86_64",
-            libraries = "libcusolver.so.12,libcusolverMg.so.12"
-        )
-    )]
     Solver12,
 }
 
 impl Cuda {
-    fn wheel(self) -> Wheel {
-        Wheel {
-            project: self.get_str("project").expect("CUDA wheel has a project"),
-            version: self.get_str("version").expect("CUDA wheel has a version"),
-            platform: self.get_str("platform").expect("CUDA wheel has a platform"),
-        }
-    }
-
-    fn libraries(self) -> impl Iterator<Item = &'static str> {
-        self.get_str("libraries")
-            .expect("CUDA package has libraries")
-            .split(',')
+    fn package(self) -> (Wheel, &'static [&'static str]) {
+        const LINUX_217: &str = "manylinux2014_x86_64.manylinux_2_17_x86_64";
+        const LINUX_212: &str = "manylinux2010_x86_64.manylinux_2_12_x86_64";
+        const LINUX_227: &str = "manylinux_2_27_x86_64";
+        let (project, version, platform, libraries): (_, _, _, &[&str]) = match self {
+            Self::Runtime13 => (
+                "nvidia-cuda-runtime",
+                "13.3.29",
+                LINUX_217,
+                &["libcudart.so.13"],
+            ),
+            Self::Blas13 => (
+                "nvidia-cublas",
+                "13.6.0.2",
+                LINUX_227,
+                &["libcublasLt.so.13", "libcublas.so.13"],
+            ),
+            Self::Fft12 => ("nvidia-cufft", "12.3.0.29", LINUX_217, &["libcufft.so.12"]),
+            Self::Rand10 => (
+                "nvidia-curand",
+                "10.4.3.29",
+                LINUX_227,
+                &["libcurand.so.10"],
+            ),
+            Self::Dnn925 => (
+                "nvidia-cudnn-cu13",
+                "9.25.1.1",
+                LINUX_227,
+                &[
+                    "libcudnn.so.9",
+                    "libcudnn_adv.so.9",
+                    "libcudnn_cnn.so.9",
+                    "libcudnn_engines_precompiled.so.9",
+                    "libcudnn_engines_runtime_compiled.so.9",
+                    "libcudnn_engines_tensor_ir.so.9",
+                    "libcudnn_ext.so.9",
+                    "libcudnn_graph.so.9",
+                    "libcudnn_heuristic.so.9",
+                    "libcudnn_ops.so.9",
+                ],
+            ),
+            Self::Rtc13 => (
+                "nvidia-cuda-nvrtc",
+                "13.3.33",
+                LINUX_212,
+                &["libnvrtc-builtins.so.13.3", "libnvrtc.so.13"],
+            ),
+            Self::JitLink13 => (
+                "nvidia-nvjitlink",
+                "13.3.33",
+                LINUX_212,
+                &["libnvJitLink.so.13"],
+            ),
+            Self::Sparse12 => (
+                "nvidia-cusparse",
+                "12.8.2.51",
+                LINUX_217,
+                &["libcusparse.so.12"],
+            ),
+            Self::Solver12 => (
+                "nvidia-cusolver",
+                "12.2.6.9",
+                LINUX_227,
+                &["libcusolver.so.12", "libcusolverMg.so.12"],
+            ),
+        };
+        (
+            Wheel {
+                project,
+                version,
+                platform,
+            },
+            libraries,
+        )
     }
 
     fn library_paths(self, root: &Path) -> Result<Vec<PathBuf>> {
-        let names = self.libraries().collect::<Vec<_>>();
+        let (_, names) = self.package();
         let mut paths = vec![None; names.len()];
         for entry in WalkDir::new(root) {
             let entry = entry?;
@@ -139,14 +119,14 @@ impl Cuda {
             }
         }
         names
-            .into_iter()
+            .iter()
             .zip(paths)
             .map(|(name, path)| path.with_context(|| format!("missing CUDA library {name}")))
             .collect()
     }
 
     async fn install(self) -> Result<PathBuf> {
-        let wheel = self.wheel();
+        let (wheel, _) = self.package();
         let target = Store::root().join("cuda").join(wheel.directory());
         Store::directory(
             target,
@@ -201,7 +181,7 @@ mod tests {
     #[test]
     fn pins_the_linux_wheel_url() {
         assert_eq!(
-            Cuda::Rtc13.wheel().url(),
+            Cuda::Rtc13.package().0.url(),
             "https://files.pythonhosted.org/packages/py3/n/nvidia-cuda-nvrtc/nvidia_cuda_nvrtc-13.3.33-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl"
         );
     }

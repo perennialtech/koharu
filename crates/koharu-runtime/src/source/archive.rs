@@ -14,18 +14,19 @@ use crate::download;
 pub(crate) const SHARED_LIBRARIES: [&str; 2] = ["**/*.so", "**/*.so.*"];
 
 /// Downloads and unpacks on the store volume before the directory is published.
-pub(crate) async fn install_archive<const N: usize>(
+pub(crate) async fn install_archive(
     url: &str,
     stage: Arc<tempfile::TempDir>,
-    patterns: [impl AsRef<str> + Send + 'static; N],
+    patterns: impl IntoIterator<Item = impl Into<String>>,
 ) -> Result<()> {
     let (_, name) = url
         .rsplit_once('/')
         .context("archive URL has no filename")?;
     let archive = stage.path().join(name);
     download::fetch(url, &archive).await?;
+    let patterns: Vec<String> = patterns.into_iter().map(Into::into).collect();
     tokio::task::spawn_blocking(move || {
-        let patterns = patterns.each_ref().map(AsRef::as_ref);
+        let patterns = patterns.iter().map(String::as_str).collect::<Vec<_>>();
         extract(&archive, stage.path(), &patterns)?;
         std::fs::remove_file(&archive)
             .with_context(|| format!("failed to remove {}", archive.display()))
