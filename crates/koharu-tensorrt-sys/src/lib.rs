@@ -15,26 +15,10 @@ use std::{
 
 use libloading::Library;
 
-#[repr(C)]
-pub struct ktrt_blob {
-    _private: [u8; 0],
-}
+include!(concat!(env!("OUT_DIR"), "/shim.rs"));
 
-#[repr(C)]
-pub struct ktrt_runtime {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub struct ktrt_engine {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-pub struct ktrt_context {
-    _private: [u8; 0],
-}
-
+// The loader guarantees non-null factory pointers. Bindgen would make
+// every function pointer optional, including the logger accepted by load().
 pub type ktrt_log_fn = unsafe extern "C" fn(severity: i32, message: *const c_char);
 
 #[repr(C)]
@@ -44,85 +28,6 @@ pub struct ktrt_entry_points {
     pub create_onnx_parser: unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void,
     pub get_infer_lib_version: unsafe extern "C" fn() -> i32,
     pub log: Option<ktrt_log_fn>,
-}
-
-/// Mirrors `ktrt_shape_range`: the extents a dynamic input may take.
-#[repr(C)]
-pub struct ktrt_shape_range {
-    pub name: *const c_char,
-    pub rank: i32,
-    pub min: *const i64,
-    pub opt: *const i64,
-    pub max: *const i64,
-}
-
-unsafe extern "C" {
-    pub fn ktrt_init(entry_points: *const ktrt_entry_points) -> i32;
-    pub fn ktrt_last_error() -> *const c_char;
-    pub fn ktrt_library_version() -> i32;
-
-    pub fn ktrt_blob_data(blob: *const ktrt_blob) -> *const c_void;
-    pub fn ktrt_blob_size(blob: *const ktrt_blob) -> usize;
-    pub fn ktrt_blob_free(blob: *mut ktrt_blob);
-
-    pub fn ktrt_build_onnx(
-        path: *const c_char,
-        ranges: *const ktrt_shape_range,
-        range_count: i32,
-    ) -> *mut ktrt_blob;
-
-    pub fn ktrt_runtime_create() -> *mut ktrt_runtime;
-    pub fn ktrt_runtime_free(runtime: *mut ktrt_runtime);
-
-    pub fn ktrt_engine_deserialize(
-        runtime: *mut ktrt_runtime,
-        data: *const c_void,
-        size: usize,
-    ) -> *mut ktrt_engine;
-    pub fn ktrt_engine_free(engine: *mut ktrt_engine);
-    pub fn ktrt_engine_io_count(engine: *const ktrt_engine) -> i32;
-    pub fn ktrt_engine_io_name(engine: *const ktrt_engine, index: i32) -> *const c_char;
-    pub fn ktrt_engine_io_is_input(engine: *const ktrt_engine, name: *const c_char) -> i32;
-    pub fn ktrt_engine_io_dtype(engine: *const ktrt_engine, name: *const c_char) -> i32;
-    pub fn ktrt_engine_io_shape(
-        engine: *const ktrt_engine,
-        name: *const c_char,
-        dims: *mut i64,
-        capacity: i32,
-    ) -> i32;
-    pub fn ktrt_engine_device_memory(engine: *const ktrt_engine) -> i64;
-
-    pub fn ktrt_context_create(
-        engine: *mut ktrt_engine,
-        cache: *const c_void,
-        cache_size: usize,
-        cuda_graph: i32,
-    ) -> *mut ktrt_context;
-    pub fn ktrt_context_free(context: *mut ktrt_context);
-    pub fn ktrt_context_set_device_memory(
-        context: *mut ktrt_context,
-        memory: *mut c_void,
-        size: i64,
-    );
-    pub fn ktrt_context_runtime_cache(context: *const ktrt_context) -> *mut ktrt_blob;
-    pub fn ktrt_context_set_input_shape(
-        context: *mut ktrt_context,
-        name: *const c_char,
-        dims: *const i64,
-        rank: i32,
-    ) -> i32;
-    pub fn ktrt_context_io_shape(
-        context: *const ktrt_context,
-        name: *const c_char,
-        dims: *mut i64,
-        capacity: i32,
-    ) -> i32;
-    pub fn ktrt_context_set_tensor_address(
-        context: *mut ktrt_context,
-        name: *const c_char,
-        address: *mut c_void,
-    ) -> i32;
-    pub fn ktrt_context_enqueue(context: *mut ktrt_context, stream: *mut c_void) -> i32;
 }
 
 /// The message the shim left for the latest failed call on this thread.

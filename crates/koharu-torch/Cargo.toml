@@ -21,3 +21,7 @@ ndarray = { workspace = true }
 safetensors = { workspace = true }
 thiserror = { workspace = true }
 zip = { workspace = true }
+
+[build-dependencies]
+quote = { workspace = true }
+syn = { workspace = true }

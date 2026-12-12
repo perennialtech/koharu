@@ -5,6 +5,17 @@ fn main() {
     for path in ["build.rs", "shim", "include"] {
         println!("cargo:rerun-if-changed={path}");
     }
+    let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    bindgen::Builder::default()
+        .header("shim/koharu_tensorrt.h")
+        .allowlist_function("ktrt_.*")
+        .blocklist_type("ktrt_entry_points|ktrt_log_fn")
+        .layout_tests(false)
+        .generate()
+        .expect("generate TensorRT shim bindings")
+        .write_to_file(output.join("shim.rs"))
+        .expect("write TensorRT shim bindings");
+
     cc::Build::new()
         .cpp(true)
         .std("c++17")

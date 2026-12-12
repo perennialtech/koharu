@@ -12,5 +12,4 @@ pub(crate) mod layout;
 pub(crate) mod scalar;
 pub(crate) mod stream;
 pub(crate) mod tensor;
-pub(crate) mod tensor_fallible_generated;
-pub(crate) mod tensor_generated;
+mod tensor_ops;

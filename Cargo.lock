@@ -2717,6 +2717,7 @@ dependencies = [
 name = "koharu-tensorrt-sys"
 version = "0.83.5"
 dependencies = [
+ "bindgen",
  "cc",
  "libc",
  "libloading 0.9.0",
@@ -2731,7 +2732,9 @@ dependencies = [
  "lazy_static",
  "libc",
  "ndarray",
+ "quote",
  "safetensors",
+ "syn 3.0.9",
  "thiserror",
  "zip",
 ]

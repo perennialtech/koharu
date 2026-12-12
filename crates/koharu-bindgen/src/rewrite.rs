@@ -4,53 +4,30 @@ use anyhow::{Context, Result, bail};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
-    Abi, Attribute, Expr, ExprLit, FnArg, ForeignItem, GenericArgument, Item, Lit, LitStr, Meta,
-    Pat, PathArguments, Signature, Type, Visibility,
+    Abi, Attribute, Expr, ExprLit, FnArg, ForeignItem, ForeignItemFn, GenericArgument, Item, Lit,
+    LitStr, Meta, Pat, PathArguments, Signature, Type,
 };
-
-struct Function {
-    attrs: Vec<Attribute>,
-    vis: Visibility,
-    sig: Signature,
-    abi: Abi,
-}
 
 pub fn rewrite_bindings(source: &str, library_name: &str) -> Result<String> {
     let file = syn::parse_file(source).context("failed to parse bindgen Rust output")?;
     let mut items = Vec::new();
-    let mut functions = Vec::new();
-
+    let mut adapters = Vec::new();
     for item in file.items {
-        match item {
-            Item::ForeignMod(foreign_mod) => {
-                let abi = foreign_mod.abi.clone();
-
-                for foreign_item in foreign_mod.items {
-                    match foreign_item {
-                        ForeignItem::Fn(func) if func.sig.variadic.is_none() => {
-                            functions.push(Function {
-                                attrs: func.attrs,
-                                vis: func.vis,
-                                sig: func.sig,
-                                abi: abi.clone(),
-                            });
-                        }
-                        ForeignItem::Fn(_) => {}
-                        _ => {}
-                    }
+        if let Item::ForeignMod(module) = item {
+            for item in module.items {
+                if let ForeignItem::Fn(function) = item
+                    && function.sig.variadic.is_none()
+                {
+                    adapters.push(adapter_tokens(&function, &module.abi)?);
                 }
             }
-            other => items.push(other),
+        } else {
+            items.push(item);
         }
     }
 
     let file_attrs = file.attrs;
     let helper = loader_tokens(library_name);
-    let adapters = functions
-        .iter()
-        .map(adapter_tokens)
-        .collect::<Result<Vec<_>>>()?;
-
     let tokens = quote! {
         #(#file_attrs)*
 
@@ -171,7 +148,7 @@ fn loader_tokens(library_name: &str) -> TokenStream {
     }
 }
 
-fn adapter_tokens(function: &Function) -> Result<TokenStream> {
+fn adapter_tokens(function: &ForeignItemFn, abi: &Abi) -> Result<TokenStream> {
     if !function.sig.generics.params.is_empty() {
         bail!(
             "cannot generate adapter for generic foreign function `{}`",
@@ -186,7 +163,6 @@ fn adapter_tokens(function: &Function) -> Result<TokenStream> {
         .collect::<Vec<_>>();
     let vis = &function.vis;
     let fn_name = &function.sig.ident;
-    let abi = &function.abi;
     let output = &function.sig.output;
     let symbol = LitStr::new(&symbol_name(function), Span::call_site());
     let signature = adapter_signature(&function.sig)?;
@@ -232,11 +208,8 @@ fn adapter_signature(sig: &Signature) -> Result<AdapterSignature> {
             Pat::Ident(ident) if ident.ident != "_" => ident.ident.clone(),
             _ => format_ident!("arg_{index}"),
         };
-        if !used_arg_names.insert(ident.to_string()) {
-            ident = format_ident!("arg_{index}");
-            while !used_arg_names.insert(ident.to_string()) {
-                ident = format_ident!("arg_{}", used_arg_names.len());
-            }
+        while !used_arg_names.insert(ident.to_string()) {
+            ident = format_ident!("{ident}_");
         }
 
         wrapper_inputs.push(quote! { #ident: #ty });
@@ -282,7 +255,7 @@ fn adapter_type(ty: &Type) -> Type {
     Type::FnPtr(function)
 }
 
-fn symbol_name(function: &Function) -> String {
+fn symbol_name(function: &ForeignItemFn) -> String {
     function
         .attrs
         .iter()
