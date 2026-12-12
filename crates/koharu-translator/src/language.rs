@@ -3,320 +3,71 @@ use strum::{Display, EnumIter, EnumProperty, EnumString, VariantArray};
 
 // Language catalog ported from:
 // https://github.com/koharu-rs/koharu/blob/f4ce03999ed1ae2faaec938dd52c2f41a87d03d9/crates/koharu-llm/src/language.rs
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Display,
-    EnumString,
-    EnumIter,
-    EnumProperty,
-    VariantArray,
-)]
-#[strum(ascii_case_insensitive)]
-pub enum Language {
-    #[strum(
-        to_string = "Simplified Chinese",
-        serialize = "zh-CN",
-        serialize = "zh",
-        serialize = "zh-Hans",
-        props(tag = "zh-CN")
-    )]
-    ChineseSimplified,
-    #[strum(
-        to_string = "English",
-        serialize = "en-US",
-        serialize = "en",
-        props(tag = "en-US")
-    )]
-    English,
-    #[strum(
-        to_string = "French",
-        serialize = "fr-FR",
-        serialize = "fr",
-        props(tag = "fr-FR")
-    )]
-    French,
-    #[strum(
-        to_string = "Portuguese",
-        serialize = "pt-PT",
-        serialize = "pt",
-        props(tag = "pt-PT")
-    )]
-    Portuguese,
-    #[strum(
-        to_string = "Brazilian Portuguese",
-        serialize = "pt-BR",
-        props(tag = "pt-BR")
-    )]
-    BrazilianPortuguese,
-    #[strum(
-        to_string = "Spanish",
-        serialize = "es-ES",
-        serialize = "es",
-        props(tag = "es-ES")
-    )]
-    Spanish,
-    #[strum(
-        to_string = "Japanese",
-        serialize = "ja-JP",
-        serialize = "ja",
-        props(tag = "ja-JP")
-    )]
-    Japanese,
-    #[strum(
-        to_string = "Turkish",
-        serialize = "tr-TR",
-        serialize = "tr",
-        props(tag = "tr-TR")
-    )]
-    Turkish,
-    #[strum(
-        to_string = "Russian",
-        serialize = "ru-RU",
-        serialize = "ru",
-        props(tag = "ru-RU")
-    )]
-    Russian,
-    #[strum(
-        to_string = "Arabic",
-        serialize = "ar-SA",
-        serialize = "ar",
-        props(tag = "ar-SA")
-    )]
-    Arabic,
-    #[strum(
-        to_string = "Korean",
-        serialize = "ko-KR",
-        serialize = "ko",
-        props(tag = "ko-KR")
-    )]
-    Korean,
-    #[strum(
-        to_string = "Thai",
-        serialize = "th-TH",
-        serialize = "th",
-        props(tag = "th-TH")
-    )]
-    Thai,
-    #[strum(
-        to_string = "Italian",
-        serialize = "it-IT",
-        serialize = "it",
-        props(tag = "it-IT")
-    )]
-    Italian,
-    #[strum(
-        to_string = "German",
-        serialize = "de-DE",
-        serialize = "de",
-        props(tag = "de-DE")
-    )]
-    German,
-    #[strum(
-        to_string = "Vietnamese",
-        serialize = "vi-VN",
-        serialize = "vi",
-        props(tag = "vi-VN")
-    )]
-    Vietnamese,
-    #[strum(
-        to_string = "Malay",
-        serialize = "ms-MY",
-        serialize = "ms",
-        props(tag = "ms-MY")
-    )]
-    Malay,
-    #[strum(
-        to_string = "Indonesian",
-        serialize = "id-ID",
-        serialize = "id",
-        props(tag = "id-ID")
-    )]
-    Indonesian,
-    #[strum(
-        to_string = "Filipino",
-        serialize = "fil-PH",
-        serialize = "fil",
-        serialize = "tl",
-        props(tag = "fil-PH")
-    )]
-    Filipino,
-    #[strum(
-        to_string = "Hindi",
-        serialize = "hi-IN",
-        serialize = "hi",
-        props(tag = "hi-IN")
-    )]
-    Hindi,
-    #[strum(
-        to_string = "Traditional Chinese",
-        serialize = "zh-TW",
-        serialize = "zh-Hant",
-        props(tag = "zh-TW")
-    )]
-    ChineseTraditional,
-    #[strum(
-        to_string = "Polish",
-        serialize = "pl-PL",
-        serialize = "pl",
-        props(tag = "pl-PL")
-    )]
-    Polish,
-    #[strum(
-        to_string = "Czech",
-        serialize = "cs-CZ",
-        serialize = "cs",
-        props(tag = "cs-CZ")
-    )]
-    Czech,
-    #[strum(
-        to_string = "Dutch",
-        serialize = "nl-NL",
-        serialize = "nl",
-        props(tag = "nl-NL")
-    )]
-    Dutch,
-    #[strum(
-        to_string = "Khmer",
-        serialize = "km-KH",
-        serialize = "km",
-        props(tag = "km-KH")
-    )]
-    Khmer,
-    #[strum(
-        to_string = "Burmese",
-        serialize = "my-MM",
-        serialize = "my",
-        props(tag = "my-MM")
-    )]
-    Burmese,
-    #[strum(
-        to_string = "Persian",
-        serialize = "fa-IR",
-        serialize = "fa",
-        props(tag = "fa-IR")
-    )]
-    Persian,
-    #[strum(
-        to_string = "Gujarati",
-        serialize = "gu-IN",
-        serialize = "gu",
-        props(tag = "gu-IN")
-    )]
-    Gujarati,
-    #[strum(
-        to_string = "Urdu",
-        serialize = "ur-PK",
-        serialize = "ur",
-        props(tag = "ur-PK")
-    )]
-    Urdu,
-    #[strum(
-        to_string = "Telugu",
-        serialize = "te-IN",
-        serialize = "te",
-        props(tag = "te-IN")
-    )]
-    Telugu,
-    #[strum(
-        to_string = "Marathi",
-        serialize = "mr-IN",
-        serialize = "mr",
-        props(tag = "mr-IN")
-    )]
-    Marathi,
-    #[strum(
-        to_string = "Hebrew",
-        serialize = "he-IL",
-        serialize = "he",
-        props(tag = "he-IL")
-    )]
-    Hebrew,
-    #[strum(
-        to_string = "Bengali",
-        serialize = "bn-BD",
-        serialize = "bn",
-        props(tag = "bn-BD")
-    )]
-    Bengali,
-    #[strum(
-        to_string = "Bulgarian",
-        serialize = "bg-BG",
-        serialize = "bg",
-        props(tag = "bg-BG")
-    )]
-    Bulgarian,
-    #[strum(
-        to_string = "Tamil",
-        serialize = "ta-IN",
-        serialize = "ta",
-        props(tag = "ta-IN")
-    )]
-    Tamil,
-    #[strum(
-        to_string = "Ukrainian",
-        serialize = "uk-UA",
-        serialize = "uk",
-        props(tag = "uk-UA")
-    )]
-    Ukrainian,
-    #[strum(
-        to_string = "Tibetan",
-        serialize = "bo-CN",
-        serialize = "bo",
-        props(tag = "bo-CN")
-    )]
-    Tibetan,
-    #[strum(
-        to_string = "Kazakh",
-        serialize = "kk-KZ",
-        serialize = "kk",
-        props(tag = "kk-KZ")
-    )]
-    Kazakh,
-    #[strum(
-        to_string = "Mongolian",
-        serialize = "mn-MN",
-        serialize = "mn",
-        props(tag = "mn-MN")
-    )]
-    Mongolian,
-    #[strum(
-        to_string = "Uyghur",
-        serialize = "ug-CN",
-        serialize = "ug",
-        props(tag = "ug-CN")
-    )]
-    Uyghur,
-    #[strum(
-        to_string = "Cantonese",
-        serialize = "yue-HK",
-        serialize = "yue",
-        props(tag = "yue-HK")
-    )]
-    Cantonese,
-    #[strum(
-        to_string = "Belarusian",
-        serialize = "be-BY",
-        serialize = "be",
-        props(tag = "be-BY")
-    )]
-    Belarusian,
-    #[strum(
-        to_string = "Hungarian",
-        serialize = "hu-HU",
-        serialize = "hu",
-        props(tag = "hu-HU")
-    )]
-    Hungarian,
+macro_rules! languages {
+    ($($variant:ident => $name:literal, $tag:literal $(, $alias:literal)*;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display, EnumString, EnumIter, EnumProperty, VariantArray)]
+        #[strum(ascii_case_insensitive)]
+        pub enum Language {
+            $(
+                #[strum(to_string = $name, serialize = $tag, $(serialize = $alias,)* props(tag = $tag))]
+                $variant,
+            )+
+        }
+    };
+}
+
+languages! {
+    ChineseSimplified => "Simplified Chinese", "zh-CN", "zh", "zh-Hans";
+    English => "English", "en-US", "en";
+    French => "French", "fr-FR", "fr";
+    Portuguese => "Portuguese", "pt-PT", "pt";
+    BrazilianPortuguese => "Brazilian Portuguese", "pt-BR";
+    Spanish => "Spanish", "es-ES", "es";
+    Japanese => "Japanese", "ja-JP", "ja";
+    Turkish => "Turkish", "tr-TR", "tr";
+    Russian => "Russian", "ru-RU", "ru";
+    Arabic => "Arabic", "ar-SA", "ar";
+    Korean => "Korean", "ko-KR", "ko";
+    Thai => "Thai", "th-TH", "th";
+    Italian => "Italian", "it-IT", "it";
+    German => "German", "de-DE", "de";
+    Vietnamese => "Vietnamese", "vi-VN", "vi";
+    Malay => "Malay", "ms-MY", "ms";
+    Indonesian => "Indonesian", "id-ID", "id";
+    Filipino => "Filipino", "fil-PH", "fil", "tl";
+    Hindi => "Hindi", "hi-IN", "hi";
+    ChineseTraditional => "Traditional Chinese", "zh-TW", "zh-Hant";
+    Polish => "Polish", "pl-PL", "pl";
+    Czech => "Czech", "cs-CZ", "cs";
+    Dutch => "Dutch", "nl-NL", "nl";
+    Khmer => "Khmer", "km-KH", "km";
+    Burmese => "Burmese", "my-MM", "my";
+    Persian => "Persian", "fa-IR", "fa";
+    Gujarati => "Gujarati", "gu-IN", "gu";
+    Urdu => "Urdu", "ur-PK", "ur";
+    Telugu => "Telugu", "te-IN", "te";
+    Marathi => "Marathi", "mr-IN", "mr";
+    Hebrew => "Hebrew", "he-IL", "he";
+    Bengali => "Bengali", "bn-BD", "bn";
+    Bulgarian => "Bulgarian", "bg-BG", "bg";
+    Tamil => "Tamil", "ta-IN", "ta";
+    Ukrainian => "Ukrainian", "uk-UA", "uk";
+    Tibetan => "Tibetan", "bo-CN", "bo";
+    Kazakh => "Kazakh", "kk-KZ", "kk";
+    Mongolian => "Mongolian", "mn-MN", "mn";
+    Uyghur => "Uyghur", "ug-CN", "ug";
+    Cantonese => "Cantonese", "yue-HK", "yue";
+    Belarusian => "Belarusian", "be-BY", "be";
+    Hungarian => "Hungarian", "hu-HU", "hu";
 }
 
 impl Language {
     pub const ALL: &'static [Self] = Self::VARIANTS;
+
+    pub(crate) fn primary(self) -> &'static str {
+        let tag = self.tag();
+        tag.split_once('-').map_or(tag, |(language, _)| language)
+    }
 
     #[must_use]
     pub fn tag(self) -> &'static str {

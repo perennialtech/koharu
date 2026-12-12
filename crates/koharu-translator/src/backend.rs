@@ -1,4 +1,4 @@
-use std::{io::Cursor, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -104,15 +104,17 @@ impl TranslationRequest {
         self.image = Some(Arc::new(DynamicImage::ImageRgb8(resized)));
         Ok(())
     }
-
-    pub(crate) fn remove_image(&mut self) {
-        self.image = None;
-    }
 }
 
 pub(crate) fn image_data_url(image: &DynamicImage) -> anyhow::Result<String> {
-    let rgb = image.to_rgb8();
-    let mut bytes = Cursor::new(Vec::new());
+    let converted;
+    let rgb = if let Some(rgb) = image.as_rgb8() {
+        rgb
+    } else {
+        converted = image.to_rgb8();
+        &converted
+    };
+    let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
         .write_image(
             rgb.as_raw(),
@@ -122,7 +124,7 @@ pub(crate) fn image_data_url(image: &DynamicImage) -> anyhow::Result<String> {
         )
         .context("failed to encode translation image")?;
     let mut url = String::from("data:image/jpeg;base64,");
-    STANDARD.encode_string(bytes.into_inner(), &mut url);
+    STANDARD.encode_string(bytes, &mut url);
     Ok(url)
 }
 
