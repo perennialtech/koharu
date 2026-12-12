@@ -234,6 +234,10 @@ async fn cancels_queued_and_running_jobs_independently() {
 
     let response = request(&app, Method::POST, &cancel(&running)).await;
     assert_eq!(json(response).await["status"], "cancelling");
+    // The supervisor starts listening only after it finishes sending the page.
+    tokio::time::timeout(std::time::Duration::from_secs(1), first.cancelled())
+        .await
+        .unwrap();
     first.finish(Ok(Some(Bytes::from(png))));
     assert_eq!(
         json(request(&app, Method::GET, &running).await).await["status"],

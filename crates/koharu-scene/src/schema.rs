@@ -73,7 +73,8 @@ pub(crate) fn validate_components(
 }
 
 pub(crate) fn validate_entity(state: &State, id: EntityId) -> Result<()> {
-    let entity = state.entity(id)?;
+    let page = state.page_containing(id)?;
+    let entity = page.entity(id)?;
     let kinds = entity
         .components
         .iter()
@@ -92,14 +93,12 @@ pub(crate) fn validate_entity(state: &State, id: EntityId) -> Result<()> {
     let has_ocr = has(OCR_ANALYSIS);
     let has_group = has(GROUP);
     let has_text_group = has(TEXT_GROUP);
-    let parent = state.parent_and_position(id)?.0;
-    let parent_is_text_group = parent.is_some_and(|parent| {
-        state.entity(parent).is_ok_and(|entity| {
-            entity
-                .components
-                .iter()
-                .any(|(key, _)| component_mask(&key.kind) == TEXT_GROUP)
-        })
+    let parent = entity.parent.map(|key| &page.entities[key]);
+    let parent_is_text_group = parent.is_some_and(|entity| {
+        entity
+            .components
+            .iter()
+            .any(|(key, _)| key.kind == TextGroup::KIND)
     });
 
     if (has_source || has_translation || has(TEXT_ROLE)) && !has_content {
@@ -131,7 +130,7 @@ pub(crate) fn validate_entity(state: &State, id: EntityId) -> Result<()> {
         )))
     } else if has_text_group {
         let page = state.page_for(id)?;
-        if parent != Some(page) {
+        if parent.map(|node| node.id) != Some(page) {
             return Err(Error::invalid(format!(
                 "text group {id} is not a direct child of its page"
             )));
@@ -186,6 +185,7 @@ pub(crate) fn validate_entity(state: &State, id: EntityId) -> Result<()> {
 
 pub(crate) fn validate_relation(
     state: &State,
+    id: Option<crate::RelationId>,
     relation: &Relation,
     context: &ValidationContext<'_>,
 ) -> Result<()> {
@@ -195,35 +195,11 @@ pub(crate) fn validate_relation(
         && state
             .outgoing
             .get(&relation.source)
-            .into_iter()
-            .flat_map(|relations| relations.iter())
-            .filter(|relation_id| state.relations[*relation_id].value.kind == relation.kind)
-            .count()
-            > 1
-    {
-        return Err(Error::invalid(format!(
-            "entity {} has multiple {} relations",
-            relation.source,
-            relation.kind.as_str()
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_new_relation(
-    state: &State,
-    relation: &Relation,
-    context: &ValidationContext<'_>,
-) -> Result<()> {
-    validate_relation_endpoints(state, relation, context)?;
-    validate_automatic_placement(state, relation)?;
-    if is_functional(&relation.kind)
-        && state
-            .outgoing
-            .get(&relation.source)
-            .into_iter()
-            .flat_map(|relations| relations.iter())
-            .any(|relation_id| state.relations[relation_id].value.kind == relation.kind)
+            .is_some_and(|outgoing| {
+                outgoing.iter().any(|other| {
+                    Some(*other) != id && state.relations[other].value.kind == relation.kind
+                })
+            })
     {
         return Err(Error::invalid(format!(
             "entity {} already has a {} relation",

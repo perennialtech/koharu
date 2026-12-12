@@ -2,16 +2,22 @@ use std::path::Path;
 
 use anyhow::Result;
 use koharu_runtime::Device;
-use koharu_torch::{Cuda, Kind, nn};
+use koharu_torch::{Cuda, Kind};
 
-pub(crate) fn torch_device(device: &Device) -> koharu_torch::Device {
-    match *device {
+pub(crate) fn torch_device(device: Device) -> (koharu_torch::Device, Kind) {
+    let kind = if device.compute_capability() >= 80 {
+        Kind::BFloat16
+    } else {
+        Kind::Float
+    };
+    let target = match device {
         Device::Cpu => koharu_torch::Device::Cpu,
         Device::Cuda { index, .. } => {
             Cuda::set_user_enabled_cudnn(true);
             koharu_torch::Device::Cuda(index as usize)
         }
-    }
+    };
+    (target, kind)
 }
 
 /// Whether a session's input shapes change from one run to the next.
@@ -90,21 +96,4 @@ pub(crate) fn tensorrt_session(
         .join("tensorrt-engines")
         .join(name);
     koharu_tensorrt::Session::open(model, &cache, device, cuda_graph, ranges)
-}
-
-pub(crate) fn set_precision(var_store: &mut nn::VarStore) {
-    let use_bfloat16 = matches!(var_store.device(), koharu_torch::Device::Cuda(_))
-        && crate::device(false).compute_capability() >= 80;
-
-    if var_store.is_empty() {
-        var_store.set_kind(if use_bfloat16 {
-            Kind::BFloat16
-        } else {
-            Kind::Float
-        });
-    } else if use_bfloat16 {
-        var_store.bfloat16();
-    } else {
-        var_store.float();
-    }
 }

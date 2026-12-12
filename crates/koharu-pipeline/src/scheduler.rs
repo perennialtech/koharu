@@ -1,152 +1,70 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use koharu_scene::EntityId;
 
 use crate::Stage;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum WorkState {
-    Pending,
-    Running,
-    Finished,
-}
-
-struct StageWork {
+// Every page has the same dependencies. With one job per stage, no stage
+// can overtake its own earlier pages, so a cursor describes its whole queue.
+struct Cursor {
     stage: Stage,
-    state: WorkState,
+    next: usize,
+    running: bool,
 }
 
-struct PageWork {
-    page: EntityId,
-    stages: Vec<StageWork>,
+pub(crate) struct Scheduler<'a> {
+    pages: &'a [EntityId],
+    stages: Vec<Cursor>,
 }
 
-impl PageWork {
-    fn started(&self) -> bool {
-        self.stages
-            .iter()
-            .any(|work| work.state != WorkState::Pending)
-    }
-
-    fn finished(&self) -> bool {
-        self.stages
-            .iter()
-            .all(|work| work.state == WorkState::Finished)
-    }
-
-    fn ready(&self, index: usize) -> bool {
-        let Some(prerequisite) = prerequisite(self.stages[index].stage) else {
-            return true;
-        };
-        self.stages
-            .iter()
-            .find(|work| work.stage == prerequisite)
-            .is_none_or(|work| work.state == WorkState::Finished)
-    }
-}
-
-pub(crate) struct Scheduler {
-    pages: Vec<PageWork>,
-    page_index: BTreeMap<EntityId, usize>,
-    page_window: usize,
-    active_pages: usize,
-    head: usize,
-    total: usize,
-}
-
-impl Scheduler {
-    pub(crate) fn new(pages: &[EntityId], stages: &[Stage]) -> Self {
-        let pages = pages
-            .iter()
-            .map(|page| PageWork {
-                page: *page,
-                stages: stages
-                    .iter()
-                    .map(|stage| StageWork {
-                        stage: *stage,
-                        state: WorkState::Pending,
-                    })
-                    .collect(),
-            })
-            .collect::<Vec<_>>();
-        let total = pages.len().saturating_mul(stages.len());
+impl<'a> Scheduler<'a> {
+    pub(crate) fn new(pages: &'a [EntityId], stages: &[Stage]) -> Self {
         Self {
-            page_index: pages
-                .iter()
-                .enumerate()
-                .map(|(index, page)| (page.page, index))
-                .collect(),
             pages,
-            page_window: stages.len().max(1),
-            active_pages: 0,
-            head: 0,
-            total,
+            stages: stages
+                .iter()
+                .map(|&stage| Cursor {
+                    stage,
+                    next: 0,
+                    running: false,
+                })
+                .collect(),
         }
     }
 
-    pub(crate) fn total(&self) -> usize {
-        self.total
+    pub(crate) fn start_next(&mut self) -> Option<(EntityId, Stage)> {
+        // Bound the number of pages retaining decoded images.
+        let oldest = self.stages.iter().map(|cursor| cursor.next).min()?;
+        let end = self.pages.len().min(oldest + self.stages.len());
+        let (index, _) = self
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, cursor)| {
+                !cursor.running
+                    && cursor.next < end
+                    && cursor.stage.prerequisite().is_none_or(|required| {
+                        self.stages
+                            .iter()
+                            .all(|other| other.stage != required || other.next > cursor.next)
+                    })
+            })
+            .min_by_key(|(_, cursor)| cursor.next)?;
+        let cursor = &mut self.stages[index];
+        cursor.running = true;
+        Some((self.pages[cursor.next], cursor.stage))
     }
 
-    pub(crate) fn start_next(
-        &mut self,
-        busy_stages: &BTreeSet<Stage>,
-    ) -> Option<(EntityId, Stage)> {
-        for page_index in self.head..self.pages.len() {
-            let started = self.pages[page_index].started();
-            if !started && self.active_pages >= self.page_window {
-                break;
-            }
-            let stage_index =
-                self.pages[page_index]
-                    .stages
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, work)| {
-                        (work.state == WorkState::Pending
-                            && !busy_stages.contains(&work.stage)
-                            && self.pages[page_index].ready(index))
-                        .then_some(index)
-                    });
-            let Some(stage_index) = stage_index else {
-                continue;
-            };
-            if !started {
-                self.active_pages += 1;
-            }
-            let page = &mut self.pages[page_index];
-            let work = &mut page.stages[stage_index];
-            work.state = WorkState::Running;
-            return Some((page.page, work.stage));
-        }
-        None
-    }
-
+    /// Returns true when the page can release its decoded images.
     pub(crate) fn complete_stage(&mut self, page: EntityId, stage: Stage) -> bool {
-        let Some(&page_index) = self.page_index.get(&page) else {
-            return false;
-        };
-        let page = &mut self.pages[page_index];
-        let was_finished = page.finished();
-        if let Some(work) = page.stages.iter_mut().find(|work| work.stage == stage) {
-            work.state = WorkState::Finished;
-        }
-        let page_finished = !was_finished && page.finished();
-        if page_finished {
-            self.active_pages = self.active_pages.saturating_sub(1);
-            while self.head < self.pages.len() && self.pages[self.head].finished() {
-                self.head += 1;
-            }
-        }
-        page_finished
-    }
-}
-
-const fn prerequisite(stage: Stage) -> Option<Stage> {
-    match stage {
-        Stage::Detection => None,
-        Stage::Ocr | Stage::Inpainting => Some(Stage::Detection),
-        Stage::Translation => Some(Stage::Ocr),
+        let cursor = self
+            .stages
+            .iter_mut()
+            .find(|cursor| cursor.stage == stage)
+            .expect("scheduled stage");
+        let index = cursor.next;
+        debug_assert!(cursor.running && self.pages[index] == page);
+        cursor.running = false;
+        cursor.next += 1;
+        self.stages.iter().all(|cursor| cursor.next > index)
     }
 }
 
@@ -162,31 +80,26 @@ mod tests {
     fn starts_pages_in_order_and_models_independently() {
         let pages = pages(2);
         let mut scheduler = Scheduler::new(&pages, &Stage::ALL);
-        let mut busy = BTreeSet::new();
 
-        let first = scheduler.start_next(&busy).unwrap();
+        let first = scheduler.start_next().unwrap();
         assert_eq!(first, (pages[0], Stage::Detection));
-        busy.insert(Stage::Detection);
-        assert!(scheduler.start_next(&busy).is_none());
+        assert!(scheduler.start_next().is_none());
 
-        busy.clear();
         assert!(!scheduler.complete_stage(pages[0], Stage::Detection));
-        let ocr = scheduler.start_next(&busy).unwrap();
-        busy.insert(ocr.1);
-        let inpainting = scheduler.start_next(&busy).unwrap();
-        busy.insert(inpainting.1);
-        let next_page = scheduler.start_next(&busy).unwrap();
-        busy.insert(next_page.1);
+        let ocr = scheduler.start_next().unwrap();
+        let inpainting = scheduler.start_next().unwrap();
+        let next_page = scheduler.start_next().unwrap();
         assert_eq!(ocr, (pages[0], Stage::Ocr));
         assert_eq!(inpainting, (pages[0], Stage::Inpainting));
         assert_eq!(next_page, (pages[1], Stage::Detection));
 
         assert!(!scheduler.complete_stage(pages[0], Stage::Ocr));
-        busy.remove(&Stage::Ocr);
-        let translation = scheduler.start_next(&busy).unwrap();
+        let translation = scheduler.start_next().unwrap();
         assert_eq!(translation, (pages[0], Stage::Translation));
-        assert!(busy.contains(&Stage::Detection));
-        assert!(busy.contains(&Stage::Inpainting));
+        assert!(scheduler.start_next().is_none());
+        assert!(!scheduler.complete_stage(pages[1], Stage::Detection));
+        assert_eq!(scheduler.start_next(), Some((pages[1], Stage::Ocr)));
+        assert!(scheduler.start_next().is_none());
     }
 
     #[test]
@@ -194,27 +107,20 @@ mod tests {
         let pages = pages(4);
         let stages = [Stage::Detection, Stage::Ocr, Stage::Inpainting];
         let mut scheduler = Scheduler::new(&pages, &stages);
-        let mut busy = BTreeSet::new();
 
-        assert_eq!(
-            scheduler.start_next(&busy),
-            Some((pages[0], Stage::Detection))
-        );
+        assert_eq!(scheduler.start_next(), Some((pages[0], Stage::Detection)));
         assert!(!scheduler.complete_stage(pages[0], Stage::Detection));
-        let ocr = scheduler.start_next(&busy).unwrap();
-        busy.insert(ocr.1);
-        let inpainting = scheduler.start_next(&busy).unwrap();
-        busy.insert(inpainting.1);
+        assert_eq!(scheduler.start_next(), Some((pages[0], Stage::Ocr)));
+        assert_eq!(scheduler.start_next(), Some((pages[0], Stage::Inpainting)));
 
         for page in &pages[1..3] {
-            assert_eq!(scheduler.start_next(&busy), Some((*page, Stage::Detection)));
+            assert_eq!(scheduler.start_next(), Some((*page, Stage::Detection)));
             assert!(!scheduler.complete_stage(*page, Stage::Detection));
         }
-        assert!(scheduler.start_next(&busy).is_none());
+        assert!(scheduler.start_next().is_none());
 
         assert!(!scheduler.complete_stage(pages[0], Stage::Ocr));
         assert!(scheduler.complete_stage(pages[0], Stage::Inpainting));
-        busy.clear();
-        assert_eq!(scheduler.start_next(&busy), Some((pages[1], Stage::Ocr)));
+        assert_eq!(scheduler.start_next(), Some((pages[1], Stage::Ocr)));
     }
 }

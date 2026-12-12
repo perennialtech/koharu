@@ -190,26 +190,6 @@ fn tiled_layer(
     width: u32,
     height: u32,
 ) -> PreparedLayer {
-    let dimension = koharu_rasterizer::PREPARED_RASTER_TILE_DIMENSION;
-    let mut tiles = Vec::new();
-    for y in (0..height).step_by(dimension as usize) {
-        for x in (0..width).step_by(dimension as usize) {
-            let tile_width = (width - x).min(dimension);
-            let tile_height = (height - y).min(dimension);
-            tiles.push(PreparedRasterTile {
-                x,
-                y,
-                width: tile_width,
-                height: tile_height,
-                gutter: [
-                    u32::from(x > 0),
-                    u32::from(y > 0),
-                    u32::from(x + tile_width < width),
-                    u32::from(y + tile_height < height),
-                ],
-            });
-        }
-    }
     let bounds = Bounds {
         x: 0.0,
         y: 0.0,
@@ -241,12 +221,7 @@ fn tiled_layer(
         },
         kind: LayerKind::Raster,
         placement: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-        content: PreparedContent::Raster(PreparedRaster {
-            source,
-            width,
-            height,
-            tiles,
-        }),
+        content: PreparedContent::Raster(PreparedRaster::new(source, width, height).unwrap()),
         element_frame: None,
     }
 }
@@ -439,7 +414,18 @@ fn native_readback_preserves_straight_alpha_for_transparent_layers() {
     }
     .compile_with_raster_sources(&HashMap::from([(source, Arc::from(pixels))]))
     .unwrap();
-    for image in rasterize_both(&frame) {
+    let options = RasterOptions::supersampled(2);
+    let scaled = rasterizer().rasterize(&frame, options).unwrap().image;
+    let commands = frame.composition_commands(1);
+    assert_eq!(
+        scaled,
+        rasterizer()
+            .rasterize_commands(&commands, width, height, options)
+            .unwrap()
+    );
+    let cpu = cpu_rasterizer().rasterize(&frame, options).unwrap().image;
+    for image in rasterize_both(&frame).into_iter().chain([scaled, cpu]) {
+        assert_eq!(image.dimensions(), (width, height));
         for ((x, y), expected) in [
             ((8, 8), [200u8, 100, 50, 128]),
             ((40, 8), [80, 160, 240, 128]),

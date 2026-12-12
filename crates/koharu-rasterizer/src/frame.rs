@@ -86,38 +86,28 @@ impl Frame {
     pub fn composition_commands(&self, scale: u32) -> Vec<CompositionCommand> {
         let outer = Affine::scale(f64::from(scale.max(1))) * self.normalization();
         let mut commands = Vec::new();
-        let mut vectors = Scene::new();
-        let mut vectors_pending = false;
+        let mut vectors = None;
         for layer in self.layers() {
             let presentation = layer.presentation();
             if let Some(image) = layer.raster_image() {
-                if vectors_pending {
-                    commands.push(CompositionCommand::Vector(Box::new(std::mem::replace(
-                        &mut vectors,
-                        Scene::new(),
-                    ))));
-                    vectors_pending = false;
+                if let Some(scene) = vectors.take() {
+                    commands.push(CompositionCommand::Vector(scene));
                 }
-                if presentation.visible
-                    && presentation.opacity.is_finite()
-                    && presentation.opacity > 0.0
-                {
+                if let Some(opacity) = presentation.visible_opacity() {
                     commands.push(CompositionCommand::Raster(RasterDraw {
                         image: image.clone(),
                         transform: outer * layer.placement(),
-                        opacity: presentation.opacity.clamp(0.0, 1.0),
+                        opacity,
                         erase: false,
                     }));
                 }
-            } else {
-                layer.append_vector_with_presentation(&mut vectors, Some(outer), presentation);
-                vectors_pending |= presentation.visible
-                    && presentation.opacity.is_finite()
-                    && presentation.opacity > 0.0;
+            } else if let Some(opacity) = presentation.visible_opacity() {
+                let scene = vectors.get_or_insert_with(|| Box::new(Scene::new()));
+                layer.append_vector(scene, Some(outer), opacity);
             }
         }
-        if vectors_pending {
-            commands.push(CompositionCommand::Vector(Box::new(vectors)));
+        if let Some(scene) = vectors {
+            commands.push(CompositionCommand::Vector(scene));
         }
         commands
     }
@@ -211,14 +201,14 @@ impl Layer {
         transform: Option<Affine>,
         presentation: Presentation,
     ) {
-        if self.raster_image().is_some()
-            || !presentation.visible
-            || !presentation.opacity.is_finite()
-            || presentation.opacity <= 0.0
+        if self.raster_image().is_none()
+            && let Some(opacity) = presentation.visible_opacity()
         {
-            return;
+            self.append_vector(scene, transform, opacity);
         }
-        let opacity = presentation.opacity.clamp(0.0, 1.0);
+    }
+
+    fn append_vector(&self, scene: &mut Scene, transform: Option<Affine>, opacity: f32) {
         let placement = transform.map_or(self.0.placement, |outer| outer * self.0.placement);
         if opacity < 1.0 {
             let bounds = self.0.local_bounds;

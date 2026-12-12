@@ -1,7 +1,6 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("koharu-runtime requires Linux x86_64 with CUDA");
 
-mod device;
 mod hardware;
 mod network;
 mod runtime;
@@ -10,17 +9,31 @@ mod store;
 
 pub mod download;
 
-pub use device::Device;
 pub use hardware::gpu;
+pub use network::http as http_client;
 pub use runtime::{Feature, cuda_memory, initialize};
 pub use source::HuggingFaceFile;
 pub use store::Store;
 
-/// Builds the shared client used by remote APIs and long-running model requests.
-///
-/// Connection setup follows the shared HTTP policy. Response reads have no
-/// implicit timeout or retry, so callers retain cancellation ownership and
-/// non-idempotent generation requests are never replayed automatically.
-pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    network::http()
+/// The target of a model invocation. CUDA indices are process-local ordinals.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Device {
+    #[default]
+    Cpu,
+    Cuda {
+        index: u32,
+        compute_capability: u32,
+    },
+}
+
+impl Device {
+    #[must_use]
+    pub fn compute_capability(self) -> u32 {
+        match self {
+            Self::Cpu => 0,
+            Self::Cuda {
+                compute_capability, ..
+            } => compute_capability,
+        }
+    }
 }

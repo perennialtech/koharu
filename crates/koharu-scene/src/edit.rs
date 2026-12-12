@@ -106,7 +106,7 @@ impl Edit {
     pub fn add_page(&mut self, page: PageDraft, at: At) -> Result<EntityId> {
         self.observe_page_order_write();
         let id = EntityId::new();
-        let position = resolve_position(&self.state.page_order, at, None)?;
+        let position = resolve_position(self.state.page_order.iter().copied(), at, None)?;
         let components = self.entity_components([
             self.encoded(&Page::from(page))?,
             self.encoded(&EntityOrigin {
@@ -126,15 +126,8 @@ impl Edit {
     pub fn add_entity(&mut self, parent: EntityId, at: At) -> Result<EntityId> {
         let page = self.state.page_for(parent)?;
         self.observe_children_write(parent)?;
-        let siblings = self
-            .state
-            .page(page)?
-            .entity(parent)?
-            .children
-            .iter()
-            .map(|key| self.state.pages[&page].entities[*key].id)
-            .collect::<Vec<_>>();
-        let position = resolve_position(&siblings, at, None)?;
+        let siblings = self.state.child_ids(parent)?;
+        let position = resolve_position(siblings, at, None)?;
         let id = EntityId::new();
         let components = self.entity_components([self.encoded(&EntityOrigin {
             origin: self.lifecycle_origin(),
@@ -175,7 +168,8 @@ impl Edit {
                 return Err(Error::invalid("pages must remain at the project root"));
             }
             let before = self.state.parent_and_position(entity)?.1;
-            let position = resolve_position(&self.state.page_order, at, Some(entity))?;
+            let position =
+                resolve_position(self.state.page_order.iter().copied(), at, Some(entity))?;
             if before == position {
                 return Ok(());
             }
@@ -202,15 +196,8 @@ impl Edit {
         }
         let (before_parent, before_position) = self.state.parent_and_position(entity)?;
         let before_parent = before_parent.expect("non-page entity has a parent");
-        let siblings = self
-            .state
-            .page(target_page)?
-            .entity(parent)?
-            .children
-            .iter()
-            .map(|key| self.state.pages[&target_page].entities[*key].id)
-            .collect::<Vec<_>>();
-        let position = resolve_position(&siblings, at, Some(entity))?;
+        let siblings = self.state.child_ids(parent)?;
+        let position = resolve_position(siblings, at, Some(entity))?;
         if before_parent == parent && before_position == position {
             return Ok(());
         }
@@ -236,7 +223,7 @@ impl Edit {
         if entity != page
             && self
                 .state
-                .component(entity, &key::<TextGroup>()?)?
+                .component(ComponentOwner::Entity(entity), &key::<TextGroup>()?)?
                 .is_some()
         {
             return Err(Error::invalid("the page text group cannot be removed"));
@@ -249,14 +236,7 @@ impl Edit {
         for id in &subtree {
             self.validate_lifecycle_removal(*id)?;
         }
-        let children = self
-            .state
-            .page(page)?
-            .entity(entity)?
-            .children
-            .iter()
-            .map(|key| self.state.pages[&page].entities[*key].id)
-            .collect::<Vec<_>>();
+        let children: Vec<_> = self.state.child_ids(entity)?.collect();
         if policy == RemovePolicy::RejectNonEmpty && !children.is_empty() {
             return Err(Error::NonEmptyEntity(entity));
         }
@@ -383,7 +363,7 @@ impl Edit {
         self.attachments.push((blob, bytes));
         let owner = ComponentOwner::Entity(entity);
         let key = key::<Assets>()?;
-        let previous = self.component(owner, &key)?;
+        let previous = self.state.component(owner, &key)?;
         let mut assets = previous
             .map(|value| {
                 let record_exists = |id| self.state.contains_entity(id);
@@ -412,7 +392,7 @@ impl Edit {
     pub fn remove_asset(&mut self, entity: EntityId, role: &AssetRole) -> Result<()> {
         let owner = ComponentOwner::Entity(entity);
         let key = key::<Assets>()?;
-        let previous = self.component(owner, &key)?;
+        let previous = self.state.component(owner, &key)?;
         let Some(mut assets) = previous
             .map(|value| {
                 let record_exists = |id| self.state.contains_entity(id);
@@ -461,8 +441,9 @@ impl Edit {
             self.attachments.iter().any(|(blob, _)| *blob == id)
                 || self.base.storage.blobs().contains(id)
         };
-        schema::validate_new_relation(
+        schema::validate_relation(
             &self.state,
+            None,
             &value,
             &ValidationContext::new(&record_exists, &blob_exists),
         )?;
@@ -555,14 +536,7 @@ impl Edit {
         let relations = self
             .validate_entities
             .iter()
-            .flat_map(|entity| {
-                self.state
-                    .outgoing
-                    .get(entity)
-                    .into_iter()
-                    .chain(self.state.incoming.get(entity))
-                    .flat_map(|relations| relations.iter().copied())
-            })
+            .flat_map(|&entity| self.incident_relations(entity))
             .collect::<HashSet<_>>();
         let record_exists = |id| self.state.contains_entity(id);
         let blob_exists = |id| {
@@ -573,6 +547,7 @@ impl Edit {
         for relation in relations {
             schema::validate_relation(
                 &self.state,
+                Some(relation),
                 &self
                     .state
                     .relations
@@ -646,72 +621,34 @@ impl Edit {
         key: ComponentKey,
         after: Option<ComponentRecord>,
     ) -> Result<()> {
-        let before = self.component(owner, &key)?.cloned();
-        if before == after {
+        let before = self.state.component(owner, &key)?;
+        if before == after.as_ref() {
             return Ok(());
         }
-        match (owner, after.clone()) {
-            (ComponentOwner::Project, Some(value)) => {
-                self.state.set_project_component(key.clone(), value);
-            }
-            (ComponentOwner::Project, None) => {
-                self.state.remove_project_component(&key);
-            }
-            (ComponentOwner::Entity(id), Some(value)) => {
-                self.state.set_entity_component(id, key.clone(), value)?;
-            }
-            (ComponentOwner::Entity(id), None) => {
-                self.state.remove_entity_component(id, &key)?;
-            }
-            (ComponentOwner::Relation(id), Some(value)) => {
-                self.state.set_relation_component(id, key.clone(), value)?;
-            }
-            (ComponentOwner::Relation(id), None) => {
-                self.state.remove_relation_component(id, &key)?;
-            }
-        }
+        let before = before.map(ComponentRecord::to_stored);
+        let stored = after.as_ref().map(ComponentRecord::to_stored);
+        self.state.replace_component(owner, &key, after)?;
         self.operations.push(Operation::ReplaceComponent {
             owner,
             key,
-            before: before.map(|value| value.to_stored()),
-            after: after.map(|value| value.to_stored()),
+            before,
+            after: stored,
         });
         Ok(())
-    }
-
-    fn component(
-        &self,
-        owner: ComponentOwner,
-        key: &ComponentKey,
-    ) -> Result<Option<&ComponentRecord>> {
-        match owner {
-            ComponentOwner::Project => Ok(self.state.project_component(key)),
-            ComponentOwner::Entity(id) => self.state.component(id, key),
-            ComponentOwner::Relation(id) => self.state.relation_component(id, key),
-        }
     }
 
     /// Observations describe dependencies on the edit's base snapshot. Changes made earlier in
     /// this edit are already ordered by `operations` and must not become competing observations.
     fn observe_component(&mut self, owner: ComponentOwner, key: ComponentKey) -> Result<()> {
-        let fingerprint = match owner {
-            ComponentOwner::Project => self
-                .base
-                .state
-                .project_component(&key)
-                .map(ComponentRecord::fingerprint),
-            ComponentOwner::Entity(id) if self.base.state.contains_entity(id) => self
-                .base
-                .state
-                .component(id, &key)?
-                .map(ComponentRecord::fingerprint),
-            ComponentOwner::Relation(id) if self.base.state.relations.contains_key(&id) => self
-                .base
-                .state
-                .relation_component(id, &key)?
-                .map(ComponentRecord::fingerprint),
-            ComponentOwner::Entity(_) | ComponentOwner::Relation(_) => return Ok(()),
-        };
+        let base = &self.base.state;
+        match owner {
+            ComponentOwner::Entity(id) if !base.contains_entity(id) => return Ok(()),
+            ComponentOwner::Relation(id) if !base.relations.contains_key(&id) => return Ok(()),
+            _ => {}
+        }
+        let fingerprint = base
+            .component(owner, &key)?
+            .map(ComponentRecord::fingerprint);
         self.observations.insert(Observation::Component {
             owner,
             key,
@@ -727,17 +664,14 @@ impl Edit {
     pub(crate) fn ensure_text_group(&mut self, page: EntityId) -> Result<EntityId> {
         self.state.page(page)?;
         let marker = key::<TextGroup>()?;
-        let children = self
-            .state
-            .page(page)?
-            .entity(page)?
-            .children
-            .iter()
-            .map(|child| self.state.pages[&page].entities[*child].id)
-            .collect::<Vec<_>>();
+        let children = self.state.child_ids(page)?;
         let mut groups = Vec::new();
         for child in children {
-            if self.state.component(child, &marker)?.is_some() {
+            if self
+                .state
+                .component(ComponentOwner::Entity(child), &marker)?
+                .is_some()
+            {
                 groups.push(child);
             }
         }
@@ -821,6 +755,7 @@ impl Edit {
     fn validate_removal_authorship<T: Component>(&mut self, owner: ComponentOwner) -> Result<()> {
         let key = key::<T>()?;
         let existing = self
+            .state
             .component(owner, &key)?
             .map(|value| {
                 let record_exists = |id| self.state.contains_entity(id);
@@ -881,7 +816,7 @@ impl Edit {
         let key = key::<EntityOrigin>()?;
         let value = self
             .state
-            .component(entity, &key)?
+            .component(ComponentOwner::Entity(entity), &key)?
             .ok_or_else(|| Error::invalid("entity lifecycle origin is missing"))?;
         let record_exists = |id| self.state.contains_entity(id);
         let blob_exists = |_id| true;
@@ -899,14 +834,13 @@ impl Edit {
         }
     }
 
-    fn incident_relations(&self, entity: EntityId) -> Vec<RelationId> {
+    fn incident_relations(&self, entity: EntityId) -> impl Iterator<Item = RelationId> + '_ {
         self.state
             .outgoing
             .get(&entity)
             .into_iter()
             .chain(self.state.incoming.get(&entity))
             .flat_map(|ids| ids.iter().copied())
-            .collect()
     }
 
     fn observe_page_order_write(&mut self) {
@@ -928,29 +862,29 @@ impl Edit {
         if self.base.state.contains_entity(parent) {
             self.observations.insert(Observation::Children {
                 parent,
-                children: self.base.state.child_ids(parent)?,
+                children: self.base.state.child_ids(parent)?.collect(),
             });
         }
         Ok(())
     }
 }
 
-fn resolve_position(values: &[EntityId], at: At, moving: Option<EntityId>) -> Result<usize> {
-    let filtered = values
-        .iter()
-        .copied()
-        .filter(|value| Some(*value) != moving)
-        .collect::<Vec<_>>();
+fn resolve_position(
+    values: impl ExactSizeIterator<Item = EntityId>,
+    at: At,
+    moving: Option<EntityId>,
+) -> Result<usize> {
+    let len = values.len();
+    let mut siblings = values.filter(|id| Some(*id) != moving);
     match at {
         At::Start => Ok(0),
-        At::End => Ok(filtered.len()),
-        At::Before(anchor) => filtered
-            .iter()
-            .position(|id| *id == anchor)
+        At::End if moving.is_none() => Ok(len),
+        At::End => Ok(siblings.count()),
+        At::Before(anchor) => siblings
+            .position(|id| id == anchor)
             .ok_or_else(|| Error::invalid("before anchor is not a sibling")),
-        At::After(anchor) => filtered
-            .iter()
-            .position(|id| *id == anchor)
+        At::After(anchor) => siblings
+            .position(|id| id == anchor)
             .map(|position| position + 1)
             .ok_or_else(|| Error::invalid("after anchor is not a sibling")),
     }

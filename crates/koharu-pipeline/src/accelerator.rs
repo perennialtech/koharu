@@ -44,7 +44,7 @@ impl AcceleratorGate {
         };
         let permit = self.acquire().await?;
         for stage in Stage::ALL {
-            if stage != requested && stages.unload(stage) {
+            if stage != requested && stages.processor(stage).unload() {
                 tracing::debug!(%stage, "unloaded model while recovering from memory pressure");
             }
         }

@@ -11,7 +11,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{code, machine_text, send_json};
+use super::{languages, machine_text, send_json};
 use crate::{
     Language, Result, TranslationRequest,
     provider::{GOOGLE_CLOUD_API_KEY, credential},
@@ -26,7 +26,7 @@ pub(super) async fn translate_web(
     client: &Client,
     request: &TranslationRequest,
 ) -> Result<Vec<String>> {
-    let (source, target) = languages("google-web", request)?;
+    let (source, target) = languages("google-web", request, language_code)?;
     let texts = request
         .segments
         .iter()
@@ -62,7 +62,7 @@ pub(super) async fn translate_cloud(
 ) -> Result<Vec<String>> {
     let api_key = credential(GOOGLE_CLOUD_API_KEY)
         .with_context(|| format!("{GOOGLE_CLOUD_API_KEY} is required for google-cloud"))?;
-    let (source, target) = languages("google-cloud", request)?;
+    let (source, target) = languages("google-cloud", request, language_code)?;
     let texts = request
         .segments
         .iter()
@@ -89,63 +89,13 @@ pub(super) async fn translate_cloud(
         .collect())
 }
 
-fn languages(
-    provider: &'static str,
-    request: &TranslationRequest,
-) -> Result<(Option<&'static str>, &'static str)> {
-    let source = request
-        .source_language
-        .map(|language| code(provider, language, language_code))
-        .transpose()?;
-    let target = code(provider, request.target_language, language_code)?;
-    Ok((source, target))
-}
-
 fn language_code(language: Language) -> Option<&'static str> {
     use Language::*;
     Some(match language {
-        ChineseSimplified => "zh-CN",
-        ChineseTraditional => "zh-TW",
-        English => "en",
-        French => "fr",
-        Portuguese => "pt-PT",
-        BrazilianPortuguese => "pt",
-        Spanish => "es",
-        Japanese => "ja",
-        Turkish => "tr",
-        Russian => "ru",
-        Arabic => "ar",
-        Korean => "ko",
-        Thai => "th",
-        Italian => "it",
-        German => "de",
-        Vietnamese => "vi",
-        Malay => "ms",
-        Indonesian => "id",
+        ChineseSimplified | ChineseTraditional | Portuguese => language.tag(),
         Filipino => "tl",
-        Hindi => "hi",
-        Polish => "pl",
-        Czech => "cs",
-        Dutch => "nl",
-        Khmer => "km",
-        Burmese => "my",
-        Persian => "fa",
-        Gujarati => "gu",
-        Urdu => "ur",
-        Telugu => "te",
-        Marathi => "mr",
         Hebrew => "iw",
-        Bengali => "bn",
-        Bulgarian => "bg",
-        Tamil => "ta",
-        Ukrainian => "uk",
-        Tibetan => "bo",
-        Kazakh => "kk",
-        Mongolian => "mn",
-        Uyghur => "ug",
-        Cantonese => "yue",
-        Belarusian => "be",
-        Hungarian => "hu",
+        _ => language.primary(),
     })
 }
 

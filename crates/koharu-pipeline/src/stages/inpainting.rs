@@ -73,7 +73,7 @@ impl StageProcessor for Processor {
         self.model.ensure(|| Model::load(self.device)).await
     }
 
-    async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {
+    async fn process(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
         self.model
             .lock()
             .await
@@ -91,22 +91,21 @@ impl Model {
         Ok(Self(Arc::new(Mutex::new(LaMa::load(device).await?))))
     }
 
-    async fn run(&self, input: StageInput) -> Result<koharu_scene::Patch> {
-        let mut prepared = prepare(&input).await?;
-        if prepared.mask.as_raw().iter().all(|value| *value == 0) {
+    async fn run(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
+        let prepared = prepare(input).await?;
+        if prepared.mask.iter().all(|&value| value == 0) {
             return finish(input.scene.edit());
         }
-        let mask = prepared.mask.clone();
-        let original = prepared.original.clone();
-        let source_image = prepared.image.clone();
-        let cleanup = prepared.cleanup.take();
+        let page = input.page;
+        let manual = input.inpainting_mask.is_some();
         let cleanup_entity = prepared.cleanup_entity;
+        let (width, height) = prepared.image.dimensions();
         let model = self.0.clone();
-        let image = tokio_rayon::spawn(move || -> Result<DynamicImage> {
+        let bytes = tokio_rayon::spawn(move || -> Result<Vec<u8>> {
             let model = model
                 .lock()
                 .map_err(|_| anyhow!("LaMa model lock is poisoned"))?;
-            inpaint_tiled(
+            let image = inpaint_tiled(
                 &prepared.image,
                 &prepared.mask,
                 PaperMasks {
@@ -115,9 +114,7 @@ impl Model {
                 },
                 &prepared.flat_fill_regions,
                 LAMA_TILE_CONTEXT,
-                // A fixed-size LaMa engine gets its crop grown with
-                // more page context; mirroring a smaller crop out
-                // to the engine's size would also copy its holes.
+                // Grow fixed-size crops with page context. Mirroring would copy holes.
                 |width, height| model.crop_size(width, height),
                 |image, mask| {
                     Ok(DynamicImage::ImageRgb8(model.inference(
@@ -126,11 +123,29 @@ impl Model {
                         &InpaintRequest::default(),
                     )?))
                 },
-            )
+            )?;
+            drop(model);
+            let source = prepared.image.to_rgb8();
+            let mut overlay = prepared
+                .cleanup
+                .filter(|_| manual)
+                .unwrap_or_else(|| RgbaImage::new(width, height));
+            // Keep halo repairs opaque so linear sampling cannot reveal the artwork below.
+            for (((target, generated), original), &mask) in overlay
+                .pixels_mut()
+                .zip(image.pixels())
+                .zip(source.pixels())
+                .zip(prepared.mask.iter())
+            {
+                if mask >= 127 || generated != original {
+                    *target = Rgba([generated[0], generated[1], generated[2], 255]);
+                }
+            }
+            let mut bytes = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(overlay).write_to(&mut bytes, ImageFormat::Png)?;
+            Ok(bytes.into_inner())
         })
         .await?;
-        let page = input.page;
-        let manual = input.inpainting_mask.is_some();
         let mut edit = if manual {
             input.scene.edit()
         } else {
@@ -141,30 +156,6 @@ impl Model {
             edit.observe::<RasterLayer>(entity)?;
             edit.observe_assets(entity)?;
         }
-        let source_rgb = source_image.to_rgb8();
-        let image = image.to_rgb8();
-        if image.dimensions() != original.dimensions() || image.dimensions() != mask.dimensions() {
-            bail!("inpainted image dimensions do not match page {page}");
-        }
-        let mut overlay = if manual {
-            cleanup.unwrap_or_else(|| RgbaImage::new(image.width(), image.height()))
-        } else {
-            RgbaImage::new(image.width(), image.height())
-        };
-        for (x, y, target) in overlay.enumerate_pixels_mut() {
-            let generated = image.get_pixel(x, y);
-            if mask.get_pixel(x, y)[0] < 127 && generated == source_rgb.get_pixel(x, y) {
-                continue;
-            }
-            // Keep the complete cleanup mask (including 1-6 px exterior halo repairs)
-            // opaque. Transparent texels next to edited pixels let linear canvas
-            // sampling reveal the artwork below.
-            *target = Rgba([generated[0], generated[1], generated[2], 255]);
-        }
-        let mut bytes = Cursor::new(Vec::new());
-        let width = overlay.width();
-        let height = overlay.height();
-        DynamicImage::ImageRgba8(overlay).write_to(&mut bytes, ImageFormat::Png)?;
         let cleanup_entity = if let Some(entity) = cleanup_entity {
             if manual {
                 let mut layer = input
@@ -199,7 +190,7 @@ impl Model {
             cleanup_entity,
             &AssetRole::new("source")?,
             AssetInput::new(
-                bytes.into_inner(),
+                bytes,
                 "image/png",
                 AssetMetadata {
                     width: Some(width),
@@ -263,7 +254,6 @@ fn flat_fill_regions(input: &StageInput, width: u32, height: u32) -> Result<Vec<
 
 struct InpaintInput {
     image: Arc<DynamicImage>,
-    original: Arc<DynamicImage>,
     cleanup_entity: Option<koharu_scene::EntityId>,
     cleanup: Option<RgbaImage>,
     mask: GrayImage,
@@ -298,16 +288,14 @@ async fn prepare(input: &StageInput) -> Result<InpaintInput> {
     {
         bail!("cleanup layer dimensions do not match page {page}");
     }
-    let source = if input.inpainting_mask.is_some() {
-        if let Some(cleanup) = cleanup.as_ref() {
-            let mut composite = original.to_rgba8();
-            image::imageops::overlay(&mut composite, cleanup, 0, 0);
-            Arc::new(DynamicImage::ImageRgba8(composite))
-        } else {
-            original.clone()
-        }
+    let source = if input.inpainting_mask.is_some()
+        && let Some(cleanup) = &cleanup
+    {
+        let mut composite = original.to_rgba8();
+        image::imageops::overlay(&mut composite, cleanup, 0, 0);
+        Arc::new(DynamicImage::ImageRgba8(composite))
     } else {
-        original.clone()
+        original
     };
     let mut mask = GrayImage::new(source.width(), source.height());
     let mut text_mask = GrayImage::new(source.width(), source.height());
@@ -353,7 +341,6 @@ async fn prepare(input: &StageInput) -> Result<InpaintInput> {
     }
     Ok(InpaintInput {
         image: source,
-        original,
         cleanup_entity,
         cleanup,
         mask,
@@ -400,7 +387,7 @@ fn inpaint_tiled(
     context: u32,
     crop_size: impl Fn(u32, u32) -> Option<(u32, u32)>,
     mut inference: impl FnMut(&DynamicImage, &GrayImage) -> Result<DynamicImage>,
-) -> Result<DynamicImage> {
+) -> Result<RgbImage> {
     ensure!(
         [mask, paper_masks.text, paper_masks.covered]
             .iter()
@@ -421,7 +408,7 @@ fn inpaint_tiled(
         flat_fill_regions,
     );
     if pending_mask.iter().all(|&value| value < 127) {
-        return Ok(DynamicImage::ImageRgb8(output));
+        return Ok(output);
     }
     let (component_labels, mut tiles) = inpaint_tiles(&pending_mask, context);
     for tile in &mut tiles {
@@ -438,9 +425,9 @@ fn inpaint_tiled(
             image::imageops::crop_imm(&output, left, top, crop_width, crop_height).to_image();
         let crop_mask = crop_tile_mask(&pending_mask, tile);
 
-        let generated = inference(&DynamicImage::ImageRgb8(crop_image.clone()), &crop_mask)?;
+        let generated = inference(&DynamicImage::ImageRgb8(crop_image), &crop_mask)?;
         let generated = if generated.dimensions() == (crop_width, crop_height) {
-            generated.to_rgb8()
+            generated.into_rgb8()
         } else {
             generated
                 .resize_exact(
@@ -448,18 +435,17 @@ fn inpaint_tiled(
                     crop_height,
                     image::imageops::FilterType::Lanczos3,
                 )
-                .to_rgb8()
+                .into_rgb8()
         };
         composite_generated(
             &mut output,
             &mut pending_mask,
             &component_labels,
             tile,
-            &crop_image,
             &generated,
         );
     }
-    Ok(DynamicImage::ImageRgb8(output))
+    Ok(output)
 }
 
 /// The detected balloon and its readable paper, rasterized once for all components.
@@ -898,7 +884,6 @@ fn composite_generated(
     pending_mask: &mut GrayImage,
     labels: &ImageBuffer<Luma<u32>, Vec<u32>>,
     tile: &InpaintTile,
-    crop_image: &RgbImage,
     generated: &RgbImage,
 ) {
     let [left, top, right, bottom] = tile.crop;
@@ -934,10 +919,7 @@ fn composite_generated(
             {
                 continue;
             }
-            let pred = *generated.get_pixel(x - left, y - top);
-            if pred != *crop_image.get_pixel(x - left, y - top) {
-                output.put_pixel(x, y, pred);
-            }
+            output.put_pixel(x, y, *generated.get_pixel(x - left, y - top));
         }
     }
 }
@@ -987,17 +969,11 @@ mod tests {
         let page = page.unwrap();
         let mut transient = GrayImage::new(8, 8);
         transient.put_pixel(3, 4, Luma([255]));
-        let input = StageInput::new(
-            snapshot,
+        let mut input = StageInput::new(snapshot, page);
+        input.inpainting_mask = Some(crate::InpaintingMask {
             page,
-            None,
-            None,
-            Arc::new(crate::ImageCache::default()),
-            Some(crate::InpaintingMask {
-                page,
-                png: encode(&DynamicImage::ImageLuma8(transient)).into(),
-            }),
-        );
+            png: encode(&DynamicImage::ImageLuma8(transient)).into(),
+        });
 
         let prepared = prepare(&input).await.unwrap();
         assert_eq!(prepared.mask.get_pixel(3, 4), &Luma([255]));
@@ -1044,25 +1020,12 @@ mod tests {
             .unwrap();
         let snapshot = session.commit(patch).await.unwrap().snapshot;
         let page = page.unwrap();
-        let automatic = StageInput::new(
-            snapshot.clone(),
+        let automatic = StageInput::new(snapshot.clone(), page);
+        let mut manual = StageInput::new(snapshot, page);
+        manual.inpainting_mask = Some(crate::InpaintingMask {
             page,
-            None,
-            None,
-            Arc::new(crate::ImageCache::default()),
-            None,
-        );
-        let manual = StageInput::new(
-            snapshot,
-            page,
-            None,
-            None,
-            Arc::new(crate::ImageCache::default()),
-            Some(crate::InpaintingMask {
-                page,
-                png: Arc::<[u8]>::from([]),
-            }),
-        );
+            png: Arc::<[u8]>::from([]),
+        });
         let processor = Processor::new(koharu_ml::Device::Cpu);
 
         assert!(processor.skip(&automatic).unwrap());
@@ -1108,8 +1071,7 @@ mod tests {
                 Ok(DynamicImage::new_rgb8(1, 1))
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
 
         assert_eq!(calls, 0);
         assert!(output.pixels().all(|pixel| *pixel == Rgb([240, 241, 242])));
@@ -1166,8 +1128,7 @@ mod tests {
                 Ok(tile.clone())
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
         assert_eq!(calls, 1);
         assert!((31..65).all(|x| output.get_pixel(x, 48) == &ink));
     }
@@ -1237,8 +1198,7 @@ mod tests {
             |_, _| None,
             |_, _| panic!("a detached outline does not require inference"),
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
         for (x, y, pixel) in output.enumerate_pixels() {
             let expected = if (x, y) == (7, 16) { 0 } else { 255 };
             assert_eq!(*pixel, Rgb([expected; 3]));
@@ -1291,8 +1251,7 @@ mod tests {
                 )))
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
         assert_eq!(calls, 1);
         assert_eq!(output.get_pixel(26, 26), &Rgb([250; 3]));
         assert_eq!(output.get_pixel(76, 26), &Rgb([198, 210, 230]));
@@ -1357,8 +1316,7 @@ mod tests {
                 Ok(tile.clone())
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
         assert_eq!(calls, 1);
         assert_eq!(output.get_pixel(10, 10), &Rgb([225; 3]));
     }
@@ -1395,8 +1353,7 @@ mod tests {
             |_, _| None,
             |_, _| panic!("flat paper requires no inference"),
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
         for (x, y, pixel) in output.enumerate_pixels() {
             let outside = (16..24).contains(&x) && (8..16).contains(&y);
             assert_eq!(*pixel, if outside { ink } else { paper });
@@ -1477,8 +1434,7 @@ mod tests {
                 Ok(DynamicImage::new_rgb8(1, 1))
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
 
         assert_eq!(calls, 0);
         assert_eq!(output.get_pixel(45, 50), &Rgb([245, 245, 245]));
@@ -1521,8 +1477,7 @@ mod tests {
                 Ok(DynamicImage::ImageRgb8(out))
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
 
         assert_eq!(calls, 1);
         assert_eq!(output.get_pixel(500, 500), &Rgb([1, 2, 3]));
@@ -1560,8 +1515,7 @@ mod tests {
                 Ok(DynamicImage::ImageRgb8(out))
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
 
         assert_eq!(output.get_pixel(28, 28), &Rgb([10, 20, 30]));
         assert_eq!(output.get_pixel(21, 28), &Rgb([200, 200, 200]));
@@ -1681,8 +1635,7 @@ mod tests {
                 )))
             },
         )
-        .unwrap()
-        .to_rgb8();
+        .unwrap();
 
         assert_eq!(calls, 2);
         assert_eq!(output.get_pixel(10, 10), &Rgb([1, 2, 3]));

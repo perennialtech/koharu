@@ -7,7 +7,7 @@ mod supervisor;
 mod wire;
 mod worker;
 
-use std::{future::Future, net::SocketAddr, time::Duration};
+use std::{future::Future, io::Write, net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -93,17 +93,34 @@ fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    if arguments.worker {
-        worker::main(&arguments);
-    }
+    let worker = arguments.worker;
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(anyhow::Error::from)
-        .and_then(|runtime| runtime.block_on(serve(arguments)));
-    if let Err(error) = result {
-        eprintln!("Error: {error:?}");
-        std::process::exit(1);
+        .and_then(|runtime| {
+            if worker {
+                runtime.block_on(worker::run(&arguments))
+            } else {
+                runtime.block_on(serve(arguments))
+            }
+        });
+    let code = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            1
+        }
+    };
+    if worker {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: the worker has finished. Skip LibTorch and driver destructors
+        // that can race with native threads still using those libraries.
+        unsafe { libc::_exit(code) }
+    }
+    if code != 0 {
+        std::process::exit(code);
     }
 }
 

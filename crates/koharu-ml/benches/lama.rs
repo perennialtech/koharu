@@ -1,3 +1,7 @@
+//! SHA-256 digests for the 3840×2074 fixtures credited in the workspace README.
+//! - image_4k.jpg  1b6c0a50f8a4a5101d745bda7ee311abb3f4ee011433c71f83e71a9f718eec7a
+//! - mask_4k.png   53f772430d81b5ded3f0b243641b5595d921c37da3fd8f026036090a98d5bb57
+
 use std::{hint::black_box, path::PathBuf, time::Duration};
 
 use anyhow::Result;

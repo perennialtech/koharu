@@ -21,14 +21,13 @@ use crate::{
 #[derive(Clone, Debug)]
 struct Head {
     slot: Slot,
-    stored: Arc<StoredState>,
+    state: State,
 }
 
 struct Inner {
-    root: PathBuf,
     blobs: Arc<BlobStore>,
     head: RwLock<Head>,
-    writer: Mutex<()>,
+    writer: Arc<Mutex<()>>,
 }
 
 /// One open project. Clones share the same writer lock and durable head.
@@ -42,9 +41,9 @@ impl std::fmt::Debug for Session {
         let head = self.inner.head.read();
         formatter
             .debug_struct("Session")
-            .field("document", &head.stored.document)
-            .field("revision", &head.stored.revision)
-            .field("root", &self.inner.root)
+            .field("document", &head.state.document)
+            .field("revision", &head.state.revision)
+            .field("root", &self.inner.blobs.root)
             .finish_non_exhaustive()
     }
 }
@@ -122,7 +121,7 @@ impl Session {
     #[tracing::instrument(level = "info", skip_all, fields(path = %path.as_ref().display()))]
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_owned();
-        tokio::task::spawn_blocking(move || open_project(path, None))
+        tokio::task::spawn_blocking(move || open_project(path))
             .await
             .context("project open task failed")?
     }
@@ -143,24 +142,26 @@ impl Session {
 
     #[must_use]
     pub fn document_id(&self) -> DocumentId {
-        self.inner.head.read().stored.document
+        self.inner.head.read().state.document
     }
 
     #[must_use]
     pub fn revision(&self) -> Revision {
-        self.inner.head.read().stored.revision
+        self.inner.head.read().state.revision
     }
 
     pub async fn load(&self) -> Result<State> {
-        let stored = self.inner.head.read().stored.clone();
-        let referenced = stored.blobs.iter().copied().collect();
-        let blobs = self.inner.blobs.durable_scope(referenced)?;
-        Ok(State {
-            document: stored.document,
-            revision: stored.revision,
-            payload: Bytes::from(stored.payload.clone()),
-            blobs,
+        let state = self.inner.head.read().state.clone();
+        if state.blobs.is_empty() {
+            return Ok(state);
+        }
+        let store = self.inner.blobs.clone();
+        tokio::task::spawn_blocking(move || {
+            store.verify_references(state.blobs.ids())?;
+            Ok(state)
         })
+        .await
+        .context("project validation task failed")?
     }
 
     /// Publishes all missing blob contents and then the complete state. The
@@ -177,61 +178,52 @@ impl Session {
             return Err(Error::invalid("state blobs belong to another session"));
         }
 
-        let _writer = self.inner.writer.lock().await;
-        let current = self.inner.head.read().clone();
-        if state.revision <= current.stored.revision {
-            return Err(Error::RevisionConflict {
-                current: current.stored.revision,
-                proposed: state.revision,
-            });
-        }
-
-        let root = self.inner.root.clone();
-        let store = self.inner.blobs.clone();
-        let blobs = state.blobs.clone();
-        let document = state.document;
-        let revision = state.revision;
-        let payload = state.payload.clone();
-        let slot = current.slot.other();
-        let stored = tokio::task::spawn_blocking(move || {
-            store.persist(&blobs)?;
-            let stored = StoredState {
-                document,
-                revision,
-                blobs: blobs.ids().collect(),
-                payload: payload.to_vec(),
+        let inner = self.inner.clone();
+        let writer = inner.writer.clone().lock_owned().await;
+        let mut state = state.clone();
+        tokio::task::spawn_blocking(move || {
+            // Keep publication serialized even if the caller drops its future.
+            let _writer = writer;
+            let current = inner.head.read();
+            if state.revision <= current.state.revision {
+                return Err(Error::RevisionConflict {
+                    current: current.state.revision,
+                    proposed: state.revision,
+                });
+            }
+            let slot = current.slot.other();
+            drop(current);
+            state.blobs = inner.blobs.persist(&state.blobs)?;
+            format::save(
+                &inner.blobs.root,
+                slot,
+                &StoredState {
+                    document: state.document,
+                    revision: state.revision,
+                    blobs: state.blobs.ids().collect(),
+                    payload: state.payload.to_vec(),
+                },
+            )?;
+            *inner.head.write() = Head {
+                slot,
+                state: state.clone(),
             };
-            format::save(&root, slot, &stored)?;
-            Ok::<_, Error>(stored)
+            Ok(state)
         })
         .await
-        .context("project save task failed")??;
-
-        self.inner.head.write().clone_from(&Head {
-            slot,
-            stored: Arc::new(stored),
-        });
-        let durable = self
-            .inner
-            .blobs
-            .scope(state.blobs.ids().collect(), BTreeMap::new())?;
-        Ok(State {
-            document,
-            revision,
-            payload: state.payload.clone(),
-            blobs: durable,
-        })
+        .context("project save task failed")?
     }
 
     #[tracing::instrument(level = "info", skip_all)]
     pub async fn collect_garbage(&self) -> Result<GcReport> {
-        let _writer = self.inner.writer.lock().await;
-        let root = self.inner.root.clone();
-        let store = self.inner.blobs.clone();
+        let inner = self.inner.clone();
+        let writer = inner.writer.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
+            let _writer = writer;
+            let store = &inner.blobs;
             let mut saved = BTreeSet::new();
             for slot in [Slot::A, Slot::B] {
-                if let Ok(Some(state)) = format::load(&root, slot) {
+                if let Ok(Some(state)) = format::load(&store.root, slot) {
                     saved.extend(state.blobs);
                 }
             }
@@ -250,10 +242,10 @@ fn create_project(
     temporary: Option<TempDir>,
 ) -> Result<Session> {
     fs::create_dir_all(root.join("blobs"))?;
+    let lock = lock_project(&root)?;
     if format::path(&root, Slot::A).try_exists()? || format::path(&root, Slot::B).try_exists()? {
         return Err(Error::invalid("project already contains a state"));
     }
-    let lock = lock_project(&root)?;
     let stored = StoredState {
         document,
         revision: Revision::ZERO,
@@ -261,29 +253,23 @@ fn create_project(
         payload: payload.to_vec(),
     };
     format::save(&root, Slot::A, &stored)?;
-    Ok(Session {
-        inner: Arc::new(Inner {
-            blobs: Arc::new(BlobStore::new(root.clone(), lock, temporary)),
-            root,
-            head: RwLock::new(Head {
-                slot: Slot::A,
-                stored: Arc::new(stored),
-            }),
-            writer: Mutex::new(()),
-        }),
-    })
+    assemble(
+        Arc::new(BlobStore::new(root, lock, temporary)),
+        Slot::A,
+        stored,
+    )
 }
 
-fn open_project(root: PathBuf, temporary: Option<TempDir>) -> Result<Session> {
+fn open_project(root: PathBuf) -> Result<Session> {
     if !root.is_dir() {
         return Err(Error::NotAProject);
     }
     let lock = lock_project(&root)?;
-    let store = Arc::new(BlobStore::new(root.clone(), lock, temporary));
+    let store = Arc::new(BlobStore::new(root, lock, None));
     let mut candidates = Vec::new();
     let mut first_error = None;
     for slot in [Slot::A, Slot::B] {
-        match format::load(&root, slot) {
+        match format::load(&store.root, slot) {
             Ok(Some(state)) => candidates.push((slot, state)),
             Ok(None) => {}
             Err(error) => {
@@ -292,24 +278,29 @@ fn open_project(root: PathBuf, temporary: Option<TempDir>) -> Result<Session> {
         }
     }
     candidates.sort_by_key(|(_, state)| std::cmp::Reverse(state.revision));
-    let mut selected = None;
-    for (slot, state) in candidates {
-        let ids = state.blobs.iter().copied().collect();
-        if store.verify_references(&ids).is_ok() {
-            selected = Some((slot, state));
-            break;
+    for (slot, stored) in candidates {
+        if store
+            .verify_references(stored.blobs.iter().copied())
+            .is_ok()
+        {
+            return assemble(store, slot, stored);
         }
     }
-    let (slot, stored) = selected.ok_or_else(|| first_error.unwrap_or(Error::NotAProject))?;
+    Err(first_error.unwrap_or(Error::NotAProject))
+}
+
+fn assemble(store: Arc<BlobStore>, slot: Slot, stored: StoredState) -> Result<Session> {
+    let state = State {
+        document: stored.document,
+        revision: stored.revision,
+        payload: Bytes::from(stored.payload),
+        blobs: store.scope(stored.blobs.into_iter().collect(), BTreeMap::new())?,
+    };
     Ok(Session {
         inner: Arc::new(Inner {
-            root,
             blobs: store,
-            head: RwLock::new(Head {
-                slot,
-                stored: Arc::new(stored),
-            }),
-            writer: Mutex::new(()),
+            head: RwLock::new(Head { slot, state }),
+            writer: Arc::default(),
         }),
     })
 }

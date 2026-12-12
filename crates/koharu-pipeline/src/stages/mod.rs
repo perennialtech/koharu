@@ -18,44 +18,27 @@ pub use detection::{
 
 use crate::{Bounds, ImageCache, InpaintingMask, PipelineConfig, RequestTranslation, Stage};
 
-#[derive(Clone)]
 pub(crate) struct StageInput {
-    scene: koharu_scene::Snapshot,
-    page: EntityId,
-    entities: Option<Arc<BTreeSet<EntityId>>>,
-    region: Option<Bounds>,
-    images: Arc<ImageCache>,
-    inpainting_mask: Option<InpaintingMask>,
-    translation: Option<RequestTranslation>,
+    pub scene: Snapshot,
+    pub page: EntityId,
+    pub entities: Option<Arc<BTreeSet<EntityId>>>,
+    pub region: Option<Bounds>,
+    pub images: Arc<ImageCache>,
+    pub inpainting_mask: Option<InpaintingMask>,
+    pub translation: Option<RequestTranslation>,
 }
 
 impl StageInput {
-    pub(crate) fn new(
-        scene: Snapshot,
-        page: EntityId,
-        entities: Option<Arc<BTreeSet<EntityId>>>,
-        region: Option<Bounds>,
-        images: Arc<ImageCache>,
-        inpainting_mask: Option<InpaintingMask>,
-    ) -> Self {
+    pub(crate) fn new(scene: Snapshot, page: EntityId) -> Self {
         Self {
             scene,
             page,
-            entities,
-            region,
-            images,
-            inpainting_mask,
+            entities: None,
+            region: None,
+            images: Arc::default(),
+            inpainting_mask: None,
             translation: None,
         }
-    }
-
-    pub(crate) fn with_translation(mut self, options: Option<RequestTranslation>) -> Self {
-        self.translation = options;
-        self
-    }
-
-    pub(crate) fn page(&self) -> EntityId {
-        self.page
     }
 
     async fn require_page_image(&self) -> Result<Arc<DynamicImage>> {
@@ -78,14 +61,14 @@ impl StageInput {
 }
 
 #[async_trait]
-trait StageProcessor: Send + Sync {
+pub(crate) trait StageProcessor: Send + Sync {
     fn model(&self) -> &'static str;
     fn skip(&self, _input: &StageInput) -> Result<bool> {
         Ok(false)
     }
     fn unload(&self) -> bool;
     async fn load(&self) -> Result<()>;
-    async fn process(&self, input: StageInput) -> Result<Patch>;
+    async fn process(&self, input: &StageInput) -> Result<Patch>;
 }
 
 pub(crate) struct Stages {
@@ -109,33 +92,13 @@ impl Stages {
         }
     }
 
-    fn processor(&self, stage: Stage) -> &dyn StageProcessor {
+    pub(crate) fn processor(&self, stage: Stage) -> &dyn StageProcessor {
         match stage {
             Stage::Detection => &self.detection,
             Stage::Ocr => &self.ocr,
             Stage::Translation => &self.translation,
             Stage::Inpainting => &self.inpainting,
         }
-    }
-
-    pub(crate) fn model(&self, stage: Stage) -> &'static str {
-        self.processor(stage).model()
-    }
-
-    pub(crate) fn skip(&self, stage: Stage, input: &StageInput) -> Result<bool> {
-        self.processor(stage).skip(input)
-    }
-
-    pub(crate) async fn load(&self, stage: Stage) -> Result<()> {
-        self.processor(stage).load().await
-    }
-
-    pub(crate) async fn process(&self, stage: Stage, input: StageInput) -> Result<Patch> {
-        self.processor(stage).process(input).await
-    }
-
-    pub(crate) fn unload(&self, stage: Stage) -> bool {
-        self.processor(stage).unload()
     }
 }
 
@@ -178,7 +141,7 @@ mod tests {
         );
 
         assert_eq!(
-            Stage::ALL.map(|stage| stages.model(stage)),
+            Stage::ALL.map(|stage| stages.processor(stage).model()),
             [
                 "koharu-layout-rfdetr-seg-2xl",
                 "hayai-ocr",

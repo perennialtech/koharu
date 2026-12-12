@@ -339,12 +339,12 @@ mod translation {
             ),
         ] {
             let (base, page) = page_with_text(source).await?;
-            let input = StageInput::new(base.clone(), page, None, None, Default::default(), None)
-                .with_translation(Some(RequestTranslation {
-                    target_language: koharu_translator::Language::English,
-                    engines: Some(engines),
-                    instructions: None,
-                }));
+            let mut input = StageInput::new(base.clone(), page);
+            input.translation = Some(RequestTranslation {
+                target_language: koharu_translator::Language::English,
+                engines: Some(engines),
+                instructions: None,
+            });
             let serve = async {
                 for (path, status, body) in responses {
                     let mut socket = accept_request(&listener, path).await?;
@@ -359,7 +359,7 @@ mod translation {
                 Ok::<_, std::io::Error>(())
             };
             let (patch, served) = timeout(Duration::from_secs(5), async {
-                tokio::join!(stages.process(Stage::Translation, input), serve)
+                tokio::join!(stages.processor(Stage::Translation).process(&input), serve)
             })
             .await?;
             served?;

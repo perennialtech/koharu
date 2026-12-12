@@ -40,11 +40,13 @@ struct Args {
     /// Raw JSONL/gzip files, or directories of raw dumps in sorted order.
     #[arg(long, required = true, num_args = 1..)]
     raw_dumps: Vec<PathBuf>,
-    /// One or more image root directories (searched in order, including nested shards).
+    /// Search image roots in order, trying path suffixes and then unique nested filenames.
     #[arg(long, required = true, num_args = 1..)]
     images_dir: Vec<PathBuf>,
+    /// Count and skip missing pages instead of stopping the replay.
     #[arg(long)]
     allow_missing_images: bool,
+    /// Write JSONL records, compressed for a .gz destination.
     #[arg(long)]
     out: PathBuf,
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..))]
@@ -52,14 +54,17 @@ struct Args {
     /// Cap input records, including skipped images.
     #[arg(long)]
     max_pages: Option<usize>,
+    /// Filter comic detector bubbles during fusion. RF-DETR thresholds come from the dumps.
     #[arg(long, default_value_t = 0.40)]
     bubble_threshold: f32,
     #[arg(long, value_enum, default_value = "default")]
     config: Fusion,
     #[arg(long, default_value = "unknown")]
     build_sha: String,
+    /// Include crop-local row-major text and sound-effect mask runs, starting with background.
     #[arg(long)]
     emit_mask_rle: bool,
+    /// Transform the replay image while keeping the on-disk digest and codec.
     #[arg(long, value_enum, default_value = "none")]
     perturb: Perturb,
     /// Rasterize three English samples with local fonts and a WGPU adapter.

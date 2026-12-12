@@ -1,34 +1,21 @@
 # Koharu
 
-Koharu is a headless manga translation server. Send it a JPEG, PNG, or WebP page over HTTP and get back a translated PNG. Layout detection, OCR, cleanup, and typesetting run locally on an NVIDIA GPU; translation goes to whichever machine-translation service or vision LLM you configure.
+Koharu translates manga pages over HTTP. Upload a JPEG, PNG, or WebP page and download a translated PNG. Detection, OCR, cleanup, and lettering run locally. **Translation sends recognized text to the selected service.** Vision models also receive the page image.
 
-## How the pipeline works
+## Start the server
 
-1. RF-DETR finds panels, text masks, and bubbles. A second comic detector supplies additional bubble proposals. The pipeline matches text to bubbles and orders it by panel and page geometry.
-2. Source-ink masks guide cleanup and measurements of writing direction, color, outlines, scale, and tilt.
-3. [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova) reads de-tilted crops with neighboring text masked out.
-4. The configured translation engines run in order until one returns a complete translation. Vision-capable engines also receive the page image and optional instructions.
-5. The pipeline fills plain-paper bubbles locally and uses LaMa on illustrated regions. The renderer fits translated text to the page and bubble geometry, then exports a PNG on the CPU.
-
-## Docker
-
-Requires Docker, an NVIDIA GPU driver, and the NVIDIA Container Toolkit (`linux/amd64`). Published images live at `ghcr.io/perennialtech/koharu:latest` (plus `v*` and commit-SHA tags). Model weights and managed ML runtimes are downloaded on first use into `/var/cache/koharu`, so mount a persistent writable volume there.
-
-### Docker Compose
-
-[`compose.yaml`](compose.yaml) runs the container unprivileged with a read-only root filesystem, dropped capabilities, and port `8080` bound only to loopback:
+On Linux x86-64, install Docker, an NVIDIA GPU driver, and the NVIDIA Container Toolkit. Run these commands from the repository root.
 
 ```sh
 docker compose up -d
 docker compose logs -f koharu
 ```
 
-Build from a local checkout with `docker compose up --build -d`, and stop with `docker compose down` (the `koharu-cache` volume is kept).
+[Compose](compose.yaml) binds port 8080 to loopback and keeps downloaded runtimes and weights in the `koharu-cache` volume. The first translation may take longer while models download. Use `docker compose down` to stop the server and keep the cache, or `docker compose up --build -d` to build locally.
 
-### Docker run
+You can also run the published image without a checkout.
 
 ```sh
-docker volume create koharu-cache
 docker run --rm --name koharu --gpus all \
   --publish 127.0.0.1:8080:8080 \
   --cap-drop ALL --security-opt no-new-privileges \
@@ -37,43 +24,31 @@ docker run --rm --name koharu --gpus all \
   ghcr.io/perennialtech/koharu:latest
 ```
 
-To build locally instead of pulling, run `docker build -f Containerfile -t koharu .` and replace the image name above with `koharu`.
+The server has **no authentication or TLS**. Keep it on loopback or place it behind an authenticated HTTPS reverse proxy.
 
-### Security
+## Translate a page
 
-The server has **no authentication or TLS**. Keep port `8080` on `127.0.0.1` and put it behind a reverse proxy with authentication and TLS if you need remote access. Pass API keys via environment variables (Compose forwards the documented ones automatically; with `docker run`, pass `--env NAME` without putting secrets on the command line).
-
-## HTTP API
-
-Interactive docs are served at [http://127.0.0.1:8080/docs/](http://127.0.0.1:8080/docs/) with the OpenAPI schema at `/openapi.json`.
-
-| Endpoint | Purpose |
-| --- | --- |
-| `GET /translators` | List available translation engines and the server's default failover order. |
-| `POST /translations` | Submit a multipart form with `image` (JPEG, PNG, or WebP), optional `target_language` (default `en`), optional `instructions` (used by LLM engines), and repeatable `translator` fields for failover order. Returns a job ID and `Location` header. |
-| `GET /translations/{id}` | Poll job state and get `result_url` once finished. |
-| `GET /translations/{id}/events` | Stream live stage progress over SSE. |
-| `GET /translations/{id}/result` | Download the translated PNG. |
-| `POST /translations/{id}/cancel` | Request cancellation of a queued or running job. |
-
-Koharu processes one job at a time and continues running after a client disconnects. Jobs and results are held in memory and expire one hour after reaching a terminal state (or on server restart).
-
-## Configuration
-
-Run `koharu-server --help` (or `docker run --rm ghcr.io/perennialtech/koharu:latest --help`) for every flag, environment variable, and provider API key.
-
-With no configuration, Koharu defaults to `google-web` falling back to `microsoft-edge`. Neither requires an account. Every translation engine is a remote service: recognized text is sent to the engine you choose, and LLM engines also receive the page image. Callers can pick engines by name per request, while LLM model selection stays fixed to the server configuration.
-
-For key-free DeepL via DeepLX, uncomment the `deeplx` service in [`compose.yaml`](compose.yaml) (internal to the Compose network with no published host port) and set:
+Open the [interactive API](http://127.0.0.1:8080/docs/) or submit a page with curl.
 
 ```sh
-KOHARU_DEEPLX_BASE_URL=http://deeplx:1188
-KOHARU_TRANSLATORS=deeplx
+curl -i -F image=@page.png -F target_language=en http://127.0.0.1:8080/translations
 ```
 
-## Building from source
+Poll the path in the `Location` header on the same server. When the job finishes, download the PNG from `result_url`. Koharu processes one job at a time. Disconnecting leaves the job running. Download results within one hour of completion and before restarting the server.
 
-On Linux, install Rust 1.99+, Clang, `libclang`, and Fontconfig. On Ubuntu 24.04:
+The [OpenAPI schema](http://127.0.0.1:8080/openapi.json) covers progress events, cancellation, and all request fields.
+
+## Choose translation engines
+
+The default engines need no account. [List available engines](http://127.0.0.1:8080/translators) to see the server's failover order. To override it for one page, repeat the `translator` form field in the order you want. Model selection stays on the server.
+
+Run `koharu-server --help` or `docker run --rm ghcr.io/perennialtech/koharu:latest --help` for provider names, credentials, and settings. Export keys in the host environment. Compose forwards them automatically. With `docker run`, pass `--env NAME` before the image name to keep values out of the command line.
+
+For DeepLX, uncomment its service in [compose.yaml](compose.yaml) and run `KOHARU_DEEPLX_BASE_URL=http://deeplx:1188 KOHARU_TRANSLATORS=deeplx docker compose up -d`. DeepLX stays on the Compose network.
+
+## Build and develop
+
+Install Rust 1.99 or newer, Clang, libclang, and Fontconfig. These commands assume Ubuntu 24.04 and an existing Rust installation.
 
 ```sh
 sudo apt-get install clang libclang-dev libfontconfig1
@@ -81,12 +56,12 @@ LIBCLANG_PATH=/usr/lib/llvm-18/lib cargo build --locked -p koharu-server
 ./target/debug/koharu-server --listen 127.0.0.1:8080
 ```
 
-Set `LIBCLANG_PATH` to your distro's `libclang` directory if it differs.
+Adjust `LIBCLANG_PATH` for your distribution. For contribution rules and the CI check, see [AGENTS.md](AGENTS.md).
 
-## Development
-
-See [AGENTS.md](AGENTS.md) for repository rules and `./scripts/check.sh` (the command CI runs).
+Library callers can use [Pipeline::load](crates/koharu-pipeline/src/lib.rs) for TOML settings in `~/.koharu/config.toml`. To replay recorded detections without running the detectors, use `cargo run -p koharu-pipeline --example detection_fuzz -- --help` for proposal scoring or `cargo run -p koharu-pipeline --example production_replay -- --help` for page processing and render audits. Use the same installed fonts and WGPU backend when comparing audits.
 
 ## License
 
-Copyright 2025–2026 Mayo Takanashi and Koharu contributors. Dual-licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+Copyright 2025–2026 Mayo Takanashi and Koharu contributors. Choose [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
+
+The [LaMa benchmark](crates/koharu-ml/benches/lama.rs) records SHA-256 digests for its fixtures. The [fixture files](crates/koharu-ml/benches/fixtures/inpaint) include the 3840-pixel rendition of [*Landscape*](https://commons.wikimedia.org/wiki/File:MET_LC-51_95_002.jpg), attributed to Kanō Motonobu and contributed by the Metropolitan Museum of Art (CC0 1.0), and a nearest-neighbor resize of [mask_1.png](https://github.com/enesmsahin/simple-lama-inpainting/blob/main/tests/data/mask_1.png) to 3840×2074 (Apache 2.0).

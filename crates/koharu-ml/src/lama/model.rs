@@ -30,10 +30,10 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(config: &FFCResNetGeneratorConfig, device: Device) -> Self {
+    pub fn new(config: &FFCResNetGeneratorConfig, device: Device, kind: Kind) -> Self {
         let mut halo_vs = nn::VarStore::new(device);
         let mut backbone_vs = nn::VarStore::new(device);
-        crate::backend::set_precision(&mut backbone_vs);
+        backbone_vs.set_kind(kind);
         let halo_net = HaloDetectorUNet::new(&(halo_vs.root() / "halo_net"));
         let generator = FFCResNetGenerator::new(&(backbone_vs.root() / "backbone"), config);
         halo_vs.freeze();

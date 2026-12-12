@@ -16,14 +16,10 @@ mod tensorrt;
 use crate::backend::torch_device;
 use anyhow::{Context, Result, ensure};
 use image::DynamicImage;
-use koharu_torch::{Device, Kind};
+use koharu_torch::Device;
 use rayon::prelude::*;
 
-use self::{
-    config::HayaiConfig,
-    model::Model,
-    processor::{ImageProcessor, Tokenizer},
-};
+use self::{config::HayaiConfig, model::Model, processor::Tokenizer};
 
 crate::model_repository!("JustANormalTinkerer/hayai-ocr-v2.7-supernova" @ "b00317ed69fccee5f787187d913fcf8a96f37f65" {
     CONFIG = "config.json",
@@ -43,11 +39,7 @@ pub struct HayaiOcr {
 
 #[derive(Debug)]
 enum Network {
-    Torch {
-        device: Device,
-        model: Box<Model>,
-        processor: ImageProcessor,
-    },
+    Torch { device: Device, model: Box<Model> },
     TensorRt(Box<tensorrt::Network>),
 }
 
@@ -75,25 +67,18 @@ impl HayaiOcr {
             });
         }
 
-        let kind = if device.compute_capability() >= 80 {
-            Kind::BFloat16
-        } else {
-            Kind::Float
-        };
-        let device = torch_device(&device);
+        let (device, kind) = torch_device(device);
         let weights = WEIGHTS
             .resolve()
             .await
             .context("failed to resolve Hayai OCR's weights")?;
         let _guard = koharu_torch::no_grad_guard();
-        let processor = ImageProcessor::new(device);
         let mut model = Model::new(&config, &tokenizer, device, kind)?;
         model.load(&weights)?;
         Ok(Self {
             network: Network::Torch {
                 device,
                 model: Box::new(model),
-                processor,
             },
             tokenizer,
         })
@@ -126,15 +111,11 @@ impl HayaiOcr {
                 }
                 Ok(texts)
             }
-            Network::Torch {
-                device,
-                model,
-                processor,
-            } => recognize_batches(images, |images| {
+            Network::Torch { device, model } => recognize_batches(images, |images| {
                 let _guard = koharu_torch::no_grad_guard();
                 let inputs = images
                     .iter()
-                    .map(|image| processor.preprocess(image))
+                    .map(|image| processor::preprocess(image, *device))
                     .collect::<Result<Vec<_>>>()?;
                 let token_ids = model.generate(&inputs, &self.tokenizer, *device)?;
                 token_ids

@@ -20,4 +20,5 @@ libloading = { workspace = true }
 libc = { workspace = true }
 
 [build-dependencies]
+bindgen = { workspace = true }
 cc = { workspace = true }

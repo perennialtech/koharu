@@ -258,8 +258,12 @@ impl Job {
         input
     }
 
-    pub(crate) fn status(&self) -> Status {
-        self.state.borrow().view.status
+    /// A cancellation can arrive while the page is still being sent to the worker.
+    pub(crate) async fn cancelled(&self) {
+        let _ = self
+            .subscribe()
+            .wait_for(|state| state.view.status == Status::Cancelling)
+            .await;
     }
 
     pub(crate) fn cancel(&self) -> Option<Translation> {
@@ -380,7 +384,9 @@ impl Jobs {
     }
 
     pub(crate) fn shutdown(&self) {
-        self.shutdown.send_replace(true);
+        if self.shutdown.send_replace(true) {
+            return;
+        }
         for job in self.entries.lock().unwrap().values() {
             job.cancel();
         }

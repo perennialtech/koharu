@@ -1,6 +1,5 @@
 mod chat;
 mod deepl;
-mod deeplx;
 mod google;
 mod microsoft;
 
@@ -30,7 +29,7 @@ pub(crate) async fn translate(
         Provider::MicrosoftEdge => microsoft::translate_edge(client, request).await,
         Provider::Azure => microsoft::translate_azure(client, providers, request).await,
         Provider::DeepL => deepl::translate(client, request).await,
-        Provider::DeepLx => deeplx::translate(client, providers, request).await,
+        Provider::DeepLx => deepl::translate_web(client, providers, request).await,
         Provider::OpenAiCompatible => {
             chat::ChatEndpoint::Compatible(
                 providers
@@ -200,13 +199,15 @@ fn api_error(provider: &'static str, status: StatusCode, headers: &HeaderMap, te
     }
 }
 
-/// Maps a language to a provider code, rejecting languages the provider lacks.
-pub(super) fn code(
+fn languages(
     provider: &'static str,
-    language: Language,
-    map: fn(Language) -> Option<&'static str>,
-) -> Result<&'static str> {
-    map(language).ok_or(Error::UnsupportedLanguage { provider, language })
+    request: &TranslationRequest,
+    code: impl Fn(Language) -> Option<&'static str>,
+) -> Result<(Option<&'static str>, &'static str)> {
+    let resolve =
+        |language| code(language).ok_or(Error::UnsupportedLanguage { provider, language });
+    let source = request.source_language.map(resolve).transpose()?;
+    Ok((source, resolve(request.target_language)?))
 }
 
 /// Text for machine-translation services, which treat each line break as a

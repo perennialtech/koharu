@@ -10,7 +10,7 @@ use anyhow::Context;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use super::{code, machine_text, send_json};
+use super::{languages, machine_text, send_json};
 use crate::{
     Language, ProvidersConfig, Result, TranslationRequest,
     provider::{AZURE_API_KEY, credential},
@@ -23,7 +23,7 @@ pub(super) async fn translate_edge(
     client: &Client,
     request: &TranslationRequest,
 ) -> Result<Vec<String>> {
-    let (source, target) = languages("microsoft-edge", request)?;
+    let (source, target) = languages("microsoft-edge", request, language_code)?;
     let texts = request
         .segments
         .iter()
@@ -51,7 +51,7 @@ pub(super) async fn translate_azure(
 ) -> Result<Vec<String>> {
     let api_key = credential(AZURE_API_KEY)
         .with_context(|| format!("{AZURE_API_KEY} is required for azure"))?;
-    let (source, target) = languages("azure", request)?;
+    let (source, target) = languages("azure", request, language_code)?;
     let body = request
         .segments
         .iter()
@@ -87,63 +87,15 @@ fn texts_from(response: Vec<Response>) -> Result<Vec<String>> {
         .collect::<anyhow::Result<_>>()?)
 }
 
-fn languages(
-    provider: &'static str,
-    request: &TranslationRequest,
-) -> Result<(Option<&'static str>, &'static str)> {
-    let source = request
-        .source_language
-        .map(|language| code(provider, language, language_code))
-        .transpose()?;
-    let target = code(provider, request.target_language, language_code)?;
-    Ok((source, target))
-}
-
 fn language_code(language: Language) -> Option<&'static str> {
     use Language::*;
     Some(match language {
         ChineseSimplified => "zh-Hans",
         ChineseTraditional => "zh-Hant",
-        English => "en",
-        French => "fr",
         Portuguese => "pt-pt",
-        BrazilianPortuguese => "pt",
-        Spanish => "es",
-        Japanese => "ja",
-        Turkish => "tr",
-        Russian => "ru",
-        Arabic => "ar",
-        Korean => "ko",
-        Thai => "th",
-        Italian => "it",
-        German => "de",
-        Vietnamese => "vi",
-        Malay => "ms",
-        Indonesian => "id",
-        Filipino => "fil",
-        Hindi => "hi",
-        Polish => "pl",
-        Czech => "cs",
-        Dutch => "nl",
-        Khmer => "km",
-        Burmese => "my",
-        Persian => "fa",
-        Gujarati => "gu",
-        Urdu => "ur",
-        Telugu => "te",
-        Marathi => "mr",
-        Hebrew => "he",
-        Bengali => "bn",
-        Bulgarian => "bg",
-        Tamil => "ta",
-        Ukrainian => "uk",
-        Tibetan => "bo",
-        Kazakh => "kk",
         Mongolian => "mn-Cyrl",
-        Uyghur => "ug",
-        Cantonese => "yue",
-        Hungarian => "hu",
         Belarusian => return None,
+        _ => language.primary(),
     })
 }
 

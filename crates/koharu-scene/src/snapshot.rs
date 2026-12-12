@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::{
-    Asset, AssetRole, BlobId, Edit, EntityId, Error, FunctionalRelation, Patch, ProjectId,
-    RelationId, RelationKind, RelationSpec, Result,
+    Asset, AssetRole, BlobId, ComponentOwner, Edit, EntityId, Error, FunctionalRelation, Patch,
+    ProjectId, RelationId, RelationKind, RelationSpec, Result,
     component::{Component, ValidationContext, decode, key},
     components::Assets,
     state::State,
@@ -47,7 +47,11 @@ impl Snapshot {
             .state
             .page_order
             .iter()
-            .flat_map(|page| self.state.pages[page].ordered_ids())
+            .flat_map(|page| {
+                self.state.pages[page]
+                    .ordered_entities()
+                    .map(|entity| entity.id)
+            })
             .collect::<Vec<_>>();
         ids.into_iter().map(|id| EntityRef { snapshot: self, id })
     }
@@ -98,6 +102,11 @@ impl Snapshot {
         }
     }
 
+    /// The page containing this entity, including the page root itself.
+    pub fn page_for(&self, id: EntityId) -> Result<EntityId> {
+        self.state.page_for(id)
+    }
+
     pub fn parent(&self, id: EntityId) -> Result<Option<EntityId>> {
         let page_id = self.state.page_for(id)?;
         if id == page_id {
@@ -111,19 +120,17 @@ impl Snapshot {
     }
 
     pub fn children(&self, id: EntityId) -> Result<impl ExactSizeIterator<Item = EntityId> + '_> {
-        let page = self.state.page_containing(id)?;
-        let entity = page.entity(id)?;
-        Ok(entity.children.iter().map(|child| page.entities[*child].id))
+        self.state.child_ids(id)
     }
 
     pub fn component<T: Component>(&self, entity: EntityId) -> Result<Option<T>> {
         let key = key::<T>()?;
-        self.decode(self.state.component(entity, &key)?)
+        self.decode(self.state.component(ComponentOwner::Entity(entity), &key)?)
     }
 
     pub fn project_component<T: Component>(&self) -> Result<Option<T>> {
         let key = key::<T>()?;
-        self.decode(self.state.project_component(&key))
+        self.decode(self.state.component(ComponentOwner::Project, &key)?)
     }
 
     pub fn asset(&self, entity: EntityId, role: &AssetRole) -> Result<Option<Asset>> {
@@ -134,7 +141,10 @@ impl Snapshot {
 
     fn relation_component<T: Component>(&self, relation: RelationId) -> Result<Option<T>> {
         let key = key::<T>()?;
-        self.decode(self.state.relation_component(relation, &key)?)
+        self.decode(
+            self.state
+                .component(ComponentOwner::Relation(relation), &key)?,
+        )
     }
 
     fn decode<T: Component>(

@@ -98,7 +98,7 @@ impl Network {
         })
     }
 
-    /// Inpaints one crop, matching `InpaintModel::pad_forward` on libtorch
+    /// Inpaints one crop, matching `processor::pad_forward` on libtorch
     /// except that the crop is mirrored out to the engine's shape rather than
     /// to the next multiple of 8.
     pub(super) fn forward(&self, image: &RgbImage, mask: &GrayImage) -> Result<RgbImage> {

@@ -23,11 +23,6 @@ const MIN_PATCHES: i64 = 64;
 /// How far a crop is upscaled toward the budget before `MIN_PATCHES` rules.
 const MAX_SCALE: f64 = 4.0;
 
-#[derive(Debug)]
-pub(super) struct ImageProcessor {
-    device: Device,
-}
-
 /// One preprocessed crop in NaFlex layout on the host.
 #[derive(Debug)]
 pub(super) struct HostImageInput {
@@ -108,22 +103,16 @@ pub(super) fn preprocess_host(image: &DynamicImage) -> Result<HostImageInput> {
     })
 }
 
-impl ImageProcessor {
-    pub(super) fn new(device: Device) -> Self {
-        Self { device }
-    }
-
-    pub(super) fn preprocess(&self, image: &DynamicImage) -> Result<ImageInput> {
-        let host = preprocess_host(image)?;
-        let patches = host.spatial_shape[0] * host.spatial_shape[1];
-        let pixel_values = Tensor::f_from_slice(&host.pixel_values)?
-            .f_view([patches, -1])?
-            .f_to_device(self.device)?;
-        Ok(ImageInput {
-            pixel_values,
-            spatial_shape: host.spatial_shape,
-        })
-    }
+pub(super) fn preprocess(image: &DynamicImage, device: Device) -> Result<ImageInput> {
+    let host = preprocess_host(image)?;
+    let patches = host.spatial_shape[0] * host.spatial_shape[1];
+    let pixel_values = Tensor::f_from_slice(&host.pixel_values)?
+        .f_view([patches, -1])?
+        .f_to_device(device)?;
+    Ok(ImageInput {
+        pixel_values,
+        spatial_shape: host.spatial_shape,
+    })
 }
 
 /// Upstream `_select_best_max_patches`: the patch budget, of 128, 192, 256,

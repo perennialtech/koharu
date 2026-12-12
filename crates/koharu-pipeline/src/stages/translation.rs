@@ -36,7 +36,7 @@ impl StageProcessor for Processor {
         Ok(())
     }
 
-    async fn process(&self, input: StageInput) -> Result<koharu_scene::Patch> {
+    async fn process(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
         let mut targets = Vec::new();
         if let Some(group) = input.scene.page(input.page)?.text_group()? {
             for layer in group.text_layers()? {

@@ -11,25 +11,9 @@ pub(crate) fn publish(target: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
 
-    // State slots alternate, so removing the inactive target cannot destroy the
-    // currently committed state. The final rename is the publication point.
-    if target.try_exists()? {
-        fs::remove_file(target)?;
-    }
+    // Persist replaces an existing slot atomically in the same directory.
     file.persist(target).map_err(|error| error.error)?;
-    sync_parent(target)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn sync_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn sync_parent(_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
