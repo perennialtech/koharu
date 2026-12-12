@@ -25,6 +25,8 @@ struct Profiles {
     long: ProfileMetrics,
 }
 
+/// Isolated layer ink includes outlines. Contrast uses inferred paper
+/// under source glyphs and the page elsewhere. Absent measurements stay null.
 #[derive(Default, Serialize)]
 struct ProfileMetrics {
     overflow_ratio_mean: f64,

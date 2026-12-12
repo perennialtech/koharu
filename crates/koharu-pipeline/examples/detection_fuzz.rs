@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use clap::Parser;
 use koharu_ml::{
     comic_text_bubble_detector::{
         ComicTextBubbleDetection, ComicTextBubbleDetector, ComicTextBubbleLabel,
@@ -1875,96 +1876,76 @@ fn run_raw_dumps_mode(
     Ok(())
 }
 
+#[derive(Parser)]
+#[command(
+    about = "Compare detection fusion settings on CPU",
+    args_override_self = true
+)]
+struct Args {
+    /// Validation annotations for synthetic proposals or scored replay.
+    #[arg(long)]
+    val: Option<PathBuf>,
+    /// Holdout annotations for the synthetic sweep, if present.
+    #[arg(long)]
+    test: Option<PathBuf>,
+    /// Replay recorded proposals from JSONL or gzip instead of generating them.
+    #[arg(long)]
+    raw_dumps: Option<PathBuf>,
+    /// Override validation annotations for recorded proposals.
+    #[arg(long)]
+    coco: Option<PathBuf>,
+    /// Summarize recorded proposals without COCO annotations.
+    #[arg(long)]
+    summary_only: bool,
+    /// Hard-page annotations for summary mode. Pair with --hard-cand.
+    #[arg(long)]
+    hard_gt: Option<PathBuf>,
+    /// Hard-page candidates for summary mode. Pair with --hard-gt.
+    #[arg(long)]
+    hard_cand: Option<PathBuf>,
+    /// Override the bubble confidence cutoff with a value from zero to one.
+    #[arg(long)]
+    bubble_threshold: Option<f32>,
+    #[arg(long, default_value_t = 20261127)]
+    seed: u64,
+    /// Limit pages read from each input split or dump.
+    #[arg(long)]
+    max_pages: Option<usize>,
+}
+
 fn main() -> Result<()> {
-    let args: Vec<String> = env::args().collect();
+    let args = Args::parse();
+    if let Some(threshold) = args.bubble_threshold {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&threshold),
+            "--bubble-threshold must be between zero and one"
+        );
+    }
     let default_dir = env::var("HOME")
         .map(|h| PathBuf::from(h).join(".local/share/koharu-fuzz-eval/annotations"))
         .unwrap_or_else(|_| PathBuf::from("."));
-
-    let mut val_path = default_dir.join("validation.coco.json");
-    let mut test_path = default_dir.join("test.coco.json");
-    let mut raw_dumps_path: Option<PathBuf> = None;
-    let mut coco_path: Option<PathBuf> = None;
-    let mut hard_gt_path: Option<PathBuf> = None;
-    let mut hard_cand_path: Option<PathBuf> = None;
-    let mut summary_only = false;
-    let mut bubble_threshold = None;
-    let mut seed: u64 = 20261127;
-    let mut max_pages: Option<usize> = None;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--val" if i + 1 < args.len() => {
-                val_path = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--test" if i + 1 < args.len() => {
-                test_path = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--raw-dumps" if i + 1 < args.len() => {
-                raw_dumps_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--coco" if i + 1 < args.len() => {
-                coco_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--hard-gt" if i + 1 < args.len() => {
-                hard_gt_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--hard-cand" if i + 1 < args.len() => {
-                hard_cand_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--bubble-threshold" => {
-                let threshold = args
-                    .get(i + 1)
-                    .context("missing --bubble-threshold value")?
-                    .parse()
-                    .context("invalid --bubble-threshold")?;
-                anyhow::ensure!(
-                    (0.0..=1.0).contains(&threshold),
-                    "--bubble-threshold must be between zero and one"
-                );
-                bubble_threshold = Some(threshold);
-                i += 2;
-            }
-            "--summary-only" => {
-                summary_only = true;
-                i += 1;
-            }
-            "--seed" if i + 1 < args.len() => {
-                seed = args[i + 1].parse().context("invalid --seed")?;
-                i += 2;
-            }
-            "--max-pages" if i + 1 < args.len() => {
-                max_pages = Some(args[i + 1].parse().context("invalid --max-pages")?);
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-
-    if let Some(raw_path) = raw_dumps_path {
-        let gt_coco = if summary_only {
-            None
-        } else {
-            coco_path.as_deref().or(Some(val_path.as_path()))
-        };
+    let val_path = args
+        .val
+        .unwrap_or_else(|| default_dir.join("validation.coco.json"));
+    let max_pages = args.max_pages;
+    if let Some(raw_path) = args.raw_dumps {
+        let gt_coco = (!args.summary_only).then(|| args.coco.as_deref().unwrap_or(&val_path));
         return run_raw_dumps_mode(
             &raw_path,
             gt_coco,
-            hard_gt_path.as_deref(),
-            hard_cand_path.as_deref(),
-            bubble_threshold.unwrap_or(ComicTextBubbleDetector::RECOMMENDED_BUBBLE_THRESHOLD),
+            args.hard_gt.as_deref(),
+            args.hard_cand.as_deref(),
+            args.bubble_threshold
+                .unwrap_or(ComicTextBubbleDetector::RECOMMENDED_BUBBLE_THRESHOLD),
             max_pages,
         );
     }
 
-    let bubble_threshold = bubble_threshold.unwrap_or(SYNTHETIC_BUBBLE_THRESHOLD);
+    let test_path = args
+        .test
+        .unwrap_or_else(|| default_dir.join("test.coco.json"));
+    let seed = args.seed;
+    let bubble_threshold = args.bubble_threshold.unwrap_or(SYNTHETIC_BUBBLE_THRESHOLD);
     let t0 = Instant::now();
     println!("Loading validation split from {} ...", val_path.display());
     let val_real = load_coco_split(&val_path, max_pages)?;
@@ -1976,8 +1957,9 @@ fn main() -> Result<()> {
         t0.elapsed().as_secs_f64()
     );
 
+    let synthetic_start = val_real.len();
     let mut val_pages = val_real;
-    val_pages.extend(synth_pages.iter().cloned());
+    val_pages.extend(synth_pages);
 
     let t_gen = Instant::now();
     let val_corrupted: Vec<CorruptedPage> = val_pages
@@ -2010,9 +1992,9 @@ fn main() -> Result<()> {
         t_sweep.elapsed().as_secs_f64()
     );
 
-    let baseline_sc = results[0].2.clone();
+    let baseline_sc = &results[0].2;
     print_header();
-    print_row(&results[0].0, &baseline_sc);
+    print_row(&results[0].0, baseline_sc);
     print_row(&results[1].0, &results[1].2);
     print_row(&results[2].0, &results[2].2);
 
@@ -2028,14 +2010,15 @@ fn main() -> Result<()> {
 
     // Identify Pareto-dominating candidates over baseline (invariant-gated)
     let mut pareto_dominating: Vec<usize> = (1..results.len())
-        .filter(|&idx| results[idx].2.pareto_dominates(&baseline_sc))
+        .filter(|&idx| results[idx].2.pareto_dominates(baseline_sc))
         .collect();
-    pareto_dominating.sort_by(|&a, &b| {
+    let by_score = |&a: &usize, &b: &usize| {
         results[b]
             .2
             .composite_score()
             .total_cmp(&results[a].2.composite_score())
-    });
+    };
+    pareto_dominating.sort_by(by_score);
 
     // Also compute non-dominated Pareto frontier among all candidates
     let mut frontier: Vec<usize> = (0..results.len())
@@ -2043,12 +2026,7 @@ fn main() -> Result<()> {
             !(0..results.len()).any(|j| j != i && results[j].2.pareto_dominates(&results[i].2))
         })
         .collect();
-    frontier.sort_by(|&a, &b| {
-        results[b]
-            .2
-            .composite_score()
-            .total_cmp(&results[a].2.composite_score())
-    });
+    frontier.sort_by(by_score);
 
     println!(
         "\n--- Top Candidates Strictly Pareto-Dominating Baseline ({} found) ---",
@@ -2075,10 +2053,9 @@ fn main() -> Result<()> {
         .or_else(|| frontier.first().copied())
         .unwrap_or(0);
 
-    let synth_corrupted: Vec<CorruptedPage> = synth_pages
-        .par_iter()
-        .map(|p| generate_corrupted_proposals(p, seed, 2.0))
-        .collect();
+    // The synthetic suffix already used the same seed and stress multiplier.
+    let synth_pages = &val_pages[synthetic_start..];
+    let synth_corrupted = &val_corrupted[synthetic_start..];
     println!(
         "\n=== SYNTHETIC ADVERSARIAL STRESS SUITE ONLY ({} layouts, bubble cutoff {bubble_threshold:.3}) ===",
         synth_pages.len()
@@ -2087,8 +2064,8 @@ fn main() -> Result<()> {
     print_row(
         "baseline (synth)",
         &evaluate_suite(
-            &synth_pages,
-            &synth_corrupted,
+            synth_pages,
+            synth_corrupted,
             bubble_threshold,
             &results[0].1,
         ),
@@ -2097,8 +2074,8 @@ fn main() -> Result<()> {
         print_row(
             &format!("best ({})", results[best_idx].0),
             &evaluate_suite(
-                &synth_pages,
-                &synth_corrupted,
+                synth_pages,
+                synth_corrupted,
                 bubble_threshold,
                 &results[best_idx].1,
             ),
@@ -2124,26 +2101,12 @@ fn main() -> Result<()> {
         );
         print_header();
         let mut eval_order: Vec<usize> = vec![0, 1, 2];
-        for &idx in pareto_dominating
-            .iter()
-            .filter(|&&i| results[i].1.fallback_rfdetr_bubble_threshold.is_none())
-            .take(4)
-        {
-            if !eval_order.contains(&idx) {
-                eval_order.push(idx);
-            }
-        }
-        for &idx in pareto_dominating
-            .iter()
-            .filter(|&&i| results[i].1.fallback_rfdetr_bubble_threshold.is_some())
-            .take(3)
-        {
-            if !eval_order.contains(&idx) {
-                eval_order.push(idx);
-            }
-        }
-        if eval_order.len() == 1 {
-            for &idx in frontier.iter().take(5) {
+        for (fallback, limit) in [(false, 4), (true, 3)] {
+            for &idx in pareto_dominating
+                .iter()
+                .filter(|&&i| results[i].1.fallback_rfdetr_bubble_threshold.is_some() == fallback)
+                .take(limit)
+            {
                 if !eval_order.contains(&idx) {
                     eval_order.push(idx);
                 }
