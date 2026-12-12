@@ -4,36 +4,29 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::anyhow;
 use koharu_rasterizer::{
-    Bounds as PreparedBounds, LayerId, LayerKind as PreparedLayerKind,
-    PREPARED_RASTER_TILE_DIMENSION, Point as PreparedPoint, PreparedContent, PreparedElementFrame,
-    PreparedFrame, PreparedFrameBundle, PreparedLayer, PreparedRaster, PreparedRasterTile,
-    PreparedResource, Presentation as PreparedPresentation, ResourceId,
-    Revision as PreparedRevision,
+    LayerId, LayerKind as PreparedLayerKind, Point as PreparedPoint, PreparedContent,
+    PreparedElementFrame, PreparedFrame, PreparedFrameBundle, PreparedLayer, PreparedRaster,
+    PreparedResource, Revision as PreparedRevision,
 };
 use koharu_scene::{BlobId, EntityId, Geometry, LanguageTag, RelationId, Revision};
 use vello::kurbo::Affine;
 
 use crate::{Error, Result, TextAlign, WritingMode};
 
-const MAX_SURFACE_DIMENSION: u32 = 32_768;
-const MAX_SURFACE_PIXELS: u64 = 268_435_456;
+pub use koharu_rasterizer::{Bounds as RenderBounds, Presentation};
 
 #[derive(Clone)]
 pub struct Frame(pub(crate) Arc<FrameData>);
 
+#[derive(Clone)]
 pub(crate) struct FrameData {
-    pub(crate) revision: Revision,
     pub(crate) page: EntityId,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) origin: (i32, i32),
-    pub(crate) normalization: Affine,
     pub(crate) layers: Arc<[Layer]>,
     pub(crate) layer_index: Arc<HashMap<EntityId, usize>>,
     pub(crate) dependencies: Arc<[RenderDependency]>,
     pub(crate) diagnostics: Arc<[RenderDiagnostic]>,
     pub(crate) stats: RetentionStats,
-    pub(crate) prepared: Arc<PreparedFrameBundle>,
+    pub(crate) prepared: PreparedFrameBundle,
 }
 
 impl std::fmt::Debug for Frame {
@@ -54,7 +47,7 @@ impl std::fmt::Debug for Frame {
 impl Frame {
     #[must_use]
     pub fn revision(&self) -> Revision {
-        self.0.revision
+        Revision::new(self.prepared().frame.revision.get())
     }
 
     #[must_use]
@@ -64,12 +57,13 @@ impl Frame {
 
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
-        (self.0.width, self.0.height)
+        let frame = &self.prepared().frame;
+        (frame.width, frame.height)
     }
 
     #[must_use]
     pub fn origin(&self) -> (i32, i32) {
-        self.0.origin
+        self.prepared().frame.origin
     }
 
     #[must_use]
@@ -110,7 +104,7 @@ impl Frame {
             .layers()
             .iter()
             .filter_map(|layer| layer.raster_image())
-            .map(|image| (image.source, Arc::clone(&image.pixels)))
+            .map(|image| (image.resource.id(), Arc::clone(&image.pixels)))
             .collect::<HashMap<_, _>>();
         self.0
             .prepared
@@ -124,7 +118,7 @@ impl Frame {
     /// visible at full opacity so layered exports can store pixels separately
     /// from their visibility and opacity metadata.
     pub fn cropped(&self, entity: EntityId) -> Result<Option<Self>> {
-        let Some(layer) = self.layer(entity).cloned() else {
+        let Some(layer) = self.layer(entity) else {
             return Ok(None);
         };
         let bounds = layer.bounds();
@@ -154,14 +148,11 @@ impl Frame {
             .map_err(|_| Error::invalid("visual layer width exceeds u32"))?;
         let height = u32::try_from((i64::from(bottom) - i64::from(top)).max(1))
             .map_err(|_| Error::invalid("visual layer height exceeds u32"))?;
-        if width > MAX_SURFACE_DIMENSION
-            || height > MAX_SURFACE_DIMENSION
-            || u64::from(width) * u64::from(height) > MAX_SURFACE_PIXELS
-        {
-            return Err(Error::invalid(format!(
+        koharu_rasterizer::validate_surface(width, height).map_err(|_| {
+            Error::invalid(format!(
                 "cropped surface {width}x{height} exceeds renderer limits"
-            )));
-        }
+            ))
+        })?;
         let isolated = Layer(Arc::new(LayerData {
             presentation: Presentation {
                 visible: true,
@@ -180,38 +171,21 @@ impl Frame {
             &layers,
         )?;
         Ok(Some(Self(Arc::new(FrameData {
-            revision: self.revision(),
             page: self.page(),
-            width,
-            height,
-            origin: (left, top),
-            normalization: Affine::translate((-f64::from(left), -f64::from(top))),
             layers,
             layer_index: Arc::new(HashMap::from([(entity, 0)])),
             dependencies: self.0.dependencies.clone(),
             diagnostics: self.0.diagnostics.clone(),
             stats: self.0.stats,
-            prepared: Arc::new(prepared),
+            prepared,
         }))))
     }
 
     pub(crate) fn at_revision(&self, revision: Revision, stats: RetentionStats) -> Self {
-        let mut prepared = self.0.prepared.as_ref().clone();
-        prepared.frame.revision = PreparedRevision::new(revision.get());
-        Self(Arc::new(FrameData {
-            revision,
-            page: self.0.page,
-            width: self.0.width,
-            height: self.0.height,
-            origin: self.0.origin,
-            normalization: self.0.normalization,
-            layers: self.0.layers.clone(),
-            layer_index: self.0.layer_index.clone(),
-            dependencies: self.0.dependencies.clone(),
-            diagnostics: self.0.diagnostics.clone(),
-            stats,
-            prepared: Arc::new(prepared),
-        }))
+        let mut frame = (*self.0).clone();
+        frame.prepared.frame.revision = PreparedRevision::new(revision.get());
+        frame.stats = stats;
+        Self(Arc::new(frame))
     }
 }
 
@@ -295,12 +269,6 @@ impl Layer {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Presentation {
-    pub visible: bool,
-    pub opacity: f32,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayerKind {
     Image(ImageMetadata),
@@ -324,11 +292,9 @@ pub struct ImageMetadata {
 #[derive(Clone)]
 pub struct RasterImage {
     pub(crate) blob: BlobId,
-    pub(crate) source: ResourceId,
+    pub(crate) resource: PreparedResource,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) media_type: String,
-    pub(crate) encoded: Arc<[u8]>,
     pub(crate) pixels: Arc<[u8]>,
 }
 
@@ -400,25 +366,6 @@ pub enum RenderDiagnostic {
         font_size: f32,
         minimum_font_size: f32,
     },
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct RenderBounds {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl From<crate::bubble::LayoutBox> for RenderBounds {
-    fn from(value: crate::bubble::LayoutBox) -> Self {
-        Self {
-            x: value.x,
-            y: value.y,
-            width: value.width,
-            height: value.height,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -500,9 +447,9 @@ pub(crate) fn prepare_frame(
                     y: point.y,
                 })
                 .collect(),
-            bounds: prepared_bounds(layer.bounds()),
-            local_bounds: prepared_bounds(layer.0.node.local_bounds),
-            presentation: PreparedPresentation {
+            bounds: layer.bounds(),
+            local_bounds: layer.0.node.local_bounds,
+            presentation: Presentation {
                 visible: layer.presentation().visible,
                 opacity: layer.presentation().opacity.clamp(0.0, 1.0),
             },
@@ -530,56 +477,16 @@ fn prepare_raster_tiles(
     image: &RasterImage,
     resources: &mut Vec<PreparedResource>,
 ) -> Result<PreparedRaster> {
-    let resource = PreparedResource::encoded_raster(
-        image.width,
-        image.height,
-        image.media_type.clone(),
-        Arc::clone(&image.encoded),
-    )
-    .map_err(|error| Error::Backend(anyhow!(error)))?;
-    let source = resource.id();
+    let source = image.resource.id();
     if !resources.iter().any(|candidate| candidate.id() == source) {
-        resources.push(resource);
+        resources.push(image.resource.clone());
     }
-    let mut tiles = Vec::new();
-    for y in (0..image.height).step_by(PREPARED_RASTER_TILE_DIMENSION as usize) {
-        let height = (image.height - y).min(PREPARED_RASTER_TILE_DIMENSION);
-        for x in (0..image.width).step_by(PREPARED_RASTER_TILE_DIMENSION as usize) {
-            let width = (image.width - x).min(PREPARED_RASTER_TILE_DIMENSION);
-            let gutter = [
-                u32::from(x > 0),
-                u32::from(y > 0),
-                u32::from(x + width < image.width),
-                u32::from(y + height < image.height),
-            ];
-            tiles.push(PreparedRasterTile {
-                x,
-                y,
-                width,
-                height,
-                gutter,
-            });
-        }
-    }
-    Ok(PreparedRaster {
-        source,
-        width: image.width,
-        height: image.height,
-        tiles,
-    })
+    PreparedRaster::new(source, image.width, image.height)
+        .map_err(|error| Error::Backend(anyhow!(error)))
 }
 
 fn layer_id(entity: EntityId) -> LayerId {
     LayerId::from_bytes(*entity.as_uuid().as_bytes())
-}
-
-fn prepared_bounds(bounds: RenderBounds) -> PreparedBounds {
-    PreparedBounds {
-        x: bounds.x,
-        y: bounds.y,
-        width: bounds.width,
-        height: bounds.height,
-    }
 }
 
 fn element_frame(layer: &Layer) -> Option<PreparedElementFrame> {
@@ -647,6 +554,7 @@ fn geometry_frame(geometry: &Geometry) -> Option<PreparedElementFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koharu_rasterizer::{PREPARED_RASTER_TILE_DIMENSION, ResourceId};
 
     #[test]
     fn prepared_raster_tiles_retain_neighbor_gutters() {
@@ -659,11 +567,9 @@ mod tests {
         let source = ResourceId::for_encoded_raster(width, 1, "image/png", &encoded);
         let image = RasterImage {
             blob: BlobId::for_bytes(&pixels),
-            source,
+            resource: PreparedResource::encoded_raster(width, 1, "image/png", encoded).unwrap(),
             width,
             height: 1,
-            media_type: "image/png".to_owned(),
-            encoded,
             pixels: pixels.into(),
         };
         let mut resources = Vec::new();

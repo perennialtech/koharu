@@ -40,8 +40,8 @@ use crate::{
     RasterImage, RenderBounds, RenderDependency, RenderDiagnostic, Result, RetentionStats,
     TextAlign, TextMetadata, TypesettingConfig, WritingMode,
     bubble::{
-        GeometryFrame, LayoutBox, contour, expanded_cell, flow_cells, geometry_bounds,
-        geometry_frame, page_polygon,
+        GeometryFrame, contour, expanded_cell, flow_cells, geometry_bounds, geometry_frame,
+        page_polygon,
     },
     fonts::{FontPreview, FontRequest, Fonts},
     frame::{
@@ -53,8 +53,6 @@ use crate::{
     text_renderer::{StrokeOptions, TextNodeDescriptor, TextRenderer, TextSetting},
 };
 
-const MAX_SURFACE_DIMENSION: u32 = 32_768;
-const MAX_SURFACE_PIXELS: u64 = 268_435_456;
 const DEFAULT_RETAINED_NODES: usize = 2_048;
 const MAX_RESOURCE_READS: usize = 8;
 const ASSETS_KIND: &str = "dev.koharu.assets";
@@ -494,7 +492,7 @@ struct LetteringIntent {
     balloon: Option<EntityId>,
     sound: bool,
     authored_frame: bool,
-    original_room: Option<LayoutBox>,
+    original_room: Option<RenderBounds>,
     share: Option<FlowShare>,
 }
 
@@ -1028,7 +1026,7 @@ impl Traversal<'_> {
         } else {
             return Ok(None);
         };
-        if !belongs_to_page(self.snapshot, target, self.page)? {
+        if self.snapshot.page_for(target)? != self.page {
             return Ok(None);
         }
         dependencies.insert(RenderDependency::Entity(target));
@@ -1044,7 +1042,7 @@ impl Traversal<'_> {
         // few degrees lettering is tilted by.
         let bounds =
             self.widen_free_text(target, frame.bounds, gap, source_font_size, dependencies)?;
-        let room = LayoutBox {
+        let room = RenderBounds {
             x: bounds.x - frame.bounds.x,
             y: bounds.y - frame.bounds.y,
             ..bounds
@@ -1058,7 +1056,7 @@ impl Traversal<'_> {
             frame: widened,
             balloon_contour: None,
             lettering: LetteringIntent {
-                original_room: Some(LayoutBox {
+                original_room: Some(RenderBounds {
                     x: frame.bounds.x - bounds.x,
                     y: frame.bounds.y - bounds.y,
                     ..frame.bounds
@@ -1074,11 +1072,11 @@ impl Traversal<'_> {
     fn widen_free_text(
         &self,
         target: EntityId,
-        column: LayoutBox,
+        column: RenderBounds,
         gap: f32,
         source_em: Option<f32>,
         dependencies: &mut BTreeSet<RenderDependency>,
-    ) -> Result<LayoutBox> {
+    ) -> Result<RenderBounds> {
         dependencies.insert(RenderDependency::Hierarchy(self.page));
         let mut panels = Vec::new();
         let mut obstacles = Vec::new();
@@ -1114,7 +1112,7 @@ impl Traversal<'_> {
                 });
             }
         }
-        let page = LayoutBox {
+        let page = RenderBounds {
             x: 0.0,
             y: 0.0,
             width: self.width as f32,
@@ -1125,7 +1123,7 @@ impl Traversal<'_> {
         let height = column
             .height
             .max(3.0 * source_em.unwrap_or(column.width.min(column.height)));
-        let transpose = |r: LayoutBox| LayoutBox {
+        let transpose = |r: RenderBounds| RenderBounds {
             x: r.y,
             y: r.x,
             width: r.height,
@@ -1156,7 +1154,7 @@ impl Traversal<'_> {
             return Ok(None);
         };
         let target = relation.value().target;
-        if !belongs_to_page(self.snapshot, target, self.page)? {
+        if self.snapshot.page_for(target)? != self.page {
             return Ok(None);
         }
         dependencies.insert(RenderDependency::Relation(relation.id()));
@@ -1180,7 +1178,7 @@ impl Traversal<'_> {
 }
 
 struct Obstacle {
-    bounds: LayoutBox,
+    bounds: RenderBounds,
     /// Free text beside a column may widen toward it too, so the gap between
     /// them is shared at its midpoint. A balloon keeps its own bounds.
     shared: bool,
@@ -1191,13 +1189,13 @@ struct Obstacle {
 /// beside it. Growth is centered and spills to the other side when one side is
 /// blocked.
 fn grow_horizontal(
-    column: LayoutBox,
-    panels: &[LayoutBox],
-    page: LayoutBox,
+    column: RenderBounds,
+    panels: &[RenderBounds],
+    page: RenderBounds,
     obstacles: &[Obstacle],
     gap: f32,
     desired_width: f32,
-) -> LayoutBox {
+) -> RenderBounds {
     let center_x = column.x + column.width * 0.5;
     let center_y = column.y + column.height * 0.5;
     let container = panels
@@ -1244,7 +1242,7 @@ fn grow_horizontal(
     }
     let grow_right = (extra * 0.5).min(right_room).max(extra - left_room);
     let grow_left = extra - grow_right;
-    LayoutBox {
+    RenderBounds {
         x: column.x - grow_left,
         y: column.y,
         width: column.width + extra,
@@ -1283,7 +1281,7 @@ fn resolve_balloon_flows(snapshot: &Snapshot, page: EntityId) -> Result<BalloonF
                 continue;
             };
             let balloon = relation.value().target;
-            if !belongs_to_page(snapshot, balloon, page)? {
+            if snapshot.page_for(balloon)? != page {
                 continue;
             }
             let mut dependencies = BTreeSet::from([
@@ -1492,16 +1490,15 @@ fn build_node(
             }
             let raster = RasterImage {
                 blob: image.blob,
-                source: koharu_rasterizer::ResourceId::for_encoded_raster(
+                resource: koharu_rasterizer::PreparedResource::encoded_raster(
                     decoded.width,
                     decoded.height,
-                    &image.media_type,
-                    &decoded.encoded,
-                ),
+                    image.media_type.clone(),
+                    decoded.encoded.clone(),
+                )
+                .map_err(|error| Error::Backend(anyhow!(error)))?,
                 width: decoded.width,
                 height: decoded.height,
-                media_type: image.media_type.clone(),
-                encoded: decoded.encoded.clone(),
                 pixels: decoded.pixels.clone(),
             };
             Ok(RetainedNode {
@@ -1612,18 +1609,13 @@ fn assemble_frame(
         &layers,
     )?;
     Ok(Frame(Arc::new(FrameData {
-        revision: compiled.revision,
         page: compiled.page,
-        width: compiled.width,
-        height: compiled.height,
-        origin: (0, 0),
-        normalization: Affine::IDENTITY,
         layers,
         layer_index: Arc::new(layer_index),
         dependencies: compiled.dependencies,
         diagnostics: diagnostics.into(),
         stats,
-        prepared: Arc::new(prepared),
+        prepared,
     })))
 }
 
@@ -1724,18 +1716,6 @@ fn component_dependency<T: Component>(entity: EntityId) -> RenderDependency {
     }
 }
 
-fn belongs_to_page(snapshot: &Snapshot, mut entity: EntityId, page: EntityId) -> Result<bool> {
-    loop {
-        if entity == page {
-            return Ok(true);
-        }
-        let Some(parent) = snapshot.parent(entity)? else {
-            return Ok(false);
-        };
-        entity = parent;
-    }
-}
-
 fn surface_size(page: &Page) -> Result<(u32, u32)> {
     if !page.width.is_finite()
         || !page.height.is_finite()
@@ -1752,14 +1732,11 @@ fn surface_size(page: &Page) -> Result<(u32, u32)> {
         return Err(Error::invalid("page dimensions exceed u32"));
     }
     let (width, height) = (width as u32, height as u32);
-    if width > MAX_SURFACE_DIMENSION
-        || height > MAX_SURFACE_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_SURFACE_PIXELS
-    {
-        return Err(Error::invalid(format!(
+    koharu_rasterizer::validate_surface(width, height).map_err(|_| {
+        Error::invalid(format!(
             "page surface {width}x{height} exceeds renderer limits"
-        )));
-    }
+        ))
+    })?;
     Ok((width, height))
 }
 
@@ -1769,7 +1746,7 @@ fn readable_font_size(width: u32, height: u32) -> f32 {
 
 /// Estimates the em size of ordinary source lettering from the glyph cells
 /// that fill its region. Whitespace and line breaks take no cell.
-fn source_glyph_size(text: &str, bounds: LayoutBox) -> Option<f32> {
+fn source_glyph_size(text: &str, bounds: RenderBounds) -> Option<f32> {
     let glyphs = text.chars().filter(|value| !value.is_whitespace()).count();
     if glyphs == 0 || bounds.width <= 0.0 || bounds.height <= 0.0 {
         return None;
@@ -1785,7 +1762,7 @@ fn source_glyph_size(text: &str, bounds: LayoutBox) -> Option<f32> {
 /// pixels wide. An isolated dot has no measurable advance.
 fn punctuation_source_em(
     text: &str,
-    bounds: LayoutBox,
+    bounds: RenderBounds,
     direction: TextDirection,
     page_minimum: f32,
     measured: Option<f32>,
@@ -1842,7 +1819,7 @@ fn punctuation_source_em(
 
 fn resolve_writing_mode(
     text: &str,
-    bounds: LayoutBox,
+    bounds: RenderBounds,
     typography: Option<&Typography>,
     analysis: Option<&OcrAnalysis>,
 ) -> WritingMode {
@@ -2056,9 +2033,10 @@ impl NodeCache {
     }
 }
 
-fn image_buffers(image: &RasterImage) -> impl Iterator<Item = &Arc<[u8]>> + Clone {
-    std::iter::once(&image.pixels)
-        .chain((!Arc::ptr_eq(&image.pixels, &image.encoded)).then_some(&image.encoded))
+fn image_buffers(image: &RasterImage) -> impl Iterator<Item = &[u8]> + Clone {
+    let pixels = image.pixels();
+    let encoded = image.resource.bytes();
+    std::iter::once(pixels).chain((!std::ptr::eq(pixels, encoded)).then_some(encoded))
 }
 
 struct AffectedDependencies {
@@ -2215,8 +2193,8 @@ impl OutlinePen for PreviewOutline<'_> {
 mod tests {
     #[test]
     fn free_columns_widen_inside_their_panel_and_stop_at_neighbours() {
-        use super::{LayoutBox, Obstacle, grow_horizontal};
-        let rect = |x, y, width, height| LayoutBox {
+        use super::{Obstacle, RenderBounds, grow_horizontal};
+        let rect = |x, y, width, height| RenderBounds {
             x,
             y,
             width,
@@ -2250,8 +2228,8 @@ mod tests {
 
     #[test]
     fn neighbouring_free_columns_split_the_gap_between_them() {
-        use super::{LayoutBox, Obstacle, grow_horizontal};
-        let rect = |x, y, width, height| LayoutBox {
+        use super::{Obstacle, RenderBounds, grow_horizontal};
+        let rect = |x, y, width, height| RenderBounds {
             x,
             y,
             width,
@@ -2319,7 +2297,7 @@ mod tests {
             writing_mode: Some(koharu_scene::WritingMode::Vertical),
             extensions: BTreeMap::new(),
         };
-        let bounds = LayoutBox {
+        let bounds = RenderBounds {
             x: 0.0,
             y: 0.0,
             width: 100.0,
@@ -2355,7 +2333,7 @@ mod tests {
             writing_mode: Some(koharu_scene::WritingMode::Vertical),
             extensions: BTreeMap::new(),
         };
-        let bounds = LayoutBox {
+        let bounds = RenderBounds {
             x: 0.0,
             y: 0.0,
             width: 100.0,

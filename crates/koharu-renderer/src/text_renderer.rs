@@ -5,14 +5,12 @@ use std::sync::Arc;
 use anyhow::Result;
 use koharu_rasterizer::{
     PreparedGlyph, PreparedGlyphRun, PreparedResource, PreparedScene, PreparedSceneCommand,
-    ResourceId,
 };
 use vello::kurbo::Affine;
 
 use crate::{
     Error, FontStyle, HyphenationPolicy, LayoutRun, RenderBounds, RenderDiagnostic,
     Result as RenderResult, TextAlign, TextLayout, WritingMode,
-    bubble::LayoutBox,
     fonts::{Font, Fonts, font_key},
     layout::largest_fitting_font_size,
     script::is_chinese_or_japanese_text,
@@ -58,7 +56,7 @@ pub(crate) struct TextSetting {
     pub(crate) exact: bool,
     pub(crate) margin: f32,
     pub(crate) breaking: HyphenationPolicy,
-    pub(crate) room: Option<LayoutBox>,
+    pub(crate) room: Option<RenderBounds>,
     pub(crate) wrap_width: Option<f32>,
 }
 
@@ -77,7 +75,7 @@ impl Default for TextSetting {
 
 pub(crate) struct PositionedText<'a> {
     pub(crate) run: LayoutRun<'a>,
-    pub(crate) bounds: LayoutBox,
+    pub(crate) bounds: RenderBounds,
     pub(crate) x: f32,
     pub(crate) y: f32,
 }
@@ -224,7 +222,7 @@ impl TextRenderer {
         if layout.overflowed() {
             diagnostics.push(RenderDiagnostic::TextOverflow {
                 entity: descriptor.entity,
-                available: bounds.into(),
+                available: bounds,
                 actual_width: layout.width,
                 actual_height: layout.height,
                 font_size: layout.font_size,
@@ -253,7 +251,7 @@ impl TextRenderer {
                 layout_bounds: if descriptor.point_text {
                     rendered_bounds
                 } else {
-                    bounds.into()
+                    bounds
                 },
                 post_script_fonts: fonts
                     .iter()
@@ -300,7 +298,7 @@ impl TextNodeDescriptor {
         setting: TextSetting,
     ) -> RenderResult<PositionedText<'a>> {
         let is_bubble_text = self.balloon_contour.is_some();
-        let frame = setting.room.unwrap_or(LayoutBox {
+        let frame = setting.room.unwrap_or(RenderBounds {
             x: 0.0,
             y: 0.0,
             width: self.width,
@@ -455,7 +453,7 @@ impl TextRenderer {
         &self,
         layout: &TextLayout<'a>,
         text: &str,
-        bounds: LayoutBox,
+        bounds: RenderBounds,
         area: f32,
         [minimum, maximum]: [f32; 2],
     ) -> Result<Option<LayoutRun<'a>>> {
@@ -500,7 +498,7 @@ impl TextRenderer {
 
 fn automatic_maximum(
     descriptor: &TextNodeDescriptor,
-    bounds: LayoutBox,
+    bounds: RenderBounds,
     is_bubble_text: bool,
 ) -> f32 {
     if is_bubble_text {
@@ -523,8 +521,8 @@ fn is_chinese_or_japanese_language(language: &str) -> bool {
         .is_some_and(|primary| matches!(primary.to_ascii_lowercase().as_str(), "ja" | "zh"))
 }
 
-fn inset(rect: LayoutBox, [top, right, bottom, left]: [f32; 4]) -> LayoutBox {
-    LayoutBox {
+fn inset(rect: RenderBounds, [top, right, bottom, left]: [f32; 4]) -> RenderBounds {
+    RenderBounds {
         x: rect.x + left,
         y: rect.y + top,
         width: (rect.width - left - right).max(0.0),
@@ -532,7 +530,7 @@ fn inset(rect: LayoutBox, [top, right, bottom, left]: [f32; 4]) -> LayoutBox {
     }
 }
 
-fn placement(rect: LayoutBox, width: f32, height: f32) -> (f32, f32) {
+fn placement(rect: RenderBounds, width: f32, height: f32) -> (f32, f32) {
     let x = rect.x + (rect.width - width) * 0.5;
     let remaining = rect.height - height;
     let y = rect.y + remaining * 0.5;
@@ -583,9 +581,10 @@ fn draw_layout(
                 pen_y -= glyph.y_advance;
             }
 
-            let font_id = ResourceId::for_font(font.bytes());
+            let resource = font.resource();
+            let font_id = resource.id();
             if !resources.iter().any(|candidate| candidate.id() == font_id) {
-                resources.push(PreparedResource::font_shared(font.shared_bytes()));
+                resources.push(resource.clone());
             }
             let glyph_transform = font
                 .synthetic_skew()
@@ -671,7 +670,7 @@ mod tests {
     #[test]
     fn automatic_size_follows_the_source_lettering_and_balloon_extent() {
         let mut descriptor = descriptor();
-        let bounds = LayoutBox {
+        let bounds = RenderBounds {
             x: 0.0,
             y: 0.0,
             width: 240.0,
@@ -753,7 +752,7 @@ mod tests {
             .with_max_font_size(200.0)
             .with_min_font_size(9.0);
         let text = "I'm looking after this temple while the head priest is away.";
-        let bounds = LayoutBox {
+        let bounds = RenderBounds {
             x: 0.0,
             y: 0.0,
             width: 1000.0,

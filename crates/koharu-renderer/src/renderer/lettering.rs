@@ -502,7 +502,7 @@ fn free(
             ..setting
         });
     }
-    let widest = LayoutBox {
+    let widest = RenderBounds {
         x: 0.0,
         y: 0.0,
         width: text.width,
@@ -515,7 +515,7 @@ fn free(
         for along in 0..=16 {
             let x = along as f32 / 16.0;
             let y = across as f32 / 4.0;
-            let room = LayoutBox {
+            let room = RenderBounds {
                 x: own.x * (1.0 - x),
                 y: own.y * (1.0 - y),
                 width: own.width + (widest.width - own.width) * x,
@@ -1383,7 +1383,7 @@ mod tests {
 
     #[test]
     fn padded_vertical_ellipsis_recovers_its_source_em() {
-        let bounds = LayoutBox {
+        let bounds = RenderBounds {
             x: 0.0,
             y: 0.0,
             width: 17.0,
@@ -1409,7 +1409,7 @@ mod tests {
             ("!?\n!", TextDirection::Vertical, 65.0, 130.0, 65.0),
             ("!!\n!!", TextDirection::Horizontal, 60.0, 100.0, 60.0),
         ] {
-            let bounds = LayoutBox {
+            let bounds = RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width,

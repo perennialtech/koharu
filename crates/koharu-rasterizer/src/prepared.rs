@@ -465,10 +465,30 @@ pub struct Bounds {
     pub height: f32,
 }
 
+impl Bounds {
+    #[must_use]
+    pub fn corners(self) -> [(f32, f32); 4] {
+        let (right, bottom) = (self.x + self.width, self.y + self.height);
+        [
+            (self.x, self.y),
+            (right, self.y),
+            (right, bottom),
+            (self.x, bottom),
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Presentation {
     pub visible: bool,
     pub opacity: f32,
+}
+
+impl Presentation {
+    pub(crate) fn visible_opacity(self) -> Option<f32> {
+        (self.visible && self.opacity.is_finite() && self.opacity > 0.0)
+            .then(|| self.opacity.min(1.0))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -506,6 +526,38 @@ pub struct PreparedRaster {
 }
 
 impl PreparedRaster {
+    /// Splits a source into row-major tiles with one pixel of neighboring
+    /// artwork on each interior edge for filtered sampling.
+    pub fn new(source: ResourceId, width: u32, height: u32) -> Result<Self> {
+        validate_surface(width, height)?;
+        Ok(Self {
+            source,
+            width,
+            height,
+            tiles: Self::tiles(width, height).collect(),
+        })
+    }
+
+    fn tiles(width: u32, height: u32) -> impl Iterator<Item = PreparedRasterTile> {
+        let edge = PREPARED_RASTER_TILE_DIMENSION;
+        (0..height).step_by(edge as usize).flat_map(move |y| {
+            (0..width)
+                .step_by(edge as usize)
+                .map(move |x| PreparedRasterTile {
+                    x,
+                    y,
+                    width: (width - x).min(edge),
+                    height: (height - y).min(edge),
+                    gutter: [
+                        u32::from(x > 0),
+                        u32::from(y > 0),
+                        u32::from(width - x > edge),
+                        u32::from(height - y > edge),
+                    ],
+                })
+        })
+    }
+
     fn validate(
         &self,
         resources: &HashMap<ResourceId, &PreparedResourceRef>,
@@ -531,31 +583,15 @@ impl PreparedRaster {
             ));
         }
         referenced.insert(self.source);
-        let columns = self.width.div_ceil(PREPARED_RASTER_TILE_DIMENSION);
-        let rows = self.height.div_ceil(PREPARED_RASTER_TILE_DIMENSION);
-        if usize::try_from(u64::from(columns) * u64::from(rows)).ok() != Some(self.tiles.len()) {
-            return Err(Error::invalid("raster tile count does not cover the image"));
-        }
-        for (index, tile) in self.tiles.iter().enumerate() {
-            let index = u32::try_from(index)
-                .map_err(|_| Error::invalid("raster tile index exceeds u32"))?;
-            let column = index % columns;
-            let row = index / columns;
-            let x = column * PREPARED_RASTER_TILE_DIMENSION;
-            let y = row * PREPARED_RASTER_TILE_DIMENSION;
-            let width = (self.width - x).min(PREPARED_RASTER_TILE_DIMENSION);
-            let height = (self.height - y).min(PREPARED_RASTER_TILE_DIMENSION);
-            let gutter = [
-                u32::from(x > 0),
-                u32::from(y > 0),
-                u32::from(x + width < self.width),
-                u32::from(y + height < self.height),
-            ];
-            if (tile.x, tile.y, tile.width, tile.height, tile.gutter)
-                != (x, y, width, height, gutter)
-            {
-                return Err(Error::invalid("raster tiles are not in canonical order"));
-            }
+        if self
+            .tiles
+            .iter()
+            .copied()
+            .ne(Self::tiles(self.width, self.height))
+        {
+            return Err(Error::invalid(
+                "raster tiles do not cover the image in canonical order",
+            ));
         }
         Ok(())
     }
@@ -791,12 +827,15 @@ impl PreparedResource {
     }
 
     #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Font { bytes, .. } | Self::EncodedRaster { bytes, .. } => bytes,
+        }
+    }
+
+    #[must_use]
     pub fn byte_len(&self) -> u64 {
-        let length = match self {
-            Self::Font { bytes, .. } => bytes.len(),
-            Self::EncodedRaster { bytes, .. } => bytes.len(),
-        };
-        u64::try_from(length).unwrap_or(u64::MAX)
+        self.bytes().len() as u64
     }
 
     #[must_use]
@@ -828,15 +867,26 @@ impl PreparedResource {
         bytes: Arc<[u8]>,
     ) -> Result<Self> {
         let media_type = media_type.into();
-        let resource = Self::EncodedRaster {
-            id: ResourceId::for_encoded_raster(width, height, &media_type, &bytes),
+        Ok(Self::EncodedRaster {
+            id: Self::raster_id(width, height, &media_type, &bytes)?,
             width,
             height,
             media_type,
             bytes,
-        };
-        resource.validate()?;
-        Ok(resource)
+        })
+    }
+
+    fn raster_id(width: u32, height: u32, media_type: &str, bytes: &[u8]) -> Result<ResourceId> {
+        validate_surface(width, height)?;
+        if bytes.is_empty() {
+            return Err(Error::invalid("encoded raster resource is empty"));
+        }
+        if media_type.len() > 255 || !media_type.contains('/') || media_type.contains('\0') {
+            return Err(Error::invalid("encoded raster media type is invalid"));
+        }
+        Ok(ResourceId::for_encoded_raster(
+            width, height, media_type, bytes,
+        ))
     }
 
     fn validate(&self) -> Result<()> {
@@ -856,18 +906,7 @@ impl PreparedResource {
                 media_type,
                 bytes,
             } => {
-                validate_surface(*width, *height)?;
-                if bytes.is_empty() {
-                    return Err(Error::invalid("encoded raster resource is empty"));
-                }
-                if media_type.is_empty()
-                    || media_type.len() > 255
-                    || !media_type.contains('/')
-                    || media_type.contains('\0')
-                {
-                    return Err(Error::invalid("encoded raster media type is invalid"));
-                }
-                if *id != ResourceId::for_encoded_raster(*width, *height, media_type, bytes) {
+                if *id != Self::raster_id(*width, *height, media_type, bytes)? {
                     return Err(Error::invalid(
                         "encoded raster resource content id does not match",
                     ));
@@ -906,7 +945,7 @@ fn validate_frame(frame: &PreparedFrame, resource_refs: &[PreparedResourceRef]) 
     Ok(())
 }
 
-fn validate_surface(width: u32, height: u32) -> Result<()> {
+pub fn validate_surface(width: u32, height: u32) -> Result<()> {
     if width == 0
         || height == 0
         || width > MAX_SURFACE_DIMENSION

@@ -6,7 +6,6 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result as AnyResult};
-use image::RgbaImage;
 use vello::{
     kurbo::{Affine, Rect, Stroke},
     peniko::{Color, Extend, Fill, FontData, ImageAlphaType, ImageQuality, ImageSampler},
@@ -20,7 +19,6 @@ use crate::{
     Error, FillRule, Frame, PreparedGlyph, PreparedGlyphRun, PreparedSceneCommand, Raster,
     RasterImage, RasterOptions, Result,
     frame::{PreparedVector, compile_path},
-    native::finish_raster,
 };
 
 struct ReusableContext {
@@ -54,19 +52,19 @@ impl CpuRasterizer {
     pub fn rasterize(&self, frame: &Frame, options: RasterOptions) -> Result<Raster> {
         let (width, height) = frame.size();
         let (left, top) = frame.origin();
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let image = match rasterize_frame(&mut guard, frame, width, height, options) {
-            Ok(image) => image,
-            Err(err) => {
-                if let Some(entry) = guard.as_mut() {
-                    entry.ctx.reset();
-                }
-                return Err(Error::backend(err));
-            }
-        };
+        let image = options
+            .render(width, height, |w, h, scale| {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                rasterize_frame(&mut guard, frame, w, h, scale).inspect_err(|_| {
+                    if let Some(entry) = guard.as_mut() {
+                        entry.ctx.reset();
+                    }
+                })
+            })
+            .map_err(Error::backend)?;
         Ok(Raster { image, left, top })
     }
 }
@@ -76,13 +74,10 @@ fn rasterize_frame(
     frame: &Frame,
     width: u32,
     height: u32,
-    options: RasterOptions,
-) -> AnyResult<RgbaImage> {
-    let surface = options.surface(width, height)?;
-    let target_w =
-        u16::try_from(surface.raster_width).context("CPU render surface width exceeds u16::MAX")?;
-    let target_h = u16::try_from(surface.raster_height)
-        .context("CPU render surface height exceeds u16::MAX")?;
+    scale: u32,
+) -> AnyResult<Vec<u8>> {
+    let target_w = u16::try_from(width).context("CPU render surface width exceeds u16::MAX")?;
+    let target_h = u16::try_from(height).context("CPU render surface height exceeds u16::MAX")?;
 
     let entry = slot.get_or_insert_with(|| ReusableContext {
         ctx: RenderContext::new(target_w, target_h),
@@ -94,14 +89,11 @@ fn rasterize_frame(
         entry.ctx.reset();
     }
 
-    let outer = Affine::scale(f64::from(surface.scale)) * frame.normalization();
+    let outer = Affine::scale(f64::from(scale)) * frame.normalization();
     for layer in frame.layers() {
-        let presentation = layer.presentation();
-        if !presentation.visible || !presentation.opacity.is_finite() || presentation.opacity <= 0.0
-        {
+        let Some(opacity) = layer.presentation().visible_opacity() else {
             continue;
-        }
-        let opacity = presentation.opacity.clamp(0.0, 1.0);
+        };
         let placement = outer * layer.placement();
 
         if let Some(image) = layer.raster_image() {
@@ -135,11 +127,7 @@ fn rasterize_frame(
     );
     entry.ctx.reset();
 
-    finish_raster(
-        target.take_rgba8(ImageAlphaType::Alpha),
-        surface,
-        options.downsample_filter,
-    )
+    Ok(target.take_rgba8(ImageAlphaType::Alpha))
 }
 
 fn draw_raster(

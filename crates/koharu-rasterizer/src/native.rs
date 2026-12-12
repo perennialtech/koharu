@@ -69,32 +69,31 @@ impl RasterOptions {
         }
     }
 
-    pub(crate) fn surface(self, width: u32, height: u32) -> AnyResult<Surface> {
-        checked_surface(width, height)?;
+    /// Both rasterizers draw at the scaled dimensions, then filter straight RGBA once.
+    pub(crate) fn render(
+        self,
+        width: u32,
+        height: u32,
+        draw: impl FnOnce(u32, u32, u32) -> AnyResult<Vec<u8>>,
+    ) -> AnyResult<RgbaImage> {
+        if width == 0 || height == 0 {
+            bail!("invalid render surface {width}x{height}");
+        }
         let scale = self.supersampling_factor.clamp(1, MAX_SUPERSAMPLING_FACTOR);
         let size = |length: u32| {
             length
                 .checked_mul(scale)
                 .context("render surface size overflow")
         };
-        Ok(Surface {
-            scale,
-            width,
-            height,
-            raster_width: size(width)?,
-            raster_height: size(height)?,
-        })
+        let (w, h) = (size(width)?, size(height)?);
+        let pixels = draw(w, h, scale)?;
+        let image = RgbaImage::from_raw(w, h, pixels).context("invalid RGBA render buffer")?;
+        if scale == 1 {
+            Ok(image)
+        } else {
+            downsample(image, width, height, self.downsample_filter)
+        }
     }
-}
-
-/// Output size and the render surface that is downsampled to it.
-#[derive(Clone, Copy)]
-pub(crate) struct Surface {
-    pub(crate) scale: u32,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) raster_width: u32,
-    pub(crate) raster_height: u32,
 }
 
 impl Default for RasterOptions {
@@ -305,25 +304,12 @@ impl Rasterizer {
     pub fn rasterize(&self, frame: &Frame, options: RasterOptions) -> Result<Raster> {
         let (width, height) = frame.size();
         let (left, top) = frame.origin();
-        let image = self
-            .rasterize_frame_inner(frame, width, height, options)
+        let image = options
+            .render(width, height, |w, h, scale| {
+                self.readback_commands(&frame.composition_commands(scale), w, h)
+            })
             .map_err(Error::backend)?;
         Ok(Raster { image, left, top })
-    }
-
-    fn rasterize_frame_inner(
-        &self,
-        frame: &Frame,
-        width: u32,
-        height: u32,
-        options: RasterOptions,
-    ) -> AnyResult<RgbaImage> {
-        let surface = options.surface(width, height)?;
-        let scale = surface.scale;
-        let commands = frame.composition_commands(scale);
-        let pixels =
-            self.readback_commands(&commands, surface.raster_width, surface.raster_height)?;
-        finish_raster(pixels, surface, options.downsample_filter)
     }
 
     pub fn rasterize_commands(
@@ -333,45 +319,36 @@ impl Rasterizer {
         height: u32,
         options: RasterOptions,
     ) -> Result<RgbaImage> {
-        self.rasterize_commands_inner(commands, width, height, options)
+        options
+            .render(width, height, |w, h, scale| {
+                let scaled;
+                let commands = if scale == 1 {
+                    commands
+                } else {
+                    let transform = Affine::scale(f64::from(scale));
+                    scaled = commands
+                        .iter()
+                        .map(|command| match command {
+                            CompositionCommand::Raster(draw) => {
+                                CompositionCommand::Raster(RasterDraw {
+                                    image: draw.image.clone(),
+                                    transform: transform * draw.transform,
+                                    opacity: draw.opacity,
+                                    erase: draw.erase,
+                                })
+                            }
+                            CompositionCommand::Vector(scene) => {
+                                let mut scaled = Scene::new();
+                                scaled.append(scene, Some(transform));
+                                CompositionCommand::Vector(Box::new(scaled))
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    &scaled
+                };
+                self.readback_commands(commands, w, h)
+            })
             .map_err(Error::backend)
-    }
-
-    fn rasterize_commands_inner(
-        &self,
-        commands: &[CompositionCommand],
-        width: u32,
-        height: u32,
-        options: RasterOptions,
-    ) -> AnyResult<RgbaImage> {
-        let surface = options.surface(width, height)?;
-        let scale = surface.scale;
-        let scaled;
-        let commands = if scale == 1 {
-            commands
-        } else {
-            let transform = Affine::scale(f64::from(scale));
-            scaled = commands
-                .iter()
-                .map(|command| match command {
-                    CompositionCommand::Raster(draw) => CompositionCommand::Raster(RasterDraw {
-                        image: draw.image.clone(),
-                        transform: transform * draw.transform,
-                        opacity: draw.opacity,
-                        erase: draw.erase,
-                    }),
-                    CompositionCommand::Vector(scene) => {
-                        let mut scaled = Scene::new();
-                        scaled.append(scene, Some(transform));
-                        CompositionCommand::Vector(Box::new(scaled))
-                    }
-                })
-                .collect::<Vec<_>>();
-            &scaled
-        };
-        let pixels =
-            self.readback_commands(commands, surface.raster_width, surface.raster_height)?;
-        finish_raster(pixels, surface, options.downsample_filter)
     }
 
     pub fn rasterize_scene(
@@ -382,38 +359,34 @@ impl Rasterizer {
         background: [u8; 4],
         options: RasterOptions,
     ) -> Result<RgbaImage> {
-        self.rasterize_scene_inner(scene, width, height, background, options)
+        options
+            .render(width, height, |width, height, scale| {
+                let mut scaled;
+                let scene = if scale == 1 {
+                    scene
+                } else {
+                    scaled = Scene::new();
+                    scaled.append(scene, Some(Affine::scale(f64::from(scale))));
+                    &scaled
+                };
+                self.readback(width, height, false, |gpu, view| {
+                    gpu.renderer
+                        .render_to_texture(
+                            &gpu.device.raw,
+                            &gpu.queue,
+                            scene,
+                            view,
+                            &RenderParams {
+                                base_color: rgba(background),
+                                width,
+                                height,
+                                antialiasing_method: AaConfig::Area,
+                            },
+                        )
+                        .context("Vello rendering failed")
+                })
+            })
             .map_err(Error::backend)
-    }
-
-    fn rasterize_scene_inner(
-        &self,
-        scene: &Scene,
-        width: u32,
-        height: u32,
-        background: [u8; 4],
-        options: RasterOptions,
-    ) -> AnyResult<RgbaImage> {
-        let surface = options.surface(width, height)?;
-        let scale = surface.scale;
-        let scaled;
-        let scene = if scale == 1 {
-            scene
-        } else {
-            scaled = {
-                let mut scaled = Scene::new();
-                scaled.append(scene, Some(Affine::scale(f64::from(scale))));
-                scaled
-            };
-            &scaled
-        };
-        let pixels = self.readback_scene(
-            scene,
-            surface.raster_width,
-            surface.raster_height,
-            background,
-        )?;
-        finish_raster(pixels, surface, options.downsample_filter)
     }
 
     fn readback_commands(
@@ -435,31 +408,6 @@ impl Rasterizer {
                 [0; 4],
                 [0, 0, width, height],
             )?)
-        })
-    }
-
-    fn readback_scene(
-        &self,
-        scene: &Scene,
-        width: u32,
-        height: u32,
-        background: [u8; 4],
-    ) -> AnyResult<Vec<u8>> {
-        self.readback(width, height, false, |gpu, view| {
-            gpu.renderer
-                .render_to_texture(
-                    &gpu.device.raw,
-                    &gpu.queue,
-                    scene,
-                    view,
-                    &RenderParams {
-                        base_color: rgba(background),
-                        width,
-                        height,
-                        antialiasing_method: AaConfig::Area,
-                    },
-                )
-                .context("Vello rendering failed")
         })
     }
 
@@ -596,13 +544,6 @@ async fn request_device() -> AnyResult<(wgpu::Device, wgpu::Queue)> {
         .context("no WGPU adapter supports Vello's required features")
 }
 
-fn checked_surface(width: u32, height: u32) -> AnyResult<()> {
-    if width == 0 || height == 0 {
-        bail!("invalid render surface {width}x{height}");
-    }
-    Ok(())
-}
-
 impl RenderTarget {
     fn new(
         device: &wgpu::Device,
@@ -647,17 +588,13 @@ impl RenderTarget {
     }
 }
 
-pub(crate) fn finish_raster(
-    pixels: Vec<u8>,
-    surface: Surface,
+fn downsample(
+    image: RgbaImage,
+    width: u32,
+    height: u32,
     filter: DownsampleFilter,
 ) -> AnyResult<RgbaImage> {
-    let image = RgbaImage::from_raw(surface.raster_width, surface.raster_height, pixels)
-        .context("WGPU returned an invalid RGBA buffer")?;
-    if surface.raster_width == surface.width {
-        return Ok(image);
-    }
-    let mut downsampled = RgbaImage::new(surface.width, surface.height);
+    let mut downsampled = RgbaImage::new(width, height);
     let resize_options = ResizeOptions::new()
         .resize_alg(filter.into())
         .use_alpha(true);
@@ -668,11 +605,11 @@ pub(crate) fn finish_raster(
             image.image_view::<U8x4>(),
             downsampled.image_view_mut::<U8x4>(),
         ) else {
-            bail!("WGPU render is not 8-bit RGBA");
+            bail!("render is not 8-bit RGBA");
         };
         Resizer::new()
             .resize_typed(&source, &mut destination, &resize_options)
-            .context("failed to downsample WGPU render")?;
+            .context("failed to downsample render")?;
     }
     Ok(downsampled)
 }

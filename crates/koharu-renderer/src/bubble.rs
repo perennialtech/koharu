@@ -1,5 +1,6 @@
 //! Bubble-aware layout bounds derived from explicit scene relations.
 
+use crate::RenderBounds;
 use koharu_scene::Geometry;
 
 const MAX_CONTOUR_POINTS: usize = 1_024;
@@ -9,28 +10,8 @@ type Polygon = Vec<Point>;
 type IndexedPolygon = (usize, Polygon);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LayoutBox {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl LayoutBox {
-    pub(crate) fn corners(self) -> [Point; 4] {
-        let (right, bottom) = (self.x + self.width, self.y + self.height);
-        [
-            (self.x, self.y),
-            (right, self.y),
-            (right, bottom),
-            (self.x, bottom),
-        ]
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GeometryFrame {
-    pub bounds: LayoutBox,
+    pub bounds: RenderBounds,
     pub angle_degrees: f32,
 }
 
@@ -675,7 +656,7 @@ fn clip_half_plane(polygon: &[(f32, f32)], normal: (f32, f32), offset: f32) -> V
     output
 }
 
-pub(crate) fn geometry_bounds(geometry: &Geometry) -> Option<LayoutBox> {
+pub(crate) fn geometry_bounds(geometry: &Geometry) -> Option<RenderBounds> {
     if geometry
         .points
         .iter()
@@ -705,7 +686,7 @@ pub(crate) fn geometry_bounds(geometry: &Geometry) -> Option<LayoutBox> {
     {
         return None;
     }
-    Some(LayoutBox {
+    Some(RenderBounds {
         x,
         y,
         width,
@@ -741,7 +722,7 @@ pub(crate) fn geometry_frame(
         let height = max_y - min_y;
         let center_x = (min_x + max_x) * 0.5;
         let center_y = (min_y + max_y) * 0.5;
-        let bounds = LayoutBox {
+        let bounds = RenderBounds {
             x: (center_x * cos - center_y * sin - width * 0.5) as f32,
             y: (center_x * sin + center_y * cos - height * 0.5) as f32,
             width: width as f32,
@@ -796,7 +777,7 @@ pub(crate) fn geometry_frame(
     let center_x = (top_left.x + top_right.x + bottom_right.x + bottom_left.x) * 0.25;
     let center_y = (top_left.y + top_right.y + bottom_right.y + bottom_left.y) * 0.25;
     Some(GeometryFrame {
-        bounds: LayoutBox {
+        bounds: RenderBounds {
             x: (center_x - width * 0.5) as f32,
             y: (center_y - height * 0.5) as f32,
             width: width as f32,
@@ -826,7 +807,7 @@ mod tests {
 
         assert_eq!(
             geometry_bounds(&geometry),
-            Some(LayoutBox {
+            Some(RenderBounds {
                 x: 20.0,
                 y: 30.0,
                 width: 60.0,
@@ -869,7 +850,7 @@ mod tests {
     #[test]
     fn flow_cells_split_the_frame_between_source_anchors() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
@@ -895,7 +876,7 @@ mod tests {
     #[test]
     fn flow_cells_fallback_preserves_the_physical_contour() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
@@ -920,7 +901,7 @@ mod tests {
     #[test]
     fn flow_cells_cut_the_contour_neck_before_using_anchor_bisectors() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
@@ -958,7 +939,7 @@ mod tests {
     #[test]
     fn flow_cells_ignore_edge_noise_when_splitting_overlapping_boxes() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 167.0,
@@ -1021,7 +1002,7 @@ mod tests {
     #[test]
     fn flow_cells_keep_the_short_neck_between_rounded_lobes() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 91.0,
@@ -1127,7 +1108,7 @@ mod tests {
     #[test]
     fn flow_cells_use_the_overlap_junctions_of_uneven_rounded_lobes() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 186.0,
@@ -1210,7 +1191,7 @@ mod tests {
     #[test]
     fn flow_cells_recursively_decompose_a_three_lobe_contour() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
@@ -1269,7 +1250,7 @@ mod tests {
     #[test]
     fn flow_cells_disambiguate_coincident_source_anchors() {
         let frame = GeometryFrame {
-            bounds: LayoutBox {
+            bounds: RenderBounds {
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
