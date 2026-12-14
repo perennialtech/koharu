@@ -105,6 +105,12 @@ impl Pipeline {
         })
     }
 
+    /// Loads every stage model up front so the first page does not pay model
+    /// initialization latency.
+    pub async fn preload_models(&self) -> Result<()> {
+        self.runner.lock().await.preload_all().await
+    }
+
     /// Unloads all cached stage models and releases shared TensorRT scratch
     /// memory once no pipeline execution is in flight.
     pub async fn unload_models(&self) -> bool {

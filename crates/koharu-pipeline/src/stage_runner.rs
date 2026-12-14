@@ -117,6 +117,14 @@ impl StageRunner {
         }
     }
 
+    pub(crate) async fn preload_all(&self) -> anyhow::Result<()> {
+        let _permit = self.accelerator.acquire().await;
+        for stage in Stage::ALL {
+            self.stages.processor(stage).load().await?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn unload_all(&self) -> bool {
         let mut unloaded = false;
         for stage in Stage::ALL {
