@@ -73,15 +73,22 @@ pub(crate) async fn run(arguments: &Arguments) -> Result<()> {
         }
     });
 
-    // Unload resident GPU weights after this long with no requests; active
-    // bursts keep every model warm while idle workers release VRAM.
-    const IDLE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+    let idle_unload = (arguments.idle_unload_seconds > 0)
+        .then(|| Duration::from_secs(arguments.idle_unload_seconds));
+    if idle_unload.is_none() {
+        worker
+            .pipeline
+            .preload_models()
+            .await
+            .context("cannot preload models")?;
+        tracing::info!("preloaded models; idle unloading disabled");
+    }
 
     let _ = replies.send((Reply::Ready, Bytes::new()));
-    let mut models_loaded = false;
+    let mut models_loaded = idle_unload.is_none();
     loop {
-        let next = if models_loaded {
-            match tokio::time::timeout(IDLE_UNLOAD_TIMEOUT, queue.recv()).await {
+        let next = match (idle_unload, models_loaded) {
+            (Some(timeout), true) => match tokio::time::timeout(timeout, queue.recv()).await {
                 Ok(item) => item,
                 Err(_) => {
                     if worker.pipeline.unload_models().await {
@@ -90,9 +97,8 @@ pub(crate) async fn run(arguments: &Arguments) -> Result<()> {
                     models_loaded = false;
                     continue;
                 }
-            }
-        } else {
-            queue.recv().await
+            },
+            _ => queue.recv().await,
         };
         let Some((input, stop)) = next else {
             break;
@@ -113,7 +119,7 @@ pub(crate) async fn run(arguments: &Arguments) -> Result<()> {
             }
         };
         let _ = replies.send(reply);
-        if queue.is_empty() {
+        if idle_unload.is_some() && queue.is_empty() {
             koharu_ml::release_scratch(&device);
         }
     }

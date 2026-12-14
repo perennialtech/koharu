@@ -59,6 +59,11 @@ struct Arguments {
     #[arg(long, env = "KOHARU_AZURE_REGION")]
     azure_region: Option<String>,
 
+    /// Seconds of idle time before unloading GPU models. Set to 0 to preload
+    /// models at startup and keep them and TensorRT scratch resident.
+    #[arg(long, env = "KOHARU_IDLE_UNLOAD_SECONDS", default_value_t = 60)]
+    idle_unload_seconds: u64,
+
     /// Run as the model worker. The server starts it with this flag.
     #[arg(long, hide = true)]
     worker: bool,
