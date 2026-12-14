@@ -324,7 +324,7 @@ mod translation {
         let llm_ok = (
             "/chat/completions",
             "200 OK",
-            r#"{"choices":[{"message":{"content":"{\"translations\":[\"text\"]}"}}]}"#,
+            r#"{"choices":[{"message":{"content":"{\"translations\":{\"0\":\"text\"}}"}}]}"#,
         );
         for (engines, source, responses, observes_image) in [
             (vec![llm], Some(image_asset(1)), vec![llm_ok], true),

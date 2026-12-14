@@ -253,7 +253,7 @@ mod tests {
     async fn hosted_choices_check_refusal_and_finish_before_content() {
         use serde_json::json;
 
-        let content = r#"{"translations":["..."]}"#;
+        let content = r#"{"translations":{"0":"..."}}"#;
         for (choice, expected) in [
             (
                 json!({"message":{"content":null, "refusal":"policy refusal"}}),
@@ -308,7 +308,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_blank_translations_only_for_nonblank_source_segments() {
-        let choice = serde_json::json!({"message":{"content":r#"{"translations":[""," \t"]}"#}});
+        let choice =
+            serde_json::json!({"message":{"content":r#"{"translations":{"0":"","1":" \t"}}"#}});
         let error = failover_error(&["", "one"], chat_response(choice.clone())).await;
         assert!(
             error.contains("blank translation for source segment at index 1"),

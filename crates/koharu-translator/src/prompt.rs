@@ -1,18 +1,32 @@
-use std::fmt::Write;
+use std::{collections::BTreeMap, fmt::Write};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use indoc::indoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Language, TranslationContext, TranslationRequest};
 
+/// Formats a zero-padded key so lexicographic JSON object order matches
+/// segment order across Rust `BTreeMap` and provider JSON-schema grammars.
+fn segment_key(index: usize, total: usize) -> String {
+    let width = total.saturating_sub(1).to_string().len();
+    format!("{index:0width$}")
+}
+
 pub(crate) fn prompts(request: &TranslationRequest) -> anyhow::Result<(String, String)> {
+    let total = request.segments.len();
+    let segments = request
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(index, text)| (segment_key(index, total), text.as_str()))
+        .collect();
     let input = TranslationInput {
         source_language: request.source_language,
         target_language: request.target_language,
         context: &request.context,
-        segments: &request.segments,
+        segments,
     };
     let user = serde_json::to_string(&input).context("failed to serialize translation input")?;
     Ok((translation_system_prompt(request), user))
@@ -23,14 +37,34 @@ pub(crate) fn translations(
     text: &str,
     source_segments: &[String],
 ) -> anyhow::Result<Vec<String>> {
-    let output = serde_json::from_str::<TranslationOutput>(text).with_context(|| {
+    let mut output = serde_json::from_str::<TranslationOutput>(text).with_context(|| {
         format!(
             "{provider} returned invalid translation JSON for {} segments; response was: {}",
             source_segments.len(),
             snippet(text),
         )
     })?;
-    Ok(output.translations)
+    let total = source_segments.len();
+    let mut ordered = Vec::with_capacity(total);
+    for index in 0..total {
+        let key = segment_key(index, total);
+        let Some(value) = output.translations.remove(&key) else {
+            bail!(
+                "{provider} omitted translation key `{key}` for {total} segments; response was: {}",
+                snippet(text),
+            );
+        };
+        ordered.push(value);
+    }
+    if !output.translations.is_empty() {
+        let unexpected: Vec<_> = output.translations.keys().map(String::as_str).collect();
+        bail!(
+            "{provider} returned unexpected translation keys {:?} for {total} segments; response was: {}",
+            unexpected,
+            snippet(text),
+        );
+    }
+    Ok(ordered)
 }
 
 /// Keeps a model response readable in a log line without truncating so hard
@@ -66,16 +100,21 @@ pub(crate) fn snippet(text: &str) -> String {
 }
 
 pub(crate) fn output_schema(expected: usize) -> Value {
+    let mut properties = serde_json::Map::with_capacity(expected);
+    let mut required = Vec::with_capacity(expected);
+    for index in 0..expected {
+        let key = segment_key(index, expected);
+        properties.insert(key.clone(), json!({ "type": "string" }));
+        required.push(key);
+    }
     json!({
         "type": "object",
         "properties": {
             "translations": {
-                "type": "array",
-                "minItems": expected,
-                "maxItems": expected,
-                "items": {
-                    "type": "string"
-                }
+                "type": "object",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false
             }
         },
         "required": ["translations"],
@@ -93,16 +132,16 @@ fn translation_system_prompt(request: &TranslationRequest) -> String {
             You are a professional manga translator.
 
             Translation requirements:
-            - Translate every input segment from {source} into natural {target}.
+            - Translate every numbered input segment from {source} into natural {target}, keeping exact 1-to-1 alignment by key.
             - Preserve meaning, character voice, emotional tone, relationship nuance, emphasis, and sound effects.
             - Localize idioms and sound effects naturally while keeping wording concise enough for speech bubbles.
-            - Use surrounding segments only for disambiguation and continuity; never merge or split segments.
+            - Adjacent segments may contain parts of one sentence split across bubble lobes. Translate each key's own fragment in place so every key maps strictly to its corresponding source segment; never combine two keys into one or shift subsequent translations earlier.
             - Write every translated string only in {target}; do not include source text, notes, explanations, or alternatives.
             - Never preserve or repeat original-language text; translate names, terms, and sound effects using natural {target} conventions.
 
             Output requirements:
-            - Return only a compact JSON object whose `translations` array contains one translated string per input segment, in the exact same order.
-            - Never merge, split, omit, duplicate, or add segments.
+            - Return only a compact JSON object whose `translations` object maps every input key to the translation of that exact key.
+            - Never merge, split, omit, shift, or duplicate entries.
         "},
         source = source,
         target = request.target_language,
@@ -145,13 +184,13 @@ struct TranslationInput<'a> {
     source_language: Option<Language>,
     target_language: Language,
     context: &'a [TranslationContext],
-    segments: &'a [String],
+    segments: BTreeMap<String, &'a str>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TranslationOutput {
-    translations: Vec<String>,
+    translations: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -160,11 +199,14 @@ mod tests {
 
     #[test]
     fn snippet_keeps_a_response_on_one_line() {
-        let flattened = snippet("{\n  \"translations\": [\n\t\"hello\"\n  ]\n}");
+        let flattened = snippet("{\n  \"translations\": {\n\t\"0\": \"hello\"\n  }\n}");
 
         assert!(!flattened.contains('\n'), "{flattened}");
         assert!(!flattened.contains('\t'), "{flattened}");
-        assert_eq!(flattened, r#"{\n  "translations": [\n\t"hello"\n  ]\n}"#);
+        assert_eq!(
+            flattened,
+            r#"{\n  "translations": {\n\t"0": "hello"\n  }\n}"#
+        );
     }
 
     #[test]
@@ -184,25 +226,34 @@ mod tests {
     }
 
     #[test]
-    fn parses_plain_json() {
+    fn parses_keyed_json_and_zero_pads_multidigit_keys() {
         let source = ["one".to_owned(), "two".to_owned()];
-        let response = r#"{"translations":["hello","world"]}"#;
+        let response = r#"{"translations":{"1":"world","0":"hello"}}"#;
 
         assert_eq!(
             translations("test", response, &source).unwrap(),
             ["hello", "world"]
         );
+
+        let eleven: Vec<String> = (0..11).map(|i| format!("s{i}")).collect();
+        let pairs: Vec<String> = (0..11).map(|i| format!(r#""{i:02}":"t{i}""#)).collect();
+        let response = format!(r#"{{"translations":{{{}}}}}"#, pairs.join(","));
+        let expected: Vec<String> = (0..11).map(|i| format!("t{i}")).collect();
+        assert_eq!(translations("test", &response, &eleven).unwrap(), expected);
     }
 
     #[test]
-    fn rejects_wrapped_and_malformed_json() {
+    fn rejects_wrapped_malformed_and_mismatched_key_json() {
         let source = ["one".to_owned(), "two".to_owned()];
         for response in [
-            "```json\n{\"translations\":[\"hello\",\"world\"]}\n```",
-            r#"{"translations":["hello","world"],"notes":[]}"#,
-            r#"{translations: ['hello', 'world']}"#,
-            r#"Here is the result: {"translations": ["hello", "world"]}"#,
-            "{\"translations\":[\"hello\",\"world\"",
+            "```json\n{\"translations\":{\"0\":\"hello\",\"1\":\"world\"}}\n```",
+            r#"{"translations":{"0":"hello","1":"world"},"notes":[]}"#,
+            r#"{"translations":{"0":"hello"}}"#,
+            r#"{"translations":{"0":"hello","1":"world","2":"extra"}}"#,
+            r#"{"translations":["hello","world"]}"#,
+            r#"{translations: {'0': 'hello', '1': 'world'}}"#,
+            r#"Here is the result: {"translations": {"0": "hello", "1": "world"}}"#,
+            "{\"translations\":{\"0\":\"hello\",\"1\":\"world\"",
         ] {
             assert!(
                 translations("test", response, &source).is_err(),
@@ -214,7 +265,7 @@ mod tests {
     #[test]
     fn parse_error_preserves_the_root_failure_and_response() {
         let source = ["one".to_owned()];
-        let response = "{\n  \"translations\": [42]\n}";
+        let response = "{\n  \"translations\": {\"0\": 42}\n}";
         let error = format!(
             "{:#}",
             translations("test", response, &source).expect_err("non-string item should fail")
@@ -222,20 +273,20 @@ mod tests {
 
         assert!(error.contains("expected a string"), "{error}");
         assert!(
-            error.contains(r#"response was: {\n  "translations": [42]\n}"#),
+            error.contains(r#"response was: {\n  "translations": {"0": 42}\n}"#),
             "{error}"
         );
     }
 
     #[test]
-    fn prompt_payload_contains_ordered_context_and_segments() {
+    fn prompt_payload_contains_ordered_context_and_keyed_segments() {
         let request = TranslationRequest::new(["new"], Language::English)
             .with_context([TranslationContext::new("old", "previous")]);
         let (_, user) = prompts(&request).unwrap();
         let input: serde_json::Value = serde_json::from_str(&user).unwrap();
         assert_eq!(input["context"][0]["source"], "old");
         assert_eq!(input["context"][0]["translation"], "previous");
-        assert_eq!(input["segments"][0], "new");
+        assert_eq!(input["segments"]["0"], "new");
     }
 
     #[test]
@@ -245,17 +296,20 @@ mod tests {
             .with_instructions("Use informal speech.");
         let prompt = translation_system_prompt(&request);
         assert!(prompt.contains("from Japanese into natural Korean"));
-        assert!(prompt.contains("exact same order"));
+        assert!(prompt.contains("1-to-1 alignment by key"));
         assert!(prompt.contains("Use informal speech."));
     }
 
     #[test]
-    fn schema_requires_the_expected_number_of_strings() {
-        let schema = output_schema(3);
+    fn schema_requires_every_zero_padded_segment_key() {
+        let schema = output_schema(12);
         let translations = &schema["properties"]["translations"];
-        assert_eq!(translations["minItems"], 3);
-        assert_eq!(translations["maxItems"], 3);
-        assert_eq!(translations["items"]["type"], "string");
+        assert_eq!(translations["type"], "object");
+        assert_eq!(translations["additionalProperties"], false);
+        assert_eq!(translations["required"][0], "00");
+        assert_eq!(translations["required"][11], "11");
+        assert_eq!(translations["properties"]["00"]["type"], "string");
+        assert_eq!(translations["properties"]["11"]["type"], "string");
         assert_eq!(schema["additionalProperties"], false);
     }
 
