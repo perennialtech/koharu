@@ -164,8 +164,8 @@ mod tests {
             assert_eq!(value["response_format"]["type"], "json_schema");
             assert_eq!(value["response_format"]["json_schema"]["strict"], true);
             assert_eq!(
-                value["response_format"]["json_schema"]["schema"]["properties"]["translations"]["maxItems"],
-                2
+                value["response_format"]["json_schema"]["schema"]["properties"]["translations"]["required"],
+                json!(["0", "1"])
             );
             match endpoint {
                 ChatEndpoint::Compatible(_) => assert_eq!(value["reasoning_effort"], "none"),
