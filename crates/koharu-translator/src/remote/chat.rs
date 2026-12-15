@@ -108,9 +108,11 @@ fn endpoint(base: &Url, suffix: &str) -> String {
 fn user_content(text: String, image: Option<String>) -> Value {
     match image {
         None => Value::String(text),
+        // Multimodal chat templates (including Gemma 4) expect visual inputs
+        // before the text payload in a user turn.
         Some(url) => json!([
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": url}}
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": text}
         ]),
     }
 }
@@ -178,13 +180,13 @@ mod tests {
     }
 
     #[test]
-    fn serializes_text_before_an_attached_image() {
+    fn serializes_an_attached_image_before_text() {
         let value = user_content(
             "translate".into(),
             Some("data:image/jpeg;base64,image".into()),
         );
-        assert_eq!(value[0], json!({"type": "text", "text": "translate"}));
-        assert_eq!(value[1]["type"], "image_url");
-        assert_eq!(value[1]["image_url"]["url"], "data:image/jpeg;base64,image");
+        assert_eq!(value[0]["type"], "image_url");
+        assert_eq!(value[0]["image_url"]["url"], "data:image/jpeg;base64,image");
+        assert_eq!(value[1], json!({"type": "text", "text": "translate"}));
     }
 }
