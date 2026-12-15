@@ -32,6 +32,12 @@ pub(crate) fn worker_command(executable: &Path) -> Command {
     if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
         command.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
     }
+    // Bound glibc per-thread arenas so freed TensorRT host allocations are
+    // returned cleanly to the OS instead of staying fragmented across ~70 threads.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        command.env("MALLOC_ARENA_MAX", "2");
+    }
     command
 }
 
