@@ -53,6 +53,15 @@ impl<'a> Binding<'a> {
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const CACHE_SAVE_WINDOW: Duration = Duration::from_secs(30);
 
+// TensorRT-RTX 1.6.1–1.7.1 leaks small host allocations inside
+// `IExecutionContext` across dynamic-shape runs and shape transitions
+// (NVIDIA/TensorRT-RTX#48, fixed in 1.8.0). Recycling the execution context
+// from the already-deserialized engine and warm `.jit` cache after a bounded
+// number of runs caps transient host memory per dynamic session at negligible
+// amortized latency.
+const DYNAMIC_LEAK_FIXED_VERSION: i32 = 10800;
+const MAX_DYNAMIC_RUNS_BEFORE_RECYCLE: usize = 128;
+
 /// Shared per-device activation scratch buffer for all user-managed contexts.
 struct SharedScratch {
     buffer: Option<DeviceBuffer>,
@@ -96,14 +105,54 @@ pub struct Session {
     engine: Engine,
     names: Vec<CString>,
     device: u32,
+    cuda_graph: bool,
     /// Input shapes run so far; `None` for an engine without dynamic inputs,
     /// whose kernels are all compiled when the context is created.
     shapes: Option<HashSet<Vec<Vec<i64>>>>,
+    shape_tracker: ShapeTracker,
+}
+
+/// Tracks the last input shapes bound to the current [`ExecutionContext`] so
+/// unchanged shapes skip redundant `setInputShape` calls and dynamic contexts
+/// on TensorRT-RTX < 1.8 recycle after a bounded number of runs.
+struct ShapeTracker {
+    last: Option<Vec<Vec<i64>>>,
+    runs: usize,
+    recycle_after: Option<usize>,
+}
+
+impl ShapeTracker {
+    fn new(dynamic: bool, library_version: i32) -> Self {
+        Self {
+            last: None,
+            runs: 0,
+            recycle_after: (dynamic && library_version < DYNAMIC_LEAK_FIXED_VERSION)
+                .then_some(MAX_DYNAMIC_RUNS_BEFORE_RECYCLE),
+        }
+    }
+
+    fn take_last(&mut self) -> Option<Vec<Vec<i64>>> {
+        self.last.take()
+    }
+
+    fn commit(&mut self, shapes: Vec<Vec<i64>>) {
+        self.last = Some(shapes);
+        self.runs += 1;
+    }
+
+    fn should_recycle(&self) -> bool {
+        self.recycle_after.is_some_and(|limit| self.runs >= limit)
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+        self.runs = 0;
+    }
 }
 
 /// The context and its runtime cache's bookkeeping, shared with the saver.
 struct Live {
-    context: ExecutionContext,
+    context: Option<ExecutionContext>,
     /// Last `(scratch_generation, device_ptr, byte_len)` bound via
     /// `setDeviceMemoryV2`.
     bound_memory: Option<(u64, usize, i64)>,
@@ -142,13 +191,14 @@ impl Session {
         cuda::set_device(device)?;
         fs::create_dir_all(cache_dir)
             .with_context(|| format!("failed to create {}", cache_dir.display()))?;
+        let library_version = crate::version()?;
         let key = format!(
             "{}-{}-rtx{}",
             onnx.file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("model"),
             content_hash(onnx, ranges)?,
-            crate::version()?
+            library_version
         );
         let engine = load_engine(onnx, ranges, &cache_dir.join(format!("{key}.engine")))?;
 
@@ -177,7 +227,7 @@ impl Session {
             write_atomic(&cache_path, &compiled)?;
         }
         let live = Live {
-            context,
+            context: Some(context),
             bound_memory: None,
             cache_path,
             saved: compiled,
@@ -205,7 +255,9 @@ impl Session {
             engine,
             names,
             device,
+            cuda_graph,
             shapes: dynamic.then(HashSet::new),
+            shape_tracker: ShapeTracker::new(dynamic, library_version),
         })
     }
 
@@ -244,16 +296,31 @@ impl Session {
         };
 
         let mut live = lock(&self.live)?;
+        if live.context.is_none() {
+            live.context = Some(ExecutionContext::new(
+                &self.engine,
+                &live.saved,
+                self.cuda_graph,
+            )?);
+            live.bound_memory = None;
+            self.shape_tracker.reset();
+        }
         let binding_key = (memory_gen, memory_ptr as usize, memory_size);
         if live.bound_memory != Some(binding_key) {
             // SAFETY: `scratch` lock keeps `memory_ptr` live and exclusive to
             // this context until `stream.synchronize()` returns below.
             unsafe {
-                live.context.set_device_memory(memory_ptr, memory_size);
+                live.context
+                    .as_mut()
+                    .expect("execution context initialized")
+                    .set_device_memory(memory_ptr, memory_size);
             }
             live.bound_memory = Some(binding_key);
         }
-        let context = &mut live.context;
+        let context = live
+            .context
+            .as_mut()
+            .expect("execution context initialized");
         let mut bound = vec![None; self.names.len()];
         for binding in bindings {
             let index = self
@@ -270,6 +337,7 @@ impl Session {
             bound[index] = Some(binding);
         }
 
+        let mut input_indices = Vec::new();
         let mut input_shapes = Vec::new();
         for (index, tensor) in self.engine.tensors().iter().enumerate() {
             let binding =
@@ -290,9 +358,20 @@ impl Session {
                 tensor.name,
                 tensor.shape
             );
-            context.set_input_shape(&self.names[index], shape)?;
+            input_indices.push(index);
             input_shapes.push(shape.to_vec());
         }
+
+        let previous_shapes = self.shape_tracker.take_last();
+        for (input_pos, (&index, shape)) in input_indices.iter().zip(&input_shapes).enumerate() {
+            if previous_shapes
+                .as_ref()
+                .is_none_or(|prev| prev[input_pos] != *shape)
+            {
+                context.set_input_shape(&self.names[index], shape)?;
+            }
+        }
+        self.shape_tracker.commit(input_shapes.clone());
 
         for (index, tensor) in self.engine.tensors().iter().enumerate() {
             let binding = bound[index].expect("every tensor is bound");
@@ -323,7 +402,10 @@ impl Session {
         enqueued?;
         synchronized?;
 
-        if let Some(shapes) = &mut self.shapes
+        if self.shape_tracker.should_recycle() {
+            drop(live);
+            self.recycle_context()?;
+        } else if let Some(shapes) = &mut self.shapes
             && shapes.insert(input_shapes)
         {
             live.last_new_shape = Some(Instant::now());
@@ -333,6 +415,41 @@ impl Session {
                 self.start_saver()?;
             }
         }
+        Ok(())
+    }
+
+    fn stop_saver(&mut self) {
+        if let Some(Saver { stop, thread }) = self.saver.take() {
+            drop(stop);
+            let _ = thread.join();
+        }
+    }
+
+    /// Destroys and recreates the execution context from the warm runtime cache
+    /// to reclaim host memory leaked by TensorRT-RTX < 1.8 across dynamic-shape
+    /// runs (NVIDIA/TensorRT-RTX#48).
+    fn recycle_context(&mut self) -> Result<()> {
+        self.stop_saver();
+        let started = Instant::now();
+        let runs = self.shape_tracker.runs;
+        let mut live = lock(&self.live)?;
+        live.save();
+        live.context = None;
+        live.bound_memory = None;
+        live.last_new_shape = None;
+        live.saving = false;
+        trim_host_allocator();
+        live.context = Some(ExecutionContext::new(
+            &self.engine,
+            &live.saved,
+            self.cuda_graph,
+        )?);
+        self.shape_tracker.reset();
+        tracing::debug!(
+            runs,
+            elapsed_ms = started.elapsed().as_millis(),
+            "recycled TensorRT-RTX execution context to bound host memory"
+        );
         Ok(())
     }
 
@@ -389,7 +506,10 @@ impl Live {
     /// The lock keeps it apart from runs, while TensorRT-RTX's background
     /// compilation may still be adding to the cache.
     fn save(&mut self) {
-        let result = self.context.runtime_cache().and_then(|bytes| {
+        let Some(context) = self.context.as_ref() else {
+            return;
+        };
+        let result = context.runtime_cache().and_then(|bytes| {
             if bytes != self.saved {
                 write_atomic(&self.cache_path, &bytes)?;
                 self.saved = bytes;
@@ -402,6 +522,17 @@ impl Live {
     }
 }
 
+/// Returns freed small-chunk heap pages to the OS after dropping a TensorRT
+/// execution context so glibc thread arenas do not hold reclaimed RSS.
+fn trim_host_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases only free
+    // pages across arenas.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn lock(live: &Mutex<Live>) -> Result<MutexGuard<'_, Live>> {
     live.lock()
         .map_err(|_| anyhow!("TensorRT-RTX session lock is poisoned"))
@@ -409,14 +540,15 @@ fn lock(live: &Mutex<Live>) -> Result<MutexGuard<'_, Live>> {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(Saver { stop, thread }) = self.saver.take() {
-            drop(stop);
-            let _ = thread.join();
-        }
-        if self.shapes.is_some()
-            && let Ok(mut live) = self.live.lock()
-        {
-            live.save();
+        self.stop_saver();
+        if let Ok(mut live) = self.live.lock() {
+            if self.shapes.is_some() {
+                live.save();
+            }
+            // Drop the execution context before trimming so glibc can return
+            // its small-chunk arena pages to the OS immediately.
+            live.context = None;
+            live.bound_memory = None;
         }
         let scratch = device_scratch(self.device);
         let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
@@ -424,6 +556,8 @@ impl Drop for Session {
         if guard.sessions == 0 && guard.buffer.take().is_some() {
             guard.generation = guard.generation.wrapping_add(1);
         }
+        drop(guard);
+        trim_host_allocator();
     }
 }
 
@@ -522,4 +656,59 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     file.persist(path)
         .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_tracker_skips_unchanged_shapes_and_recycles_on_affected_versions() {
+        let mut tracker = ShapeTracker::new(true, 10701);
+        let a = vec![vec![1, 3, 512, 512]];
+        let b = vec![vec![1, 3, 768, 768]];
+
+        for i in 0..MAX_DYNAMIC_RUNS_BEFORE_RECYCLE {
+            assert!(!tracker.should_recycle());
+            let next = if i < 4 { &a } else { &b };
+            let prev = tracker.take_last();
+            if i == 0 {
+                assert!(prev.is_none());
+            } else if i < 4 {
+                assert_eq!(prev.as_ref(), Some(&a));
+            }
+            tracker.commit(next.clone());
+        }
+        assert!(tracker.should_recycle());
+
+        tracker.reset();
+        assert_eq!(tracker.runs, 0);
+        assert!(tracker.take_last().is_none());
+        assert!(!tracker.should_recycle());
+    }
+
+    #[test]
+    fn shape_tracker_does_not_recycle_fixed_engines_or_fixed_tensorrt_versions() {
+        let mut fixed = ShapeTracker::new(false, 10701);
+        let a = vec![vec![1, 3, 640, 640]];
+        for _ in 0..(MAX_DYNAMIC_RUNS_BEFORE_RECYCLE + 10) {
+            fixed.commit(a.clone());
+        }
+        assert!(!fixed.should_recycle());
+
+        let mut trt_1_8 = ShapeTracker::new(true, DYNAMIC_LEAK_FIXED_VERSION);
+        for _ in 0..(MAX_DYNAMIC_RUNS_BEFORE_RECYCLE + 10) {
+            trt_1_8.commit(a.clone());
+        }
+        assert!(!trt_1_8.should_recycle());
+    }
+
+    #[test]
+    fn shape_tracker_invalidates_cached_shapes_if_binding_fails() {
+        let mut tracker = ShapeTracker::new(true, 10701);
+        tracker.commit(vec![vec![1, 16, 256]]);
+        // Taking last before binding leaves it cleared if an error returns early.
+        let _prev = tracker.take_last();
+        assert!(tracker.take_last().is_none());
+    }
 }

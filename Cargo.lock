@@ -2707,6 +2707,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "koharu-tensorrt-sys",
+ "libc",
  "memmap2",
  "tempfile",
  "tracing",
