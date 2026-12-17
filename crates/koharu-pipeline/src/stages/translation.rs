@@ -38,6 +38,7 @@ impl StageProcessor for Processor {
 
     async fn process(&self, input: &StageInput) -> Result<koharu_scene::Patch> {
         let mut targets = Vec::new();
+        let mut ignored = Vec::new();
         if let Some(group) = input.scene.page(input.page)?.text_group()? {
             for layer in group.text_layers()? {
                 if !input.contains_entity(layer.id())? {
@@ -47,7 +48,12 @@ impl StageProcessor for Processor {
                 let Some(source) = content.source()? else {
                     continue;
                 };
-                if !source.text.value.trim().is_empty() {
+                if source.text.value.trim().is_empty() {
+                    continue;
+                }
+                if is_ocr_stroke_noise(&source.text.value) {
+                    ignored.push(content.id());
+                } else {
                     targets.push((content.id(), source.text.value));
                 }
             }
@@ -91,6 +97,26 @@ impl StageProcessor for Processor {
             edit.observe::<SourceText>(*entity)?;
             edit.observe::<Translation>(*entity)?;
         }
+        for &entity in &ignored {
+            edit.observe::<SourceText>(entity)?;
+            edit.observe::<Translation>(entity)?;
+        }
+        for entity in ignored {
+            if input
+                .scene
+                .component::<Translation>(entity)?
+                .is_some_and(|value| matches!(value.text.origin, Origin::User))
+            {
+                continue;
+            }
+            edit.set(
+                entity,
+                &Translation {
+                    text: Authored::generated(String::new(), generated.clone()),
+                    language: Some(language.clone()),
+                },
+            )?;
+        }
         for ((entity, source), text) in targets.into_iter().zip(result.translations) {
             if input
                 .scene
@@ -114,4 +140,63 @@ impl StageProcessor for Processor {
         }
         finish(edit)
     }
+}
+
+/// Returns true for pure ASCII vertical-stroke OCR garbage such as `l|I`, `|1l`,
+/// `|||`, or `l/I` that carries no translatable text and can otherwise cause
+/// multimodal LLMs to hallucinate dialogue from unrelated bubbles on the page.
+fn is_ocr_stroke_noise(text: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut core_strokes = 0usize;
+    let mut has_bar = false;
+    let mut has_one = false;
+    let mut has_slash = false;
+    let mut upper_i = 0usize;
+    let mut lower_l = 0usize;
+    let mut l_before_i = false;
+
+    for ch in text.chars().filter(|ch| !ch.is_whitespace()) {
+        if !ch.is_ascii() {
+            return false;
+        }
+        non_ws += 1;
+        match ch {
+            '|' | '\\' => {
+                has_bar = true;
+                core_strokes += 1;
+            }
+            'l' => {
+                lower_l += 1;
+                core_strokes += 1;
+            }
+            'I' => {
+                if lower_l > 0 {
+                    l_before_i = true;
+                }
+                upper_i += 1;
+                core_strokes += 1;
+            }
+            '1' => {
+                has_one = true;
+                core_strokes += 1;
+            }
+            '/' => {
+                has_slash = true;
+                core_strokes += 1;
+            }
+            '_' | '-' | '\'' | '`' | '.' | ',' | ':' | ';' => {}
+            _ => return false,
+        }
+    }
+
+    if non_ws < 2 {
+        return false;
+    }
+    if has_bar {
+        return core_strokes >= 2;
+    }
+    if lower_l > 0 && (has_one || has_slash) {
+        return true;
+    }
+    lower_l > 0 && upper_i > 0 && (l_before_i || upper_i > 1 || lower_l > 2)
 }
