@@ -550,4 +550,52 @@ mod translation {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn concurrent_pipelines_run_remote_translations_in_parallel() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let config = PipelineConfig {
+            translation: TranslationConfig {
+                engines: vec![Provider::OpenAiCompatible],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline = Pipeline::from_config(
+            config,
+            providers(&listener),
+            koharu_ml::Device::Cuda {
+                index: 0,
+                compute_capability: 86,
+            },
+        )?;
+        let (base_a, _) = page_with_text(None).await?;
+        let (base_b, _) = page_with_text(None).await?;
+        let request = Request {
+            operation: Operation::Only {
+                stage: Stage::Translation,
+            },
+            ..Default::default()
+        };
+        let mut committer_a = RejectCommitter;
+        let mut committer_b = RejectCommitter;
+        let run_a = pipeline.execute(base_a, request.clone(), &mut committer_a);
+        let run_b = pipeline.execute(base_b, request, &mut committer_b);
+        tokio::pin!(run_a);
+        tokio::pin!(run_b);
+
+        // Both HTTP requests must reach the server concurrently before either receives a reply.
+        let mut sockets = Vec::new();
+        while sockets.len() < 2 {
+            tokio::select! {
+                res = &mut run_a => panic!("first pipeline finished early: {res:?}"),
+                res = &mut run_b => panic!("second pipeline finished early: {res:?}"),
+                socket = timeout(Duration::from_secs(5), accept_request(&listener, "/chat/completions")) => {
+                    sockets.push(socket??);
+                }
+            }
+        }
+        assert_eq!(sockets.len(), 2);
+        Ok(())
+    }
 }

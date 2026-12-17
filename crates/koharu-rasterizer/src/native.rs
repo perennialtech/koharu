@@ -15,7 +15,10 @@ use fast_image_resize::{
     FilterType, IntoImageView as _, IntoImageViewMut as _, ResizeAlg, ResizeOptions, Resizer,
     pixels::U8x4,
 };
-use image::RgbaImage;
+use image::{
+    ExtendedColorType, ImageEncoder as _, RgbaImage,
+    codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder},
+};
 use parking_lot::Mutex;
 use vello::{
     AaConfig, AaSupport, RenderParams, RendererOptions, Scene,
@@ -116,11 +119,16 @@ impl Raster {
     /// Encodes the image as PNG. The generic encoder is instantiated in this
     /// optimized crate rather than in callers built without optimization.
     pub fn encode_png(&self) -> Result<Vec<u8>> {
-        let mut png = std::io::Cursor::new(Vec::new());
-        self.image
-            .write_to(&mut png, image::ImageFormat::Png)
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, PngFilterType::Sub)
+            .write_image(
+                self.image.as_raw(),
+                self.image.width(),
+                self.image.height(),
+                ExtendedColorType::Rgba8,
+            )
             .map_err(Error::Png)?;
-        Ok(png.into_inner())
+        Ok(png)
     }
 }
 

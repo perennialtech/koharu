@@ -79,7 +79,7 @@ impl Committer for koharu_scene::Session {
 
 #[derive(Clone)]
 pub struct Pipeline {
-    runner: Arc<tokio::sync::Mutex<StageRunner>>,
+    runner: Arc<tokio::sync::RwLock<StageRunner>>,
 }
 
 impl Pipeline {
@@ -99,7 +99,7 @@ impl Pipeline {
     ) -> Result<Self> {
         let translator = koharu_translator::Translator::from_config(providers)?;
         Ok(Self {
-            runner: Arc::new(tokio::sync::Mutex::new(StageRunner::new(
+            runner: Arc::new(tokio::sync::RwLock::new(StageRunner::new(
                 config, translator, &device,
             ))),
         })
@@ -108,13 +108,13 @@ impl Pipeline {
     /// Loads every stage model up front so the first page does not pay model
     /// initialization latency.
     pub async fn preload_models(&self) -> Result<()> {
-        self.runner.lock().await.preload_all().await
+        self.runner.write().await.preload_all().await
     }
 
     /// Unloads all cached stage models and releases shared TensorRT scratch
     /// memory once no pipeline execution is in flight.
     pub async fn unload_models(&self) -> bool {
-        self.runner.lock().await.unload_all()
+        self.runner.write().await.unload_all()
     }
 
     #[tracing::instrument(skip_all)]
@@ -124,7 +124,7 @@ impl Pipeline {
         request: Request,
         committer: &mut dyn Committer,
     ) -> Result<Report, PipelineError> {
-        let runner = self.runner.lock().await;
+        let runner = self.runner.read().await;
         let started = Instant::now();
         let base = snapshot.revision();
         let invalid = |error| PipelineError::new(ErrorKind::InvalidInput, None, error);

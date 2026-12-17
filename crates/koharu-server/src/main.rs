@@ -64,6 +64,17 @@ struct Arguments {
     #[arg(long, env = "KOHARU_IDLE_UNLOAD_SECONDS", default_value_t = 60)]
     idle_unload_seconds: u64,
 
+    /// Maximum number of pages processed concurrently inside the worker so
+    /// detection, OCR, inpainting, remote LLM translation, and CPU PNG
+    /// encoding overlap across pages while sharing one resident model set.
+    #[arg(
+        long,
+        env = "KOHARU_CONCURRENCY",
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    concurrency: u16,
+
     /// Run as the model worker. The server starts it with this flag.
     #[arg(long, hide = true)]
     worker: bool,
@@ -142,6 +153,7 @@ async fn serve(arguments: Arguments) -> Result<()> {
         move || supervisor::worker_command(&executable),
         queue,
         jobs.subscribe_shutdown(),
+        usize::from(arguments.concurrency),
     );
     let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
     tracing::info!(address = %listener.local_addr()?, "Koharu HTTP server listening");

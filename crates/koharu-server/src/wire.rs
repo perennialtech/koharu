@@ -14,16 +14,22 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
 };
+use uuid::Uuid;
 
 use crate::jobs::{Failure, Input, StageProgress};
 
-/// Server to worker. The server sends the next `Translate` only after the
-/// worker has finished the previous one.
+/// Server to worker. Up to `--concurrency` jobs may be in flight at once;
+/// every request and reply carries the job's `id`.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
-    Translate(Input),
-    /// Stop the current translation.
-    Stop,
+    Translate {
+        id: Uuid,
+        input: Input,
+    },
+    /// Stop one in-flight translation.
+    Stop {
+        id: Uuid,
+    },
 }
 
 /// Worker to server. `Ready` is sent once, when the models are loaded. Each
@@ -32,10 +38,10 @@ pub(crate) enum Request {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     Ready,
-    Progress(StageProgress),
-    Translated,
-    Stopped,
-    Failed(Failure),
+    Progress { id: Uuid, progress: StageProgress },
+    Translated { id: Uuid },
+    Stopped { id: Uuid },
+    Failed { id: Uuid, failure: Failure },
 }
 
 pub(crate) async fn send(

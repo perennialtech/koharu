@@ -63,7 +63,15 @@ impl StageRunner {
                 return Ok(None);
             }
 
-            let mut permit = self.accelerator.acquire().await;
+            // Local accelerator stages share one lane to prevent heterogeneous
+            // TensorRT/CUDA contention and VRAM spikes. Remote HTTP translation
+            // allocates no local CUDA memory and overlaps cleanly with both
+            // same-page inpainting and the next page's detection/OCR/inpainting.
+            let mut permit = if stage == Stage::Translation {
+                None
+            } else {
+                self.accelerator.acquire(stage).await
+            };
             let mut retried = false;
             while !stop.stopped() {
                 request.emit(Progress::Loading {
@@ -86,7 +94,11 @@ impl StageRunner {
                         }
                     }
                 };
-                if retried || stop.stopped() || !is_out_of_memory(&error) {
+                if retried
+                    || stop.stopped()
+                    || stage == Stage::Translation
+                    || !is_out_of_memory(&error)
+                {
                     return Err(fail(kind, error));
                 }
                 drop(permit);
@@ -118,7 +130,7 @@ impl StageRunner {
     }
 
     pub(crate) async fn preload_all(&self) -> anyhow::Result<()> {
-        let _permit = self.accelerator.acquire().await;
+        let _permit = self.accelerator.acquire(Stage::Detection).await;
         for stage in Stage::ALL {
             self.stages.processor(stage).load().await?;
         }

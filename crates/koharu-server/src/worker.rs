@@ -3,7 +3,11 @@
 //! The server starts it and kills it with SIGKILL, so nothing here shuts down
 //! cleanly: the kernel and driver reclaim device memory when the process dies.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -14,6 +18,7 @@ use koharu_rasterizer::{CpuRasterizer, RasterOptions};
 use koharu_renderer::Renderer;
 use koharu_scene::{AssetInput, AssetMetadata, AssetRole, At, PageDraft, Session};
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::{
     Arguments,
@@ -38,14 +43,14 @@ pub(crate) async fn run(arguments: &Arguments) -> Result<()> {
     koharu_ml::init(&features)
         .await
         .context("cannot initialize model runtimes")?;
-    let worker = Worker {
+    let worker = Arc::new(Worker {
         pipeline: Pipeline::from_config(pipeline_config, provider_config, device)?,
         renderer: Renderer::new()?,
         rasterizer: CpuRasterizer::new(),
-    };
+    });
 
-    // Replies come from the pipeline's progress callback as well as this
-    // task, so one task owns the write half.
+    // Replies come from concurrent job tasks as well as pipeline progress
+    // callbacks, so one task owns the write half.
     let (replies, mut outgoing) = mpsc::unbounded_channel::<(Reply, Bytes)>();
     tokio::spawn(async move {
         while let Some((reply, body)) = outgoing.recv().await {
@@ -55,20 +60,13 @@ pub(crate) async fn run(arguments: &Arguments) -> Result<()> {
         }
     });
 
-    // `Stop` arrives while a translation runs, so another task reads.
-    let (pages, mut queue) = mpsc::unbounded_channel();
+    // Forward incoming socket messages to the coordinator loop so `Stop`
+    // requests arrive immediately while translations run concurrently.
+    let (incoming_tx, mut incoming) = mpsc::unbounded_channel::<(Request, Bytes)>();
     tokio::spawn(async move {
-        let mut current = StopToken::default();
-        while let Ok((request, body)) = wire::receive(&mut reader).await {
-            match request {
-                Request::Translate(mut input) => {
-                    input.source = body;
-                    current = StopToken::default();
-                    if pages.send((input, current.clone())).is_err() {
-                        break;
-                    }
-                }
-                Request::Stop => current.stop(),
+        while let Ok(message) = wire::receive(&mut reader).await {
+            if incoming_tx.send(message).is_err() {
+                break;
             }
         }
     });
@@ -86,41 +84,88 @@ pub(crate) async fn run(arguments: &Arguments) -> Result<()> {
 
     let _ = replies.send((Reply::Ready, Bytes::new()));
     let mut models_loaded = idle_unload.is_none();
+    let mut stops = HashMap::<Uuid, StopToken>::new();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Uuid>();
+
     loop {
-        let next = match (idle_unload, models_loaded) {
-            (Some(timeout), true) => match tokio::time::timeout(timeout, queue.recv()).await {
-                Ok(item) => item,
-                Err(_) => {
-                    if worker.pipeline.unload_models().await {
-                        tracing::info!("unloaded idle models to reclaim GPU memory");
-                    }
-                    models_loaded = false;
-                    continue;
+        let idle_deadline = if stops.is_empty() && models_loaded {
+            idle_unload
+        } else {
+            None
+        };
+        enum Event {
+            Request(Option<(Request, Bytes)>),
+            Done(Uuid),
+            Idle,
+        }
+        let event = match idle_deadline {
+            Some(timeout) => {
+                tokio::select! {
+                    biased;
+                    message = incoming.recv() => Event::Request(message),
+                    Some(id) = done_rx.recv() => Event::Done(id),
+                    () = tokio::time::sleep(timeout) => Event::Idle,
                 }
-            },
-            _ => queue.recv().await,
-        };
-        let Some((input, stop)) = next else {
-            break;
-        };
-        models_loaded = true;
-        let reply = match worker.translate(input, &stop, &replies).await {
-            Ok(Some(png)) => (Reply::Translated, png),
-            Ok(None) => (Reply::Stopped, Bytes::new()),
-            Err(error) => {
-                let failure = match error.downcast::<PipelineError>() {
-                    Ok(error) => Failure::from(error),
-                    Err(error) => {
-                        tracing::error!(error = ?error, "image translation failed");
-                        Failure::processing()
-                    }
-                };
-                (Reply::Failed(failure), Bytes::new())
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    message = incoming.recv() => Event::Request(message),
+                    Some(id) = done_rx.recv() => Event::Done(id),
+                }
             }
         };
-        let _ = replies.send(reply);
-        if idle_unload.is_some() && queue.is_empty() {
-            koharu_ml::release_scratch(&device);
+        match event {
+            Event::Request(None) => {
+                for stop in stops.values() {
+                    stop.stop();
+                }
+                break;
+            }
+            Event::Request(Some((Request::Stop { id }, _))) => {
+                if let Some(stop) = stops.get(&id) {
+                    stop.stop();
+                }
+            }
+            Event::Request(Some((Request::Translate { id, mut input }, body))) => {
+                input.source = body;
+                models_loaded = true;
+                let stop = StopToken::default();
+                stops.insert(id, stop.clone());
+                let worker = Arc::clone(&worker);
+                let replies = replies.clone();
+                let done = done_tx.clone();
+                tokio::spawn(async move {
+                    let reply = match worker.translate(id, input, &stop, &replies).await {
+                        Ok(Some(png)) => (Reply::Translated { id }, png),
+                        Ok(None) => (Reply::Stopped { id }, Bytes::new()),
+                        Err(error) => {
+                            let failure = match error.downcast::<PipelineError>() {
+                                Ok(error) => Failure::from(error),
+                                Err(error) => {
+                                    tracing::error!(error = ?error, %id, "image translation failed");
+                                    Failure::processing()
+                                }
+                            };
+                            (Reply::Failed { id, failure }, Bytes::new())
+                        }
+                    };
+                    let _ = replies.send(reply);
+                    let _ = done.send(id);
+                });
+            }
+            Event::Done(id) => {
+                stops.remove(&id);
+                if idle_unload.is_some() && stops.is_empty() {
+                    koharu_ml::release_scratch(&device);
+                }
+            }
+            Event::Idle => {
+                if worker.pipeline.unload_models().await {
+                    tracing::info!("unloaded idle models to reclaim GPU memory");
+                }
+                models_loaded = false;
+            }
         }
     }
     Ok(())
@@ -135,6 +180,7 @@ struct Worker {
 impl Worker {
     async fn translate(
         &self,
+        id: Uuid,
         input: Input,
         stop: &StopToken,
         replies: &mpsc::UnboundedSender<(Reply, Bytes)>,
@@ -182,7 +228,13 @@ impl Worker {
                     stop: stop.clone(),
                     progress: Some(Arc::new(move |event| {
                         if let Some(update) = StageProgress::from_event(event) {
-                            let _ = progress.send((Reply::Progress(update), Bytes::new()));
+                            let _ = progress.send((
+                                Reply::Progress {
+                                    id,
+                                    progress: update,
+                                },
+                                Bytes::new(),
+                            ));
                         }
                     })),
                     ..PipelineRequest::default()
