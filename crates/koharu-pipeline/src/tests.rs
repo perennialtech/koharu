@@ -384,4 +384,170 @@ mod translation {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn filters_ascii_ocr_stroke_noise_before_calling_translator() -> anyhow::Result<()> {
+        let mut session = Session::memory().await?;
+        let mut edit = session.snapshot().edit();
+        let page = edit.add_page(PageDraft::new("page", 1.0, 1.0), At::End)?;
+        let mut entities = Vec::new();
+        for text in ["l|I", "こんにちは", "|1l", "Ill", "III", "!?"] {
+            let content = edit.add_text_content(page, At::End)?;
+            edit.set(
+                content,
+                &SourceText {
+                    text: Authored::user(text.to_owned()),
+                    language: None,
+                },
+            )?;
+            edit.add_text_layer(
+                page,
+                At::End,
+                content,
+                &TextLayout {
+                    origin: Origin::User,
+                    kind: TextLayoutKind::Paragraph,
+                    angle_degrees: None,
+                },
+            )?;
+            entities.push(content);
+        }
+        let base = session.commit(edit.finish()?).await?.snapshot;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let translator = Translator::from_config(providers(&listener))?;
+        let stages = Stages::new(
+            PipelineConfig::default(),
+            translator,
+            &koharu_ml::Device::Cpu,
+        );
+        let mut input = StageInput::new(base.clone(), page);
+        input.translation = Some(RequestTranslation {
+            target_language: koharu_translator::Language::English,
+            engines: Some(vec![Provider::OpenAiCompatible]),
+            instructions: None,
+        });
+
+        let serve = async {
+            let mut socket = accept_request(&listener, "/chat/completions").await?;
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                socket.read_line(&mut header).await?;
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = header.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body).await?;
+            let req: serde_json::Value = serde_json::from_slice(&body)?;
+            let user_payload = req["messages"][1]["content"].as_str().unwrap();
+            let input_json: serde_json::Value = serde_json::from_str(user_payload)?;
+            // Only the 4 valid segments ("こんにちは", "Ill", "III", "!?") reach the LLM.
+            assert_eq!(
+                input_json["segments"],
+                serde_json::json!({
+                    "0": "こんにちは",
+                    "1": "Ill",
+                    "2": "III",
+                    "3": "!?"
+                })
+            );
+            let reply = r#"{"choices":[{"message":{"content":"{\"translations\":{\"0\":\"Hello\",\"1\":\"Ill\",\"2\":\"III\",\"3\":\"!?\"}}"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket.get_mut().write_all(response.as_bytes()).await?;
+            socket.get_mut().shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+
+        let (patch, served) = timeout(Duration::from_secs(5), async {
+            tokio::join!(stages.processor(Stage::Translation).process(&input), serve)
+        })
+        .await?;
+        served?;
+        let next = base.preview([&patch?])?;
+        let got: Vec<String> = entities
+            .iter()
+            .map(|&e| {
+                next.component::<koharu_scene::Translation>(e)
+                    .unwrap()
+                    .unwrap()
+                    .text
+                    .value
+            })
+            .collect();
+        assert_eq!(got, ["", "Hello", "", "Ill", "III", "!?"]);
+        // OCR provenance stays intact on the filtered noise segments.
+        assert_eq!(
+            next.component::<SourceText>(entities[0])?
+                .unwrap()
+                .text
+                .value,
+            "l|I"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn page_with_only_ocr_stroke_noise_skips_translator_request() -> anyhow::Result<()> {
+        let mut session = Session::memory().await?;
+        let mut edit = session.snapshot().edit();
+        let page = edit.add_page(PageDraft::new("page", 1.0, 1.0), At::End)?;
+        let content = edit.add_text_content(page, At::End)?;
+        edit.set(
+            content,
+            &SourceText {
+                text: Authored::user("l|I".to_owned()),
+                language: None,
+            },
+        )?;
+        edit.add_text_layer(
+            page,
+            At::End,
+            content,
+            &TextLayout {
+                origin: Origin::User,
+                kind: TextLayoutKind::Paragraph,
+                angle_degrees: None,
+            },
+        )?;
+        let base = session.commit(edit.finish()?).await?.snapshot;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let translator = Translator::from_config(providers(&listener))?;
+        let stages = Stages::new(
+            PipelineConfig::default(),
+            translator,
+            &koharu_ml::Device::Cpu,
+        );
+        let mut input = StageInput::new(base.clone(), page);
+        input.translation = Some(RequestTranslation {
+            target_language: koharu_translator::Language::English,
+            engines: Some(vec![Provider::OpenAiCompatible]),
+            instructions: None,
+        });
+
+        let patch = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("translator should not be called for noise-only page"),
+            res = timeout(Duration::from_secs(2), stages.processor(Stage::Translation).process(&input)) => res??,
+        };
+        let next = base.preview([&patch])?;
+        assert_eq!(
+            next.component::<koharu_scene::Translation>(content)?
+                .unwrap()
+                .text
+                .value,
+            ""
+        );
+        Ok(())
+    }
 }
