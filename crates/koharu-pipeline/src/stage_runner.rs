@@ -70,7 +70,7 @@ impl StageRunner {
             let mut permit = if stage == Stage::Translation {
                 None
             } else {
-                self.accelerator.acquire().await
+                self.accelerator.acquire(stage).await
             };
             let mut retried = false;
             while !stop.stopped() {
@@ -130,7 +130,7 @@ impl StageRunner {
     }
 
     pub(crate) async fn preload_all(&self) -> anyhow::Result<()> {
-        let _permit = self.accelerator.acquire().await;
+        let _permit = self.accelerator.acquire(Stage::Detection).await;
         for stage in Stage::ALL {
             self.stages.processor(stage).load().await?;
         }
