@@ -232,6 +232,10 @@ impl Job {
         }
     }
 
+    pub(crate) fn id(&self) -> Uuid {
+        self.state.borrow().view.id
+    }
+
     pub(crate) fn snapshot(&self) -> Translation {
         self.state.borrow().snapshot()
     }

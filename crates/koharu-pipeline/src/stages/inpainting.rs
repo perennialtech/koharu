@@ -1,14 +1,14 @@
 use std::{
     collections::BTreeMap,
-    io::Cursor,
     sync::{Arc, Mutex},
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use image::{
-    DynamicImage, GenericImageView as _, GrayImage, ImageBuffer, ImageFormat, Luma, Rgb, RgbImage,
-    Rgba, RgbaImage,
+    DynamicImage, ExtendedColorType, GenericImageView as _, GrayImage, ImageBuffer,
+    ImageEncoder as _, Luma, Rgb, RgbImage, Rgba, RgbaImage,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
 };
 use imageproc::{
     distance_transform::{Norm, distance_transform_mut},
@@ -141,9 +141,15 @@ impl Model {
                     *target = Rgba([generated[0], generated[1], generated[2], 255]);
                 }
             }
-            let mut bytes = Cursor::new(Vec::new());
-            DynamicImage::ImageRgba8(overlay).write_to(&mut bytes, ImageFormat::Png)?;
-            Ok(bytes.into_inner())
+            let mut bytes = Vec::new();
+            PngEncoder::new_with_quality(&mut bytes, CompressionType::Fast, FilterType::NoFilter)
+                .write_image(
+                overlay.as_raw(),
+                overlay.width(),
+                overlay.height(),
+                ExtendedColorType::Rgba8,
+            )?;
+            Ok(bytes)
         })
         .await?;
         let mut edit = if manual {
@@ -926,6 +932,10 @@ fn composite_generated(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use image::ImageFormat;
+
     use super::*;
 
     #[tokio::test]

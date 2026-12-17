@@ -14,7 +14,7 @@ Keep these rules specific to the repository and stable across refactors.
 ## Execution
 
 - Run one stage on one page. Detection unlocks OCR and inpainting immediately on that page. OCR unlocks translation. Admit pages in project order and run at most one job per stage. Each committed result is one undo step.
-- Accelerator inference shares one lane, including remote translation. On out-of-memory, release the lane, unload other models, wait for a fresh resource sample, and retry once. Other failures unload the failing stage. Stop cooperatively and discard uncommitted results.
+- Local accelerator inference shares one lane; remote translation runs off the local accelerator lane. On out-of-memory, release the lane, unload other models, wait for a fresh resource sample, and retry once. Other failures unload the failing stage. Stop cooperatively and discard uncommitted results.
 - Keep one translation prompt path. LLM engines enforce the output schema through their native structured-output APIs. Fail closed on invalid JSON and try the next engine in the requested order. Engines may ignore optional instructions they cannot follow.
 - Feed every rendered output from one prepared frame. Only translations appear as text. Incremental reuse must match a full render.
 
