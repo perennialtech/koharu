@@ -16,7 +16,9 @@ pub(crate) fn shaping_direction_for_text(
     if writing_mode.is_vertical() {
         return (
             Direction::TopToBottom,
-            dominant_script(text).and_then(harfrust_script),
+            dominant_script(text)
+                .or(Some(IcuScript::Han))
+                .and_then(harfrust_script),
         );
     }
 
@@ -124,6 +126,13 @@ mod tests {
         let (direction, script) = shaping_direction_for_text("مرحبا", WritingMode::Horizontal);
         assert_eq!(direction, Direction::RightToLeft);
         assert_eq!(script.unwrap().tag(), Tag::new(b"Arab"));
+    }
+
+    #[test]
+    fn vertical_punctuation_only_text_defaults_to_hani_script() {
+        let (direction, script) = shaping_direction_for_text("……！", WritingMode::VerticalRl);
+        assert_eq!(direction, Direction::TopToBottom);
+        assert_eq!(script.unwrap().tag(), Tag::new(b"Hani"));
     }
 
     #[test]

@@ -82,6 +82,7 @@ icu_normalizer = { version = "2.3.0", default-features = false, features = ["com
 icu_properties = "2.3.0"
 icu_segmenter = "2.3.0"
 jieba-rs = "0.11.0"
+pyvi = { git = "https://github.com/koharu-rs/pyvi", rev = "37f5c15eb69f14ddae55378278b53b31bbe93ebc" }
 fontique = { version = "0.12.0", features = ["fontconfig-dlopen"] }
 pollster = "1.0.1"
 vello = "0.11.0"

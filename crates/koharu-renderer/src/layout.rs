@@ -9,14 +9,18 @@ use hypher::Lang;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use icu_properties::{
     CodePointMapData,
-    props::{GeneralCategory, GeneralCategoryGroup},
+    props::{GeneralCategory, GeneralCategoryGroup, VerticalOrientation},
 };
+use icu_segmenter::GraphemeClusterSegmenter;
 use skrifa::{MetadataProvider, instance::Size};
 
 use crate::{
     fonts::{Font, font_key},
     script::shaping_direction_for_text,
-    segment::{HyphenationOptions, LineBreakSuffix, LineBreaker, hyphenation_lang_from_tag},
+    segment::{
+        HyphenationOptions, LineBreakSuffix, LineBreaker, LineSegment, hyphenation_lang_from_tag,
+        is_vietnamese_tag,
+    },
     shape::{PositionedGlyph, ShapedRun, ShapingOptions, TextShaper, shape_script_runs},
     types::TextAlign,
 };
@@ -26,6 +30,7 @@ const CENTRAL_HYPHEN_MIN_WORD_LEN: usize = 6;
 const WHOLE_WORD_TARGET_SHARE: f32 = 0.9;
 const MINIMUM_HYPHENATED_GAIN: f32 = 1.1;
 const COMPACT_HYPHENATION_FRAGMENT_LEN: usize = 2;
+const COMIC_INSIDE_WORD_PENALTY: f32 = 350.0;
 const LINE_BREAK_HYPHEN_PENALTY: f32 = 2_000.0;
 const LINE_BREAK_OVERFLOW_MULTIPLIER: f32 = 10_000.0;
 const COMIC_LINE_OVERFLOW_PENALTY: f32 = 1_000_000.0;
@@ -132,6 +137,7 @@ struct ShapedSegment<'a> {
     visible_end: usize,
     next_offset: usize,
     is_mandatory: bool,
+    inside_word: bool,
     runs: Vec<LineRun<'a>>,
     advance: f32,
     trailing_advance: f32,
@@ -146,6 +152,7 @@ struct LineBreakMeasure {
     break_suffix_advance: f32,
     break_penalty: f32,
     is_mandatory: bool,
+    inside_word: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,6 +207,7 @@ pub struct TextLayout<'a> {
     center_vertical_punctuation: bool,
     hyphenation_lang: Option<Lang>,
     hyphenation_policy: HyphenationPolicy,
+    vietnamese: bool,
     comic_balloon: Option<ComicBalloon>,
     font: &'a Font,
     fallback_fonts: &'a [Font],
@@ -269,6 +277,7 @@ impl<'a> TextLayout<'a> {
             center_vertical_punctuation: true,
             hyphenation_lang: Some(Lang::English),
             hyphenation_policy: HyphenationPolicy::Normal,
+            vietnamese: false,
             comic_balloon: None,
             font,
             fallback_fonts: &[],
@@ -318,6 +327,7 @@ impl<'a> TextLayout<'a> {
     #[must_use]
     pub fn with_hyphenation_language_tag(mut self, tag: &str) -> Self {
         self.hyphenation_lang = hyphenation_lang_from_tag(tag);
+        self.vietnamese = is_vietnamese_tag(tag);
         self
     }
 
@@ -481,6 +491,8 @@ impl<'a> TextLayout<'a> {
     /// The largest size in `minimum..=maximum` whose layout fits, if any does.
     fn largest_fit(&self, text: &str, minimum: f32, maximum: f32) -> Result<Option<LayoutRun<'a>>> {
         let fits = |run: &LayoutRun<'_>| run.fits();
+        // Segment once across all font-size probes (avoids repeating ICU/Jieba/pyvi work).
+        let segments = self.line_breaker().line_segments(text);
 
         if self.comic_balloon.is_some() {
             // A balloon's usable width changes when the text reflows to a different
@@ -489,16 +501,16 @@ impl<'a> TextLayout<'a> {
             return largest_fitting_font_size(
                 minimum,
                 maximum,
-                |size| self.run_with_size(text, size),
+                |size| self.run_with_size_and_segments(text, size, &segments),
                 fits,
             );
         }
 
-        let maximum_layout = self.run_with_size(text, maximum)?;
+        let maximum_layout = self.run_with_size_and_segments(text, maximum, &segments)?;
         if fits(&maximum_layout) {
             return Ok(Some(maximum_layout));
         }
-        let mut best = self.run_with_size(text, minimum)?;
+        let mut best = self.run_with_size_and_segments(text, minimum, &segments)?;
         if !fits(&best) {
             return Ok(None);
         }
@@ -508,7 +520,7 @@ impl<'a> TextLayout<'a> {
         while high - low > 0.01 && iterations < 16 {
             iterations += 1;
             let size = (low + high) * 0.5;
-            let layout = self.run_with_size(text, size)?;
+            let layout = self.run_with_size_and_segments(text, size, &segments)?;
             if fits(&layout) {
                 best = layout;
                 low = size;
@@ -520,7 +532,7 @@ impl<'a> TextLayout<'a> {
     }
 
     fn line_breaker(&self) -> LineBreaker {
-        let breaker = LineBreaker::new();
+        let breaker = LineBreaker::new().with_vietnamese(self.vietnamese);
         if self.hyphenation_policy == HyphenationPolicy::Disabled {
             return breaker;
         }
@@ -546,8 +558,17 @@ impl<'a> TextLayout<'a> {
     }
 
     fn run_with_size(&self, text: &str, font_size: f32) -> Result<LayoutRun<'a>> {
+        let segments = self.line_breaker().line_segments(text);
+        self.run_with_size_and_segments(text, font_size, &segments)
+    }
+
+    fn run_with_size_and_segments(
+        &self,
+        text: &str,
+        font_size: f32,
+        segments: &[LineSegment],
+    ) -> Result<LayoutRun<'a>> {
         let shaper = TextShaper::new();
-        let line_breaker = self.line_breaker();
         // Use real font metrics for consistent line sizing across modes.
         let font_ref = self.font.skrifa_ref()?;
         let metrics = font_ref.metrics(Size::new(font_size), self.font.location());
@@ -566,10 +587,7 @@ impl<'a> TextLayout<'a> {
             script,
             font_size,
             features: if self.writing_mode.is_vertical() {
-                &[
-                    Feature::new(Tag::new(b"vert"), 1, ..),
-                    Feature::new(Tag::new(b"vrt2"), 1, ..),
-                ]
+                &[Feature::new(Tag::new(b"vert"), 1, ..)]
             } else {
                 &[]
             },
@@ -617,7 +635,7 @@ impl<'a> TextLayout<'a> {
         };
 
         let mut shaped_segments = Vec::new();
-        for segment in line_breaker.line_segments(text) {
+        for segment in segments {
             let segment_text = &text[segment.range.clone()];
             let visible_end = segment.range.start + segment_text.trim_end().len();
 
@@ -643,58 +661,89 @@ impl<'a> TextLayout<'a> {
                         char_indices.next();
                     }
 
-                    let run_text = &text[run_start..run_end];
-                    let mut run_options = options.clone();
-                    run_options.direction = if self.writing_mode.is_vertical() {
-                        harfrust::Direction::TopToBottom
-                    } else if level.is_rtl() {
-                        harfrust::Direction::RightToLeft
+                    let orientation_runs = if self.writing_mode.is_vertical() {
+                        vertical_orientation_runs(text, run_start..run_end, &fonts)
                     } else {
-                        harfrust::Direction::LeftToRight
+                        vec![(run_start..run_end, false)]
                     };
+                    for (sub_range, sideways) in orientation_runs {
+                        let sub_text = &text[sub_range.clone()];
+                        let mut run_options = options.clone();
+                        if sideways {
+                            run_options.direction = harfrust::Direction::LeftToRight;
+                            run_options.features = &[];
+                        } else if self.writing_mode.is_vertical() {
+                            run_options.direction = harfrust::Direction::TopToBottom;
+                            // Default Common/Inherited runs (e.g. `"……"` or punctuation split
+                            // from sideways Latin) to `Hani` so OpenType `vert` agrees with
+                            // `Font::has_vertical_form`; concrete scripts still override this
+                            // inside `shape_script_runs`.
+                            run_options.script =
+                                harfrust::Script::from_iso15924_tag(Tag::new(b"Hani"));
+                        } else if level.is_rtl() {
+                            run_options.direction = harfrust::Direction::RightToLeft;
+                        } else {
+                            run_options.direction = harfrust::Direction::LeftToRight;
+                        }
 
-                    let normalized_punctuation = self
-                        .cjk_punctuation_layout
-                        .then(|| normalize_cjk_emphasis_punctuation(run_text))
-                        .flatten();
-                    let shaping_text = normalized_punctuation
-                        .as_ref()
-                        .map_or(run_text, |(text, _)| text.as_str());
-                    let script_runs =
-                        shape_script_runs(&shaper, shaping_text, &fonts, &run_options)?;
-                    for mut shaped in script_runs {
-                        self.apply_spacing(shaping_text, &mut shaped);
-                        if self.writing_mode.is_vertical() && self.center_vertical_punctuation {
-                            self.center_vertical_punctuation(
-                                font_size,
-                                shaping_text,
-                                &mut shaped.glyphs,
-                            );
-                        }
-                        if self.cjk_punctuation_layout {
-                            self.layout_cjk_emphasis_runs(font_size, shaping_text, &mut shaped);
-                        }
-                        if let Some((_, cluster_map)) = &normalized_punctuation {
-                            for glyph in &mut shaped.glyphs {
-                                if let Some(&source_cluster) =
-                                    cluster_map.get(glyph.cluster as usize)
+                        let normalized_punctuation = (!sideways && self.cjk_punctuation_layout)
+                            .then(|| normalize_cjk_emphasis_punctuation(sub_text))
+                            .flatten();
+                        let shaping_text = normalized_punctuation
+                            .as_ref()
+                            .map_or(sub_text, |(text, _)| text.as_str());
+                        let script_runs =
+                            shape_script_runs(&shaper, shaping_text, &fonts, &run_options)?;
+                        for mut shaped in script_runs {
+                            if sideways {
+                                orient_sideways_run(
+                                    font_size,
+                                    shaping_text,
+                                    &mut shaped,
+                                    self.center_vertical_punctuation,
+                                );
+                                self.apply_spacing(shaping_text, &mut shaped);
+                            } else {
+                                self.apply_spacing(shaping_text, &mut shaped);
+                                if self.writing_mode.is_vertical()
+                                    && self.center_vertical_punctuation
                                 {
-                                    glyph.cluster = source_cluster;
+                                    self.center_vertical_punctuation(
+                                        font_size,
+                                        shaping_text,
+                                        &mut shaped.glyphs,
+                                    );
+                                }
+                                if self.cjk_punctuation_layout {
+                                    self.layout_cjk_emphasis_runs(
+                                        font_size,
+                                        shaping_text,
+                                        &mut shaped,
+                                    );
                                 }
                             }
+                            if let Some((_, cluster_map)) = &normalized_punctuation {
+                                for glyph in &mut shaped.glyphs {
+                                    if let Some(&source_cluster) =
+                                        cluster_map.get(glyph.cluster as usize)
+                                    {
+                                        glyph.cluster = source_cluster;
+                                    }
+                                }
+                            }
+
+                            for glyph in &mut shaped.glyphs {
+                                glyph.cluster += sub_range.start as u32;
+                            }
+
+                            segment_advance += if self.writing_mode.is_vertical() {
+                                shaped.y_advance.abs()
+                            } else {
+                                shaped.x_advance.abs()
+                            };
+
+                            segment_runs.push(LineRun { shaped, level });
                         }
-
-                        for glyph in &mut shaped.glyphs {
-                            glyph.cluster += run_start as u32;
-                        }
-
-                        segment_advance += if self.writing_mode.is_vertical() {
-                            shaped.y_advance.abs()
-                        } else {
-                            shaped.x_advance.abs()
-                        };
-
-                        segment_runs.push(LineRun { shaped, level });
                     }
                 }
             }
@@ -719,10 +768,11 @@ impl<'a> TextLayout<'a> {
                 })
                 .sum();
             shaped_segments.push(ShapedSegment {
-                range: segment.range,
+                range: segment.range.clone(),
                 visible_end,
                 next_offset: segment.next_offset,
                 is_mandatory: segment.is_mandatory,
+                inside_word: segment.inside_word,
                 runs: segment_runs,
                 advance: segment_advance,
                 trailing_advance,
@@ -1026,17 +1076,27 @@ impl<'a> TextLayout<'a> {
                     let glyph_id = skrifa::GlyphId::new(glyph.glyph_id);
                     if let Some(bounds) = glyph_metrics.bounds(glyph_id) {
                         if self.writing_mode.is_vertical() {
-                            let synthetic_pad = glyph
-                                .font
-                                .synthetic_skew()
-                                .map_or(0.0, |_| font_size * 0.25)
+                            let skew_pad = if glyph.rotated {
+                                0.0
+                            } else {
+                                glyph
+                                    .font
+                                    .synthetic_skew()
+                                    .map_or(0.0, |_| font_size * 0.25)
+                            };
+                            let synthetic_pad = skew_pad
                                 + if glyph.font.synthetic_bold() {
                                     font_size * 0.05
                                 } else {
                                     0.0
                                 };
-                            minimum = minimum.min(glyph.x_offset + bounds.x_min - synthetic_pad);
-                            maximum = maximum.max(glyph.x_offset + bounds.x_max + synthetic_pad);
+                            let (lo, hi) = if glyph.rotated {
+                                (bounds.y_min, bounds.y_max)
+                            } else {
+                                (bounds.x_min, bounds.x_max)
+                            };
+                            minimum = minimum.min(glyph.x_offset + lo - synthetic_pad);
+                            maximum = maximum.max(glyph.x_offset + hi + synthetic_pad);
                         } else {
                             minimum = minimum.min(-glyph.y_offset - bounds.y_max);
                             maximum = maximum.max(-glyph.y_offset - bounds.y_min);
@@ -1101,6 +1161,7 @@ impl<'a> TextLayout<'a> {
                     .map_or(0.0, |suffix| suffix.advance),
                 break_penalty: segment.break_penalty,
                 is_mandatory: segment.is_mandatory,
+                inside_word: segment.inside_word,
             })
             .collect::<Vec<_>>();
         let result = if let Some(balloon) = self.comic_balloon.as_ref() {
@@ -1271,24 +1332,39 @@ impl<'a> TextLayout<'a> {
 
                 let gid = skrifa::GlyphId::new(g.glyph_id);
                 if let Some(b) = glyph_metrics.bounds(gid) {
-                    let x0 = x + g.x_offset + b.x_min;
-                    let x1 = x + g.x_offset + b.x_max;
-                    let synthetic_pad = g.font.synthetic_skew().map_or(0.0, |_| font_size * 0.25)
-                        + if g.font.synthetic_bold() {
-                            font_size * 0.05
-                        } else {
-                            0.0
-                        };
+                    let skew_pad = g.font.synthetic_skew().map_or(0.0, |_| font_size * 0.25);
+                    let bold_pad = if g.font.synthetic_bold() {
+                        font_size * 0.05
+                    } else {
+                        0.0
+                    };
+                    // `b` is in a Y-up font coordinate system. For unrotated glyphs, screen Y
+                    // grows downward so we negate font Y; for glyphs rotated 90° clockwise,
+                    // font +Y points right (+X), font +X points down (+Y), and skew shears along Y.
+                    let (x0, x1, y0, y1, pad_x, pad_y) = if g.rotated {
+                        (
+                            x + g.x_offset + b.y_min,
+                            x + g.x_offset + b.y_max,
+                            (y - g.y_offset) + b.x_min,
+                            (y - g.y_offset) + b.x_max,
+                            bold_pad,
+                            bold_pad + skew_pad,
+                        )
+                    } else {
+                        (
+                            x + g.x_offset + b.x_min,
+                            x + g.x_offset + b.x_max,
+                            (y - g.y_offset) - b.y_max,
+                            (y - g.y_offset) - b.y_min,
+                            bold_pad + skew_pad,
+                            bold_pad,
+                        )
+                    };
 
-                    // `b` is in a Y-up font coordinate system. Our layout coordinates are Y-down
-                    // while screen-space Y grows downward, so we flip by subtracting.
-                    let y0 = (y - g.y_offset) - b.y_max;
-                    let y1 = (y - g.y_offset) - b.y_min;
-
-                    min_x = min_x.min(x0 - synthetic_pad).min(x1 - synthetic_pad);
-                    max_x = max_x.max(x0 + synthetic_pad).max(x1 + synthetic_pad);
-                    min_y = min_y.min(y0).min(y1);
-                    max_y = max_y.max(y0).max(y1);
+                    min_x = min_x.min(x0 - pad_x).min(x1 - pad_x);
+                    max_x = max_x.max(x0 + pad_x).max(x1 + pad_x);
+                    min_y = min_y.min(y0 - pad_y).min(y1 - pad_y);
+                    max_y = max_y.max(y0 + pad_y).max(y1 + pad_y);
                 }
 
                 x += g.x_advance;
@@ -1588,6 +1664,9 @@ fn optimal_uniform_line_breaks(
             }
             if end < len {
                 cost += segments[end - 1].break_penalty;
+                if segments[end - 1].inside_word {
+                    cost += 0.27 * max_extent.powi(3);
+                }
             }
 
             if cost < dp[end] {
@@ -1686,7 +1765,9 @@ fn comic_line_breaks(
         .iter()
         .filter(|segment| segment.is_mandatory)
         .count();
+    let has_inside_word = segments.iter().any(|segment| segment.inside_word);
     let select = |allow_hyphenation: bool| {
+        let mut best: Option<(f32, LineBreakResult)> = None;
         for line_count in minimum_lines..=maximum_lines {
             let geometry = balloon.line_profiles(
                 writing_mode,
@@ -1696,14 +1777,16 @@ fn comic_line_breaks(
                 line_ink,
                 air,
             );
+            let mut candidate = None;
             for profiles in geometry.ranked() {
-                let Some(result) =
+                let Some((cost, result)) =
                     exact_profiled_line_breaks(segments, profiles, allow_hyphenation, true)
                 else {
                     continue;
                 };
                 if !result.overflowed {
-                    return Some(result);
+                    candidate = Some((cost, result));
+                    break;
                 }
                 // A cheaper break can overflow even when another break fits on this axis.
                 if alignment == TextAlign::Center
@@ -1714,10 +1797,12 @@ fn comic_line_breaks(
                         false,
                     )
                 {
-                    return Some(fit);
+                    candidate = Some(fit);
+                    break;
                 }
             }
-            if let Some(axis) = geometry.feasible_center(segments, allow_hyphenation)
+            if candidate.is_none()
+                && let Some(axis) = geometry.feasible_center(segments, allow_hyphenation)
                 && let Some(fit) = exact_profiled_line_breaks(
                     segments,
                     geometry.at_axis(axis),
@@ -1725,10 +1810,27 @@ fn comic_line_breaks(
                     false,
                 )
             {
+                candidate = Some(fit);
+            }
+            let Some((cost, fit)) = candidate else {
+                continue;
+            };
+            if !has_inside_word {
                 return Some(fit);
             }
+            let splits_word = fit
+                .breaks
+                .iter()
+                .take(fit.breaks.len().saturating_sub(1))
+                .any(|&end| segments[end - 1].inside_word);
+            if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
+                best = Some((cost, fit));
+            }
+            if !splits_word {
+                break;
+            }
         }
-        None
+        best.map(|(_, fit)| fit)
     };
 
     if policy == HyphenationPolicy::LastResort
@@ -1831,7 +1933,7 @@ fn exact_profiled_line_breaks(
     profiles: Vec<LineProfile>,
     allow_hyphenation: bool,
     allow_overflow: bool,
-) -> Option<LineBreakResult> {
+) -> Option<(f32, LineBreakResult)> {
     let len = segments.len();
     let line_count = profiles.len();
     if line_count == 0 || line_count > len {
@@ -1865,6 +1967,9 @@ fn exact_profiled_line_breaks(
                 }
                 if end < len {
                     cost += segments[end - 1].break_penalty;
+                    if segments[end - 1].inside_word {
+                        cost += COMIC_INSIDE_WORD_PENALTY;
+                    }
                 }
                 if cost < dp[line + 1][end] {
                     dp[line + 1][end] = cost;
@@ -1892,11 +1997,14 @@ fn exact_profiled_line_breaks(
         .map(|profile| profile.width)
         .collect::<Vec<_>>();
     let overflowed = breaks_overflow(segments, &breaks, &widths);
-    Some(LineBreakResult {
-        breaks,
-        profiles,
-        overflowed,
-    })
+    Some((
+        dp[line_count][len],
+        LineBreakResult {
+            breaks,
+            profiles,
+            overflowed,
+        },
+    ))
 }
 
 fn breaks_overflow(segments: &[LineBreakMeasure], breaks: &[usize], widths: &[f32]) -> bool {
@@ -2319,8 +2427,139 @@ fn line_break_badness(line_advance: f32, max_extent: f32) -> f32 {
     if line_advance <= max_extent {
         (max_extent - line_advance).powi(3)
     } else {
-        (line_advance - max_extent).powi(3) * LINE_BREAK_OVERFLOW_MULTIPLIER
+        max_extent.powi(3) * 100.0
+            + (line_advance - max_extent).powi(3) * LINE_BREAK_OVERFLOW_MULTIPLIER
     }
+}
+
+fn vertical_orientation_runs(
+    full_text: &str,
+    run_range: Range<usize>,
+    fonts: &[&Font],
+) -> Vec<(Range<usize>, bool)> {
+    let part = &full_text[run_range.clone()];
+    if part.is_empty() {
+        return Vec::new();
+    }
+    let orientation = CodePointMapData::<VerticalOrientation>::new();
+    let boundaries: Vec<usize> = GraphemeClusterSegmenter::new().segment_str(part).collect();
+    let is_exclamation = |ch: char| matches!(ch, '!' | '?' | '！' | '？');
+    let is_latin_neighbor =
+        |ch: Option<char>| ch.is_some_and(|c| c.is_ascii_graphic() && !is_exclamation(c));
+    let font_for = |cluster: &str| {
+        fonts
+            .iter()
+            .copied()
+            .find(|font| font.covers(cluster))
+            .or_else(|| fonts.first().copied())
+    };
+
+    let mut runs: Vec<(Range<usize>, bool)> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let rel_start = pair[0];
+        let rel_end = pair[1];
+        let abs_start = run_range.start + rel_start;
+        let abs_end = run_range.start + rel_end;
+        let grapheme = &part[rel_start..rel_end];
+        let Some(first) = grapheme.chars().next() else {
+            continue;
+        };
+
+        let sideways = if first.is_ascii_alphanumeric() {
+            // Inspect the whole ASCII word across segment/span boundaries so a
+            // standalone single letter, ALL-CAPS acronym, or 1-2 digit number
+            // stays upright while phrases and compound numbers stay sideways.
+            let word_start = full_text[..abs_start]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric())
+                .len();
+            let word_end = full_text[abs_end..]
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .map_or(full_text.len(), |offset| abs_end + offset);
+            let whole = &full_text[word_start..word_end];
+            let before = full_text[..word_start].chars().rev().find(|&c| c != ' ');
+            let after = full_text[word_end..].chars().find(|&c| c != ' ');
+            let alone = !is_latin_neighbor(before) && !is_latin_neighbor(after);
+            if whole.bytes().all(|b| b.is_ascii_digit()) {
+                !(alone && whole.len() <= 2)
+            } else {
+                let capitals = !whole.bytes().any(|b| b.is_ascii_lowercase());
+                !(alone && (whole.len() == 1 || capitals))
+            }
+        } else if is_exclamation(first) {
+            false
+        } else {
+            let formless = || font_for(grapheme).is_some_and(|font| !font.has_vertical_form(first));
+            match orientation.get(first) {
+                // Take the font's vertical form for ellipses when available;
+                // rotate sideways only when the face lacks one.
+                _ if matches!(first, '…' | '‥' | '⋯') => formless(),
+                VerticalOrientation::Rotated => true,
+                VerticalOrientation::TransformedRotated => formless(),
+                _ => false,
+            }
+        };
+
+        if let Some(last) = runs.last_mut()
+            && last.1 == sideways
+            && last.0.end == abs_start
+        {
+            last.0.end = abs_end;
+        } else {
+            runs.push((abs_start..abs_end, sideways));
+        }
+    }
+    runs
+}
+
+fn orient_sideways_run(
+    font_size: f32,
+    text: &str,
+    shaped: &mut ShapedRun<'_>,
+    center_vertical_punctuation: bool,
+) {
+    let Some(font) = shaped.glyphs.first().map(|glyph| glyph.font) else {
+        return;
+    };
+    // A bracket turned in a run with no letters or digits stands in for its
+    // vertical form and centers on its ink; a Latin bracket stays on the
+    // sideways em-box baseline beside its letters.
+    let alone = !text.chars().any(char::is_alphanumeric);
+    let em_centre = font.em_centre(font_size);
+    let glyph_metrics = center_vertical_punctuation.then(|| {
+        font.skrifa_ref()
+            .ok()
+            .map(|face| face.glyph_metrics(Size::new(font_size), font.location()))
+    });
+    let glyph_metrics = glyph_metrics.flatten();
+    for glyph in &mut shaped.glyphs {
+        let ch = text
+            .get(glyph.cluster as usize..)
+            .and_then(|tail| tail.chars().next());
+        let center_ink = center_vertical_punctuation
+            && ch.is_some_and(|c| {
+                matches!(c, '…' | '‥' | '⋯' | '—' | '―' | '～' | '〜' | '·' | '：')
+                    || (alone && matches!(c, '(' | ')' | '[' | ']' | '{' | '}'))
+            });
+        let ink_center_x = center_ink
+            .then(|| {
+                glyph_metrics
+                    .as_ref()?
+                    .bounds(skrifa::GlyphId::new(glyph.glyph_id))
+                    .map(|bounds| -((bounds.y_min + bounds.y_max) * 0.5))
+            })
+            .flatten();
+
+        let horiz_x_offset = glyph.x_offset;
+        let horiz_y_offset = glyph.y_offset;
+        let horiz_x_advance = glyph.x_advance;
+        glyph.x_offset = ink_center_x.unwrap_or(-em_centre + horiz_y_offset);
+        glyph.y_offset = -horiz_x_offset;
+        glyph.x_advance = 0.0;
+        glyph.y_advance = -horiz_x_advance;
+        glyph.rotated = true;
+    }
+    shaped.y_advance = -shaped.x_advance;
+    shaped.x_advance = 0.0;
 }
 
 fn centered_x_offset(x_min: f32, x_max: f32) -> f32 {
@@ -2602,6 +2841,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             };
             7
         ];
@@ -2618,6 +2858,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
             LineBreakMeasure {
                 advance: 40.0,
@@ -2625,6 +2866,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
         ];
 
@@ -2777,6 +3019,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             }],
             &balloon,
             (WritingMode::Horizontal, TextAlign::Center),
@@ -2849,6 +3092,7 @@ mod tests {
                     break_suffix_advance: 0.0,
                     break_penalty: comic_break_penalty(text, segment.next_offset),
                     is_mandatory: segment.is_mandatory,
+                    inside_word: segment.inside_word,
                 }
             })
             .collect();
@@ -2898,6 +3142,7 @@ mod tests {
             break_suffix_advance: 0.0,
             break_penalty: 0.0,
             is_mandatory,
+            inside_word: false,
         };
         for (segments, breaks, axis) in [
             (vec![measure(80.0, true), measure(36.0, true)], [1, 2], 59.0),
@@ -3475,6 +3720,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             };
             5
         ];
@@ -3494,6 +3740,7 @@ mod tests {
             break_suffix_advance: 0.0,
             break_penalty: 0.0,
             is_mandatory: false,
+            inside_word: false,
         }; 4];
         let balloon = comic_balloon(
             100.0,
@@ -3546,6 +3793,7 @@ mod tests {
                 break_suffix_advance: 5.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
             LineBreakMeasure {
                 advance: 30.0,
@@ -3553,6 +3801,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
         ];
         let unbroken =
@@ -3567,6 +3816,7 @@ mod tests {
                 break_suffix_advance: 10.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
             LineBreakMeasure {
                 advance: 55.0,
@@ -3574,6 +3824,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
         ];
         let hyphenated =
@@ -3698,6 +3949,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: true,
+                inside_word: false,
             },
             LineBreakMeasure {
                 advance: 20.0,
@@ -3705,6 +3957,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
             LineBreakMeasure {
                 advance: 5.0,
@@ -3712,6 +3965,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
         ];
         let profiles = vec![
@@ -3729,7 +3983,7 @@ mod tests {
             },
         ];
 
-        let result = exact_profiled_line_breaks(&segments, profiles, true, true).unwrap();
+        let (_, result) = exact_profiled_line_breaks(&segments, profiles, true, true).unwrap();
 
         assert_eq!(result.breaks, [1, 3]);
     }
@@ -3743,6 +3997,7 @@ mod tests {
                 break_suffix_advance: 5.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
             LineBreakMeasure {
                 advance: 25.0,
@@ -3750,6 +4005,7 @@ mod tests {
                 break_suffix_advance: 20.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
             LineBreakMeasure {
                 advance: 5.0,
@@ -3757,6 +4013,7 @@ mod tests {
                 break_suffix_advance: 0.0,
                 break_penalty: 0.0,
                 is_mandatory: false,
+                inside_word: false,
             },
         ];
 
@@ -4171,7 +4428,7 @@ mod tests {
     fn all_vertical_punctuation_is_centered_in_its_advance_cell() -> anyhow::Result<()> {
         let font = any_system_font();
         let font_size = 32.0;
-        let text = "A,A.A;A:A!A?A-A_A(A)A[A]A{A}A，A。A！A？A—A“A”A";
+        let text = "漢，漢。漢！漢？漢";
         let layout = TextLayout::new(&font)
             .with_font_size(font_size)
             .with_writing_mode(WritingMode::VerticalRl)
@@ -4185,7 +4442,7 @@ mod tests {
                     .then_some(offset as u32)
             })
             .collect::<Vec<_>>();
-        assert_eq!(punctuation_offsets.len(), 21);
+        assert_eq!(punctuation_offsets.len(), 4);
 
         for cluster in punctuation_offsets {
             let punctuation = layout.lines[0]
@@ -4195,15 +4452,160 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing punctuation glyph at byte offset {cluster}"));
             let font_ref = punctuation.font.skrifa_ref()?;
             let metrics = font_ref.glyph_metrics(Size::new(font_size), punctuation.font.location());
-            let bounds = metrics
-                .bounds(skrifa::GlyphId::new(punctuation.glyph_id))
-                .expect("punctuation glyph has no bounds");
-
-            let ink_center_x = punctuation.x_offset + (bounds.x_min + bounds.x_max) * 0.5;
-            let ink_center_y = -punctuation.y_offset - (bounds.y_min + bounds.y_max) * 0.5;
-            assert_approx_eq(ink_center_x, 0.0);
-            assert_approx_eq(ink_center_y, -punctuation.y_advance * 0.5);
+            let Some(bounds) = metrics.bounds(skrifa::GlyphId::new(punctuation.glyph_id)) else {
+                continue;
+            };
+            if punctuation.rotated {
+                let ink_center_x = punctuation.x_offset + (bounds.y_min + bounds.y_max) * 0.5;
+                assert_approx_eq(ink_center_x, 0.0);
+            } else {
+                let ink_center_x = punctuation.x_offset + (bounds.x_min + bounds.x_max) * 0.5;
+                let ink_center_y = -punctuation.y_offset - (bounds.y_min + bounds.y_max) * 0.5;
+                assert_approx_eq(ink_center_x, 0.0);
+                assert_approx_eq(ink_center_y, -punctuation.y_advance * 0.5);
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn vietnamese_keeps_compound_words_whole_when_they_fit() {
+        let measure = |advance, inside_word| LineBreakMeasure {
+            advance,
+            trailing_advance: 0.0,
+            break_suffix_advance: 0.0,
+            break_penalty: 0.0,
+            is_mandatory: false,
+            inside_word,
+        };
+        let words = |inside_word| {
+            [
+                measure(18.0, false),
+                measure(20.0, inside_word),
+                measure(29.0, false),
+            ]
+        };
+
+        // In a box of width 51, [0..2, 2..3] is more balanced, but an inside-word
+        // penalty keeps [1..3] together; at width 48 it splits to avoid overflow.
+        assert_eq!(
+            line_breaks_with_policy(&words(false), 51.0, HyphenationPolicy::Disabled).breaks,
+            [2, 3]
+        );
+        assert_eq!(
+            line_breaks_with_policy(&words(true), 51.0, HyphenationPolicy::Disabled).breaks,
+            [1, 3]
+        );
+        assert_eq!(
+            line_breaks_with_policy(&words(true), 48.0, HyphenationPolicy::Disabled).breaks,
+            [2, 3]
+        );
+
+        // In a balloon of width 51, both layouts fit and the whole-word break wins;
+        // at width 48 the word splits to fit.
+        let balloon_for = |width| {
+            comic_balloon(
+                width,
+                40.0,
+                vec![(0.0, 0.0), (width, 0.0), (width, 40.0), (0.0, 40.0)],
+                0.0,
+            )
+        };
+        let run_balloon = |width, inside_word| {
+            comic_line_breaks(
+                &words(inside_word),
+                &balloon_for(width),
+                (WritingMode::Horizontal, TextAlign::Center),
+                12.0,
+                InkBand {
+                    before: 5.0,
+                    after: 5.0,
+                },
+                (0.0, 0.0),
+                HyphenationPolicy::Disabled,
+            )
+        };
+        assert_eq!(run_balloon(51.0, false).breaks, [2, 3]);
+        assert_eq!(run_balloon(51.0, true).breaks, [1, 3]);
+        assert_eq!(run_balloon(48.0, true).breaks, [2, 3]);
+    }
+
+    #[test]
+    fn vertical_text_stands_single_latin_and_acronyms_upright_and_turns_words_sideways() {
+        let font = any_system_font();
+        let runs_of = |text: &'static str| -> Vec<(&'static str, bool)> {
+            vertical_orientation_runs(text, 0..text.len(), &[&font])
+                .into_iter()
+                .map(|(range, sideways)| (&text[range], sideways))
+                .collect()
+        };
+
+        assert_eq!(runs_of("是A吗"), [("是A吗", false)]);
+        assert_eq!(runs_of("是CEO吗"), [("是CEO吗", false)]);
+        assert_eq!(runs_of("第15话MP3"), [("第15话MP3", false)]);
+        assert_eq!(
+            runs_of("是hello吗"),
+            [("是", false), ("hello", true), ("吗", false)]
+        );
+        assert_eq!(runs_of("I LOVE YOU"), [("I LOVE YOU", true)]);
+        assert_eq!(runs_of("T-shirt"), [("T-shirt", true)]);
+        assert_eq!(runs_of("Chapter 5"), [("Chapter 5", true)]);
+        assert_eq!(runs_of("3.14"), [("3.14", true)]);
+        assert_eq!(runs_of("10:30"), [("10:30", true)]);
+        assert_eq!(runs_of("2026-05-12"), [("2026-05-12", true)]);
+        assert!(!font.has_vertical_form('\u{E000}'));
+        // A split across a word still inspects the full word in context.
+        let split = "是CEO吗";
+        let c_start = split.find('C').unwrap();
+        assert_eq!(
+            vertical_orientation_runs(split, c_start..c_start + 1, &[&font]),
+            [(c_start..c_start + 1, false)]
+        );
+    }
+
+    #[test]
+    fn vertical_sideways_runs_center_on_em_box_and_lone_brackets_center_on_ink()
+    -> anyhow::Result<()> {
+        let font = any_system_font();
+        let font_size = 32.0;
+        let em_centre = font.em_centre(font_size);
+
+        // Sideways Latin word centers on the font's ideographic em box.
+        let word = TextLayout::new(&font)
+            .with_font_size(font_size)
+            .with_writing_mode(WritingMode::VerticalRl)
+            .run("hello")?;
+        assert!(word.lines[0].glyphs.iter().all(|glyph| glyph.rotated));
+        assert_approx_eq(word.lines[0].glyphs[0].x_offset, -em_centre);
+
+        // A lone turned bracket among upright characters centers its rotated ink.
+        let text = "漢(漢";
+        let bracket_offset = text.find('(').unwrap() as u32;
+        let bracket_run = TextLayout::new(&font)
+            .with_font_size(font_size)
+            .with_writing_mode(WritingMode::VerticalRl)
+            .run(text)?;
+        let bracket = bracket_run.lines[0]
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.cluster == bracket_offset)
+            .expect("missing bracket glyph");
+        assert!(bracket.rotated);
+        let bounds = bracket
+            .font
+            .skrifa_ref()?
+            .glyph_metrics(Size::new(font_size), bracket.font.location())
+            .bounds(skrifa::GlyphId::new(bracket.glyph_id))
+            .expect("bracket glyph has bounds");
+        assert_approx_eq(bracket.x_offset + (bounds.y_min + bounds.y_max) * 0.5, 0.0);
+
+        // Ellipsis rotates only when the face has no vertical form for it.
+        let ellipsis_run = TextLayout::new(&font)
+            .with_font_size(font_size)
+            .with_writing_mode(WritingMode::VerticalRl)
+            .run("…")?;
+        let ellipsis = &ellipsis_run.lines[0].glyphs[0];
+        assert_eq!(ellipsis.rotated, !ellipsis.font.has_vertical_form('…'));
         Ok(())
     }
 

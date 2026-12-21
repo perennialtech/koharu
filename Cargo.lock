@@ -897,12 +897,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "cqdb"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0bf51033d1eb0a901602e9b5ff8bff233ef48a32bd339cbce458b2f6e4c4bf4"
+dependencies = [
+ "bitflags",
+ "bstr",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "crfs"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b32234f40bc03a82d1955510f53053723d0e636bc13a4c99a07de2e491dad656"
+dependencies = [
+ "anyhow",
+ "bitflags",
+ "bstr",
+ "cqdb",
+ "liblbfgs",
+ "rand 0.9.5",
 ]
 
 [[package]]
@@ -2592,6 +2616,7 @@ dependencies = [
  "koharu-runtime",
  "koharu-scene",
  "parking_lot 0.13.0",
+ "pyvi",
  "rayon",
  "serde",
  "serde_json",
@@ -2857,6 +2882,16 @@ checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
 dependencies = [
  "arbitrary",
  "cc",
+]
+
+[[package]]
+name = "liblbfgs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f1c009b0026557d64756b39f531841781d2f5a72d90e923858d94278ef12fdd"
+dependencies = [
+ "anyhow",
+ "log",
 ]
 
 [[package]]
@@ -3951,6 +3986,17 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "pyvi"
+version = "0.1.0"
+source = "git+https://github.com/koharu-rs/pyvi?rev=37f5c15eb69f14ddae55378278b53b31bbe93ebc#37f5c15eb69f14ddae55378278b53b31bbe93ebc"
+dependencies = [
+ "crfs",
+ "icu_normalizer",
+ "icu_properties",
+ "regex",
+]
 
 [[package]]
 name = "qoi"

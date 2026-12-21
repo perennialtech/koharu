@@ -47,6 +47,8 @@ pub struct LineSegment {
     pub is_mandatory: bool,
     /// Suffix to draw if this segment is the final segment on a wrapped line.
     pub break_suffix: Option<LineBreakSuffix>,
+    /// Whether this break falls between syllables of one Vietnamese compound word.
+    pub inside_word: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +96,7 @@ pub struct LineBreaker {
     segmenter: LineSegmenterBorrowed<'static>,
     korean_segmenter: LineSegmenterBorrowed<'static>,
     hyphenation: Option<HyphenationOptions>,
+    vietnamese: bool,
 }
 
 fn trim_mandatory_break_suffix(text: &str, start: usize, end: usize) -> usize {
@@ -114,12 +117,21 @@ impl LineBreaker {
     /// Creates a language-aware line breaker.
     #[must_use]
     pub fn new() -> Self {
-        let korean_options = &mut LineBreakOptions::default();
+        let mut korean_options = LineBreakOptions::default();
         korean_options.word_option = Some(LineBreakWordOption::KeepAll);
+        // Unicode 17 LB19a allows breaks before opening and after closing
+        // quotation marks between East Asian characters, plus LSTM data for
+        // Thai, Khmer, and Myanmar.
+        let mut segmenter =
+            LineSegmenter::new_17_for_non_complex_scripts(LineBreakOptions::default());
+        segmenter.load_lstm();
+        let mut korean_segmenter = LineSegmenter::new_17_for_non_complex_scripts(korean_options);
+        korean_segmenter.load_lstm();
         Self {
-            segmenter: LineSegmenter::new_auto(LineBreakOptions::default()),
-            korean_segmenter: LineSegmenter::new_auto(*korean_options),
+            segmenter,
+            korean_segmenter,
             hyphenation: None,
+            vietnamese: false,
         }
     }
 
@@ -127,6 +139,14 @@ impl LineBreaker {
     #[must_use]
     pub fn with_hyphenation(mut self, options: HyphenationOptions) -> Self {
         self.hyphenation = Some(options);
+        self
+    }
+
+    /// Enable Vietnamese compound-word tokenization so intra-word breaks can be
+    /// penalized in line layout.
+    #[must_use]
+    pub fn with_vietnamese(mut self, vietnamese: bool) -> Self {
+        self.vietnamese = vietnamese;
         self
     }
 
@@ -163,6 +183,11 @@ impl LineBreaker {
     /// Returns shaped-text segments where mandatory break characters are excluded
     /// from the segment range but preserved in `next_offset`.
     pub fn line_segments(&self, text: &str) -> Vec<LineSegment> {
+        let vietnamese_words = if self.vietnamese {
+            pyvi::tokenize(text)
+        } else {
+            Vec::new()
+        };
         self.line_break_opportunities(text)
             .windows(2)
             .flat_map(|window| {
@@ -174,11 +199,16 @@ impl LineBreaker {
                 } else {
                     end
                 };
+                let inside_word = !is_mandatory
+                    && vietnamese_words
+                        .iter()
+                        .any(|word| end > word.start && end < word.end);
                 let segment = LineSegment {
                     range: start..segment_end,
                     next_offset: end,
                     is_mandatory,
                     break_suffix: None,
+                    inside_word,
                 };
                 self.hyphenated_segments(text, segment)
             })
@@ -238,6 +268,7 @@ impl LineBreaker {
                 next_offset: end,
                 is_mandatory: false,
                 break_suffix: Some(LineBreakSuffix::Hyphen),
+                inside_word: false,
             });
             start = end;
         }
@@ -287,6 +318,14 @@ pub fn hyphenation_lang_from_tag(value: &str) -> Option<Lang> {
         .next()
         .filter(|part| part.len() == 2)?;
     Lang::from_iso(primary.as_bytes().try_into().ok()?)
+}
+
+pub fn is_vietnamese_tag(value: &str) -> bool {
+    value
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .is_some_and(|primary| primary.eq_ignore_ascii_case("vi"))
 }
 
 fn apply_protected_ranges(
@@ -694,8 +733,38 @@ mod tests {
             .collect();
         #[rustfmt::skip]
         let expected = vec![
-            "《我", "是", "猫》", "是", "日本", "作家", "夏目漱石", "创作", "的", "长篇小说，", "也", "是", "其", "代表作，", "它", "确立", "了", "夏目漱石", "在", "文学史", "上", "的", "地位。", "作品", "淋漓尽致", "地", "反映", "了", "二十世纪", "初，", "日本", "中小", "资产阶级", "的", "思想", "和", "生活，", "尖锐", "地", "揭露", "和", "批判", "了", "明治“文明", "开化”的", "资本主义", "社会。", "小说", "采用", "幽默、", "讽刺、", "滑稽", "的", "手法，", "借助", "一只", "猫", "的", "视觉、", "听觉、", "感觉，", "嘲笑", "了", "明治", "时代", "知识分子", "空虚", "的", "精神", "生活，", "小说", "构思", "奇巧，", "描写", "夸张，", "结构", "灵活，", "具有", "鲜明", "的", "艺术", "特色。"
+            "《我", "是", "猫》", "是", "日本", "作家", "夏目漱石", "创作", "的", "长篇小说，", "也", "是", "其", "代表作，", "它", "确立", "了", "夏目漱石", "在", "文学史", "上", "的", "地位。", "作品", "淋漓尽致", "地", "反映", "了", "二十世纪", "初，", "日本", "中小", "资产阶级", "的", "思想", "和", "生活，", "尖锐", "地", "揭露", "和", "批判", "了", "明治", "“文明", "开化”", "的", "资本主义", "社会。", "小说", "采用", "幽默、", "讽刺、", "滑稽", "的", "手法，", "借助", "一只", "猫", "的", "视觉、", "听觉、", "感觉，", "嘲笑", "了", "明治", "时代", "知识分子", "空虚", "的", "精神", "生活，", "小说", "构思", "奇巧，", "描写", "夸张，", "结构", "灵活，", "具有", "鲜明", "的", "艺术", "特色。"
         ];
         assert_eq!(segments, expected);
+    }
+
+    #[test]
+    fn chinese_breaks_before_opening_quote_and_after_closing_quote() {
+        let text = "位于“霍尔”中心地带";
+        let segments: Vec<&str> = LineBreaker::new()
+            .line_segments(text)
+            .iter()
+            .map(|segment| &text[segment.range.clone()])
+            .collect();
+        assert_eq!(segments, vec!["位于", "“霍尔”", "中心地带"]);
+    }
+
+    #[test]
+    fn vietnamese_marks_breaks_inside_compound_words() {
+        let text = "học sinh đi học";
+        let segments = LineBreaker::new().with_vietnamese(true).line_segments(text);
+        let tagged: Vec<(&str, bool)> = segments
+            .iter()
+            .map(|segment| (&text[segment.range.clone()], segment.inside_word))
+            .collect();
+        assert_eq!(
+            tagged,
+            vec![
+                ("học ", true),
+                ("sinh ", false),
+                ("đi ", false),
+                ("học", false),
+            ]
+        );
     }
 }
