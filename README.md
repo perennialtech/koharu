@@ -38,6 +38,22 @@ Poll the path in the `Location` header on the same server. When the job finishes
 
 The [OpenAPI schema](http://127.0.0.1:8080/openapi.json) covers progress events, cancellation, and all request fields.
 
+### Web UI
+
+Start the Gradio web UI alongside the server with Compose:
+
+```sh
+docker compose --profile ui up --build -d
+```
+
+Then open <http://127.0.0.1:7860> to translate single pages or multi-page batches, toggle between translated and original views, and download PNGs or a ZIP archive. To run the UI locally against an existing server instead of in Docker:
+
+```sh
+uv run --project ui koharu-ui --server-url http://127.0.0.1:8080
+```
+
+Run `uv run --project ui koharu-ui --help` for bind host, port, and reverse-proxy root-path options.
+
 ## Choose translation engines
 
 The default engines need no account. [List available engines](http://127.0.0.1:8080/translators) to see the server's failover order. To override it for one page, repeat the `translator` form field in the order you want. Model selection stays on the server.

@@ -1,0 +1,23 @@
+FROM python:3.13-slim
+
+COPY --from=ghcr.io/astral-sh/uv:0.14 /uv /usr/local/bin/uv
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+COPY src ./src
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    PATH="/opt/venv/bin:$PATH" \
+    GRADIO_ANALYTICS_ENABLED=False \
+    GRADIO_TEMP_DIR=/tmp/gradio \
+    KOHARU_UI_HOST=0.0.0.0 \
+    KOHARU_UI_PORT=7860
+
+RUN uv sync --frozen --no-dev \
+    && useradd --system --uid 10001 --home-dir /home/koharu --create-home koharu
+
+USER koharu
+EXPOSE 7860
+ENTRYPOINT ["koharu-ui"]
