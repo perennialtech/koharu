@@ -256,7 +256,9 @@ async fn serves_openapi_and_reports_failures() {
     let (jobs, mut queue) = Jobs::new();
     let app = router(jobs, engines());
     let spec = json(request(&app, Method::GET, "/openapi.json").await).await;
-    assert_eq!(spec["paths"].as_object().unwrap().len(), 6);
+    let paths = spec["paths"].as_object().unwrap();
+    assert_eq!(paths.len(), 7);
+    assert!(paths.contains_key("/languages"));
     assert_eq!(
         spec["components"]["schemas"]["Upload"]["properties"]["image"]["format"],
         "binary"
@@ -478,4 +480,21 @@ async fn rejects_oversized_image_headers_before_allocating_pixels() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
     assert!(queue.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn languages_lists_every_supported_target_language() {
+    let (jobs, _queue) = Jobs::new();
+    let app = router(jobs, engines());
+    let response = request(&app, Method::GET, "/languages").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json(response).await;
+    assert_eq!(body["default"], Language::English.tag());
+    let items = body["languages"].as_array().unwrap();
+    assert_eq!(items.len(), Language::ALL.len());
+    assert!(
+        items
+            .iter()
+            .any(|item| item["tag"] == "ja-JP" && item["name"] == "Japanese")
+    );
 }
