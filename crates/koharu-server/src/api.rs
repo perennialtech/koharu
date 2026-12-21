@@ -12,7 +12,12 @@ use axum::{
     routing::{get, post},
 };
 use futures::{Stream, stream};
+use image::{
+    ColorType, DynamicImage, ExtendedColorType, ImageDecoder as _, ImageEncoder as _,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use koharu_translator::{Language, Provider, ProvidersConfig};
+use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
 use serde::Serialize;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
@@ -141,25 +146,85 @@ impl Upload {
                 .validate(engine)
                 .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error.to_string()))?;
         }
-        let format = image::guess_format(&self.image).map_err(|_| ApiError::IMAGE)?;
+        let reader = koharu_renderer::image_reader(&self.image).map_err(|_| ApiError::IMAGE)?;
+        let format = reader.format().ok_or(ApiError::IMAGE)?;
         let media_type = match format {
             image::ImageFormat::Jpeg => "image/jpeg",
             image::ImageFormat::Png => "image/png",
             image::ImageFormat::WebP => "image/webp",
             _ => return Err(ApiError::IMAGE),
         };
-        let decoded = image::load_from_memory_with_format(&self.image, format)
+        let mut decoder = reader.into_decoder().map_err(|_| ApiError::IMAGE)?;
+        let (width, height) = decoder.dimensions();
+        if koharu_rasterizer::validate_surface(width, height).is_err()
+            || decoder.total_bytes() > koharu_rasterizer::MAX_SURFACE_PIXELS * 4
+        {
+            return Err(ApiError::IMAGE);
+        }
+        let icc = decoder.icc_profile().map_err(|_| ApiError::IMAGE)?;
+        let color = decoder.color_type();
+        let decoded = DynamicImage::from_decoder(decoder).map_err(|_| ApiError::IMAGE)?;
+        let (source, media_type) = normalize_srgb(self.image, media_type, decoded, icc, color)
             .map_err(|_| ApiError::IMAGE)?;
         Ok(Input {
-            source: self.image,
+            source,
             media_type: media_type.to_owned(),
-            width: decoded.width(),
-            height: decoded.height(),
+            width,
+            height,
             language: self.target_language.unwrap_or(Language::English),
             instructions: self.instructions,
             engines: (!self.translator.is_empty()).then_some(self.translator),
         })
     }
+}
+
+/// Converts an uploaded page from its embedded ICC profile to sRGB when doing
+/// so changes any pixel channel by more than one level. Leaves pages without an
+/// applicable profile (or already in sRGB) untouched.
+fn normalize_srgb(
+    original: Bytes,
+    media_type: &'static str,
+    decoded: DynamicImage,
+    icc: Option<Vec<u8>>,
+    color: ColorType,
+) -> anyhow::Result<(Bytes, &'static str)> {
+    let Some(profile) = icc.and_then(|icc| ColorProfile::new_from_slice(&icc).ok()) else {
+        return Ok((original, media_type));
+    };
+    let layout = match (profile.color_space, color.has_color(), color.has_alpha()) {
+        (DataColorSpace::Rgb, true, false) => Layout::Rgb,
+        (DataColorSpace::Rgb, true, true) => Layout::Rgba,
+        (DataColorSpace::Gray, false, false) => Layout::Gray,
+        (DataColorSpace::Gray, false, true) => Layout::GrayAlpha,
+        _ => return Ok((original, media_type)),
+    };
+    let Ok(transform) = profile.create_transform_8bit(
+        layout,
+        &ColorProfile::new_srgb(),
+        layout,
+        TransformOptions::default(),
+    ) else {
+        return Ok((original, media_type));
+    };
+    let (width, height) = (decoded.width(), decoded.height());
+    let (source, color) = match layout {
+        Layout::Rgb => (decoded.into_rgb8().into_raw(), ExtendedColorType::Rgb8),
+        Layout::Rgba => (decoded.into_rgba8().into_raw(), ExtendedColorType::Rgba8),
+        Layout::Gray => (decoded.into_luma8().into_raw(), ExtendedColorType::L8),
+        _ => (
+            decoded.into_luma_alpha8().into_raw(),
+            ExtendedColorType::La8,
+        ),
+    };
+    let mut pixels = vec![0; source.len()];
+    transform.transform(&source, &mut pixels)?;
+    if pixels.iter().zip(&source).all(|(a, b)| a.abs_diff(*b) <= 1) {
+        return Ok((original, media_type));
+    }
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
+        .write_image(&pixels, width, height, color)?;
+    Ok((Bytes::from(png), "image/png"))
 }
 
 #[derive(Serialize, ToSchema)]

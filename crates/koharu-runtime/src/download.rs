@@ -1,46 +1,29 @@
-//! File downloads and progress events.
+//! File downloads with parallel range transfers and transient-error retries.
 
 use std::{
     future::Future,
     path::Path,
-    sync::{
-        Arc, LazyLock, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{Duration, Instant},
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{StatusCode, header};
-use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncSeekExt, AsyncWriteExt, BufWriter},
-    sync::broadcast,
-};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::network;
 
-const EVENT_CAPACITY: usize = 256;
 const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const RETRY_MIN_DELAY: Duration = Duration::from_millis(250);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
 const WRITE_BUFFER_SIZE: usize = 256 * 1024;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static EVENTS: LazyLock<broadcast::Sender<Event>> =
-    LazyLock::new(|| broadcast::channel(EVENT_CAPACITY).0);
 type DownloadClient = Arc<reqwest_middleware::ClientWithMiddleware>;
 
 static CLIENT: OnceLock<DownloadClient> = OnceLock::new();
-
-struct Activity {
-    id: u64,
-    name: String,
-}
 
 #[derive(Clone, Copy)]
 struct Chunk {
@@ -52,71 +35,6 @@ impl Chunk {
     const fn len(self) -> u64 {
         self.end - self.start + 1
     }
-}
-
-impl Activity {
-    fn start(name: String) -> Self {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let _ = EVENTS.send(Event::Started {
-            id,
-            name: name.clone(),
-        });
-        Self { id, name }
-    }
-
-    fn progress(&self, completed: u64, total: u64) {
-        let _ = EVENTS.send(Event::Progress {
-            id: self.id,
-            name: self.name.clone(),
-            completed,
-            total,
-        });
-    }
-
-    async fn finish(self, destination: &Path, result: Result<()>) -> Result<()> {
-        match result {
-            Ok(()) => {
-                let _ = EVENTS.send(Event::Finished { id: self.id });
-                Ok(())
-            }
-            Err(error) => {
-                let _ = tokio::fs::remove_file(destination).await;
-                let _ = EVENTS.send(Event::Failed {
-                    id: self.id,
-                    name: self.name,
-                    error: error.to_string(),
-                });
-                Err(error)
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum Event {
-    Started {
-        id: u64,
-        name: String,
-    },
-    Progress {
-        id: u64,
-        name: String,
-        completed: u64,
-        total: u64,
-    },
-    Finished {
-        id: u64,
-    },
-    Failed {
-        id: u64,
-        name: String,
-        error: String,
-    },
-}
-
-#[must_use]
-pub fn subscribe() -> broadcast::Receiver<Event> {
-    EVENTS.subscribe()
 }
 
 fn client(http: reqwest::Client, max_retries: usize) -> DownloadClient {
@@ -134,32 +52,21 @@ fn client(http: reqwest::Client, max_retries: usize) -> DownloadClient {
         .clone()
 }
 
+async fn cleanup_on_err(destination: &Path, result: Result<()>) -> Result<()> {
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(destination).await;
+    }
+    result
+}
+
 pub(crate) async fn fetch(url: &str, destination: &Path) -> Result<()> {
-    let name = reqwest::Url::parse(url)
-        .ok()
-        .and_then(|url| {
-            url.path_segments()
-                .and_then(|mut segments| segments.next_back())
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "download".to_owned());
     let config = network::config()?;
     let http = network::http()?;
     let read_timeout = Duration::from_secs(config.read_timeout.max(1));
     let max_retries = config.max_retries as usize;
     let client = client(http, max_retries);
-    let activity = Activity::start(name);
-    let result = fetch_http(
-        &activity,
-        &client,
-        url,
-        destination,
-        read_timeout,
-        max_retries,
-    )
-    .await;
-    activity.finish(destination, result).await
+    let result = fetch_http(&client, url, destination, read_timeout, max_retries).await;
+    cleanup_on_err(destination, result).await
 }
 
 /// For a retryable stream error, `retry_after` supplies the minimum delay
@@ -178,15 +85,12 @@ where
     E: std::error::Error + Send + Sync + 'static,
 {
     let read_timeout = Duration::from_secs(config.read_timeout.max(1));
-    let activity = Activity::start(name.to_owned());
     let result = (|| async {
         let file = tokio::fs::File::create(destination).await?;
         let (total, stream) = tokio::time::timeout(read_timeout, open())
             .await
             .context("opening download stream timed out")??;
-        let total = total.unwrap_or(0);
-        activity.progress(0, total);
-        write_stream(&activity, file, total, read_timeout, stream).await
+        write_stream(file, total.unwrap_or(0), read_timeout, stream).await
     })
     .retry(backoff(config.max_retries as usize))
     .adjust(|error, backoff| {
@@ -203,7 +107,7 @@ where
     })
     .notify(|error, delay| tracing::warn!(?delay, %error, "restarting {name}"))
     .await;
-    activity.finish(destination, result).await
+    cleanup_on_err(destination, result).await
 }
 
 fn stream_retry_delay(backoff: Duration, retry_after: Duration) -> Duration {
@@ -211,7 +115,6 @@ fn stream_retry_delay(backoff: Duration, retry_after: Duration) -> Duration {
 }
 
 async fn fetch_http(
-    activity: &Activity,
     client: &reqwest_middleware::ClientWithMiddleware,
     url: &str,
     destination: &Path,
@@ -242,16 +145,7 @@ async fn fetch_http(
             tokio::fs::File::create(destination).await?;
             return Ok(());
         }
-        return fetch_ranges(
-            activity,
-            client,
-            url,
-            destination,
-            total,
-            read_timeout,
-            max_retries,
-        )
-        .await;
+        return fetch_ranges(client, url, destination, total, read_timeout, max_retries).await;
     }
     if response.status() == StatusCode::RANGE_NOT_SATISFIABLE
         && response
@@ -264,7 +158,7 @@ async fn fetch_http(
     }
     let response = response.error_for_status()?;
     drop(response);
-    (|| fetch_stream(activity, client, url, destination, read_timeout))
+    (|| fetch_stream(client, url, destination, read_timeout))
         .retry(backoff(max_retries))
         .when(retryable)
         .notify(|error, delay| tracing::warn!(?delay, %error, "retrying download stream"))
@@ -272,7 +166,6 @@ async fn fetch_http(
 }
 
 async fn fetch_stream(
-    activity: &Activity,
     client: &reqwest_middleware::ClientWithMiddleware,
     url: &str,
     destination: &Path,
@@ -290,7 +183,6 @@ async fn fetch_stream(
     .error_for_status()?;
     let total = response.content_length().unwrap_or(0);
     write_stream(
-        activity,
         tokio::fs::File::create(destination).await?,
         total,
         read_timeout,
@@ -300,7 +192,6 @@ async fn fetch_stream(
 }
 
 async fn fetch_ranges(
-    activity: &Activity,
     client: &reqwest_middleware::ClientWithMiddleware,
     url: &str,
     destination: &Path,
@@ -312,26 +203,19 @@ async fn fetch_ranges(
         .await?
         .set_len(total)
         .await?;
-    let completed = Arc::new(AtomicU64::new(0));
     let chunks = (0..total).step_by(CHUNK_SIZE as usize).map(|start| Chunk {
         start,
         end: (start + CHUNK_SIZE).min(total) - 1,
     });
     stream::iter(chunks)
-        .map(|chunk| {
-            let completed = Arc::clone(&completed);
-            async move {
-                (|| fetch_range(client, url, destination, total, chunk, read_timeout))
-                    .retry(backoff(max_retries))
-                    .when(retryable)
-                    .notify(|error, delay| {
-                        tracing::warn!(start = chunk.start, end = chunk.end, ?delay, %error, "retrying download range");
-                    })
-                    .await?;
-                let progress = completed.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
-                activity.progress(progress, total);
-                Ok::<(), anyhow::Error>(())
-            }
+        .map(|chunk| async move {
+            (|| fetch_range(client, url, destination, total, chunk, read_timeout))
+                .retry(backoff(max_retries))
+                .when(retryable)
+                .notify(|error, delay| {
+                    tracing::warn!(start = chunk.start, end = chunk.end, ?delay, %error, "retrying download range");
+                })
+                .await
         })
         .buffer_unordered(connection_count())
         .try_collect::<()>()
@@ -384,8 +268,8 @@ async fn fetch_range(
         .context("download range read timed out")?
     {
         let bytes = bytes?;
-        received += bytes.len() as u64;
         file.write_all(&bytes).await?;
+        received += bytes.len() as u64;
     }
     file.flush().await?;
     ensure!(
@@ -396,7 +280,6 @@ async fn fetch_range(
 }
 
 async fn write_stream<S, B, E>(
-    activity: &Activity,
     file: tokio::fs::File,
     total: u64,
     read_timeout: Duration,
@@ -409,8 +292,6 @@ where
 {
     let mut output = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
     let mut completed = 0;
-    let mut reported = 0;
-    let mut last_report = Instant::now();
     let transfer = async {
         while let Some(bytes) = tokio::time::timeout(read_timeout, body.next())
             .await
@@ -419,11 +300,6 @@ where
             let bytes = bytes?;
             output.write_all(bytes.as_ref()).await?;
             completed += bytes.as_ref().len() as u64;
-            if last_report.elapsed() >= PROGRESS_INTERVAL {
-                activity.progress(completed, total);
-                reported = completed;
-                last_report = Instant::now();
-            }
         }
         Ok::<_, anyhow::Error>(())
     }
@@ -431,9 +307,6 @@ where
     // A Tokio file may still have a blocking write in flight when the body fails.
     output.flush().await?;
     transfer?;
-    if reported != completed {
-        activity.progress(completed, total);
-    }
     if total > 0 && completed != total {
         return Err(anyhow::Error::msg(LengthMismatch { completed, total }));
     }

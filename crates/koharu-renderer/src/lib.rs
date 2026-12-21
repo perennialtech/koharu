@@ -20,6 +20,7 @@ pub use frame::{
     Frame, ImageKind, ImageMetadata, Layer, LayerKind, Presentation, RasterImage, RenderBounds,
     RenderDependency, RenderDiagnostic, RetentionStats, TextMetadata,
 };
+pub use images::image_reader;
 pub use layout::WritingMode;
 pub use renderer::Renderer;
 pub use types::{FontFace, FontFamily, FontMetadata, FontRange, FontSource, FontStyle, TextAlign};

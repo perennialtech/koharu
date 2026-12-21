@@ -17,6 +17,7 @@ axum = { workspace = true, features = ["multipart"] }
 clap = { workspace = true }
 futures = { workspace = true }
 image = { workspace = true }
+moxcms = { workspace = true }
 koharu-ml = { workspace = true }
 koharu-pipeline = { workspace = true }
 koharu-rasterizer = { workspace = true, features = ["native"] }

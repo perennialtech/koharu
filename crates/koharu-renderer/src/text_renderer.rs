@@ -563,8 +563,12 @@ fn draw_layout(
         while start < line.glyphs.len() {
             let font = line.glyphs[start].font;
             let key = font_key(font);
+            let rotated = line.glyphs[start].rotated;
             let mut end = start + 1;
-            while end < line.glyphs.len() && font_key(line.glyphs[end].font) == key {
+            while end < line.glyphs.len()
+                && font_key(line.glyphs[end].font) == key
+                && line.glyphs[end].rotated == rotated
+            {
                 end += 1;
             }
 
@@ -586,9 +590,17 @@ fn draw_layout(
             if !resources.iter().any(|candidate| candidate.id() == font_id) {
                 resources.push(resource.clone());
             }
-            let glyph_transform = font
+            let skew = font
                 .synthetic_skew()
-                .map(|angle| Affine::skew(-(angle.to_radians().tan() as f64), 0.0).as_coeffs());
+                .map(|angle| Affine::skew(-(angle.to_radians().tan() as f64), 0.0));
+            let glyph_transform = match (rotated, skew) {
+                (false, None) => None,
+                (false, Some(skew)) => Some(skew.as_coeffs()),
+                (true, None) => Some(Affine::rotate(std::f64::consts::FRAC_PI_2).as_coeffs()),
+                (true, Some(skew)) => {
+                    Some((Affine::rotate(std::f64::consts::FRAC_PI_2) * skew).as_coeffs())
+                }
+            };
             let synthetic_bold = if font.synthetic_bold() { 1.0 } else { 0.0 };
             scene
                 .commands

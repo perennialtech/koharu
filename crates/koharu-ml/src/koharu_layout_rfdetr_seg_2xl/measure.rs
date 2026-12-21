@@ -117,12 +117,14 @@ impl Mask {
         let shape = GrayImage::from_raw(width, height, block.pixels.clone())
             .expect("a mask holds a byte a pixel");
         let parts = connected_components(&shape, Connectivity::Eight, Luma([0]));
-        let mut sizes = HashMap::<u32, u32>::new();
+        // Parts are labelled from 1 up, so a part's size sits at its label.
+        let most = parts.pixels().map(|part| part.0[0]).max().unwrap_or(0);
+        let mut sizes = vec![0u32; most as usize + 1];
         for part in parts.pixels().filter(|part| part.0[0] != 0) {
-            *sizes.entry(part.0[0]).or_default() += 1;
+            sizes[part.0[0] as usize] += 1;
         }
-        let largest = sizes.values().copied().max().unwrap_or(0);
-        let body = |part: u32| part != 0 && 10 * sizes[&part] >= largest;
+        let largest = sizes.iter().copied().max().unwrap_or(0);
+        let body = |part: u32| part != 0 && 10 * sizes[part as usize] >= largest;
         // Estimate the lines' tilt modulo 90° by maximizing the L2 energy of
         // the ink's 1D projections across and along candidate axes in [-45°, 45°).
         // Aligned lines concentrate ink into narrow peaks with clear gutters,

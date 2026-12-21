@@ -1,12 +1,26 @@
 //! Bounded decoded-image storage and validation.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io::Cursor, sync::Arc};
 
+use image::{ImageReader, ImageResult, Limits};
+use koharu_rasterizer::{MAX_SURFACE_DIMENSION, MAX_SURFACE_PIXELS};
 use koharu_scene::BlobId;
 
 use crate::{Error, Result};
 
 pub(crate) const DEFAULT_IMAGE_CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Returns an image reader whose dimension and allocation budgets match the
+/// rasterizer's surface limits rather than `image`'s 512 MiB default.
+pub fn image_reader(bytes: &[u8]) -> ImageResult<ImageReader<Cursor<&[u8]>>> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SURFACE_DIMENSION);
+    limits.max_image_height = Some(MAX_SURFACE_DIMENSION);
+    limits.max_alloc = Some(MAX_SURFACE_PIXELS * 4);
+    reader.limits(limits);
+    Ok(reader)
+}
 
 pub(crate) struct DecodedImage {
     pub(crate) width: u32,
@@ -95,7 +109,8 @@ pub(crate) fn decode(
     bytes: Arc<[u8]>,
     expected: Option<(u32, u32)>,
 ) -> Result<(BlobId, Arc<DecodedImage>)> {
-    let decoded = image::load_from_memory(&bytes)
+    let decoded = image_reader(&bytes)
+        .and_then(ImageReader::decode)
         .map_err(|source| Error::Image { blob, source })?
         .into_rgba8();
     if expected.is_some_and(|size| size != decoded.dimensions()) {

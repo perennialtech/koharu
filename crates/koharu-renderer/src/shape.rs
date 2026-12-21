@@ -29,6 +29,8 @@ pub struct PositionedGlyph<'a> {
     /// How much the glyph moves on the Y-axis before drawing it, this should
     /// not affect how much the line advances.
     pub y_offset: f32,
+    /// Whether this glyph is rotated 90 degrees clockwise in vertical text.
+    pub rotated: bool,
 }
 
 /// A shaped run of text, containing positioned glyphs and overall advance.
@@ -103,6 +105,7 @@ impl TextShaper {
                 y_offset: (pos.y_offset as f32) * scale,
                 x_advance: (pos.x_advance as f32) * scale,
                 y_advance: (pos.y_advance as f32) * scale,
+                rotated: false,
             });
         }
 
@@ -158,7 +161,9 @@ pub(crate) fn shape_script_runs<'a>(
         let script_run_text = &text[start..end];
 
         let mut run_opts = options.clone();
-        run_opts.script = crate::script::harfrust_script(script);
+        if script != IcuScript::Common && script != IcuScript::Inherited {
+            run_opts.script = crate::script::harfrust_script(script);
+        }
 
         if let Some(font) = fonts
             .first()

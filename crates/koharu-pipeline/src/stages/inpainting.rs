@@ -306,7 +306,9 @@ async fn prepare(input: &StageInput) -> Result<InpaintInput> {
     let mut mask = GrayImage::new(source.width(), source.height());
     let mut text_mask = GrayImage::new(source.width(), source.height());
     if let Some(transient) = &input.inpainting_mask {
-        let layer = image::load_from_memory(&transient.png)?.to_luma8();
+        let layer = koharu_renderer::image_reader(&transient.png)?
+            .decode()?
+            .to_luma8();
         if layer.dimensions() != mask.dimensions() {
             bail!("inpainting mask dimensions do not match page {page}");
         }

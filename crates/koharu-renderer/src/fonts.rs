@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
+    ops::Range,
     sync::{Arc, LazyLock, OnceLock},
 };
 
@@ -11,7 +12,10 @@ use fontique::{
     Attributes, Blob, Collection, CollectionOptions, FallbackKey, FontInfoOverride, FontStyle,
     GenericFamily, Language, QueryFamily, QueryFont, QueryStatus, Script, SourceCache,
 };
-use harfrust::{Buffer, ShapeOptions, ShapePlan, ShapePlanKey, ShaperFont, font::Variation};
+use harfrust::{
+    Buffer, Direction, Feature, ShapeOptions, ShapePlan, ShapePlanKey, ShaperFont, Tag,
+    font::{Blob as HarfBlob, Variation},
+};
 use koharu_rasterizer::PreparedResource;
 use koharu_runtime::HuggingFaceFile;
 use parking_lot::Mutex;
@@ -20,6 +24,7 @@ use skrifa::{
     MetadataProvider,
     instance::{LocationRef, Size},
     outline::{DrawSettings, OutlinePen},
+    raw::TableProvider,
     string::StringId,
 };
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
@@ -63,6 +68,15 @@ fn symbol_fallback_families() -> &'static [String] {
     &FAMILIES
 }
 
+/// A slice of a font file backing one OpenType table.
+struct FontTable(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>);
+
+impl AsRef<[u8]> for FontTable {
+    fn as_ref(&self) -> &[u8] {
+        &(*self.0).as_ref()[self.1.clone()]
+    }
+}
+
 /// A resolved face and variable-font instance used by shaping, metrics, and drawing.
 #[derive(Clone)]
 pub struct Font {
@@ -75,8 +89,12 @@ pub struct Font {
     synthesis: fontique::Synthesis,
     shaper_font: harfrust::Font,
     shape_plans: Arc<Mutex<VecDeque<Arc<ShapePlan>>>>,
+    vertical_forms: Arc<Mutex<HashMap<char, bool>>>,
     normalized_coords: Vec<skrifa::instance::NormalizedCoord>,
     vello_coords: Vec<vello::NormalizedCoord>,
+    units_per_em: f32,
+    /// Height of the ideographic em-box center above the baseline in font units.
+    em_centre: f32,
 }
 
 impl fmt::Debug for Font {
@@ -99,17 +117,51 @@ impl Font {
             .variation_settings()
             .iter()
             .map(|(tag, value)| Variation {
-                tag: harfrust::Tag::new(&tag.to_be_bytes()),
+                tag: Tag::new(&tag.to_be_bytes()),
                 value: *value,
             })
             .collect::<Vec<_>>();
-        let shaper_font = harfrust::Font::new(font.blob.clone().into_raw_parts().0, font.index)
+        let skrifa_font = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
+            .context("failed to create Skrifa font reference")?;
+        // Shape with OpenType tables only: strip Apple `morx`/`mort` tables so
+        // AAT horizontal-by-default subtables cannot substitute vertical forms
+        // of `…` or brackets in horizontal text or fight OpenType `vert`.
+        let apple = [b"morx", b"mort"].map(skrifa::Tag::new);
+        let blob_len = font.blob.as_ref().len();
+        let bytes = font.blob.clone().into_raw_parts().0;
+        let source: harfrust::font::Source = match apple
+            .iter()
+            .any(|tag| skrifa_font.table_data(*tag).is_some())
+        {
+            false => bytes.into(),
+            true => {
+                let tables: HashMap<Tag, Range<usize>> = skrifa_font
+                    .table_directory
+                    .table_records()
+                    .iter()
+                    .filter(|record| !apple.contains(&record.tag()))
+                    .filter_map(|record| {
+                        let start = record.offset() as usize;
+                        let end = start.checked_add(record.length() as usize)?;
+                        let tag = Tag::new(&record.tag().into_bytes());
+                        (end <= blob_len).then_some((tag, start..end))
+                    })
+                    .collect();
+                let table: Arc<dyn Fn(Tag) -> Option<HarfBlob> + Send + Sync> =
+                    Arc::new(move |tag| {
+                        let range = tables.get(&tag)?.clone();
+                        let table: Arc<dyn AsRef<[u8]> + Send + Sync> =
+                            Arc::new(FontTable(bytes.clone(), range));
+                        Some(HarfBlob::from(table))
+                    });
+                table.into()
+            }
+        };
+        let shaper_font = harfrust::Font::new(source, font.index)
             .context("failed to create HarfRust font")?
             .instance_builder()
             .variations(&variations)
             .build();
-        let skrifa_font = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
-            .context("failed to create Skrifa font reference")?;
         let location = skrifa_font
             .axes()
             .location(variations.iter().map(|variation| {
@@ -118,6 +170,17 @@ impl Font {
                     variation.value,
                 )
             }));
+        let metrics = skrifa_font.metrics(Size::unscaled(), &location);
+        let units_per_em = f32::from(metrics.units_per_em).max(1.0);
+        let em_centre = skrifa_font
+            .os2()
+            .ok()
+            .map(|os2| (os2.s_typo_ascender(), os2.s_typo_descender()))
+            .filter(|&typo| typo != (0, 0))
+            .map_or(metrics.ascent + metrics.descent, |(ascent, descent)| {
+                f32::from(ascent) + f32::from(descent)
+            })
+            * 0.5;
         let normalized_coords = location.coords().to_vec();
         let vello_coords = normalized_coords
             .iter()
@@ -146,9 +209,81 @@ impl Font {
             synthesis: font.synthesis,
             shaper_font,
             shape_plans: Arc::new(Mutex::new(VecDeque::new())),
+            vertical_forms: Arc::new(Mutex::new(HashMap::new())),
             normalized_coords,
             vello_coords,
+            units_per_em,
+            em_centre,
         })
+    }
+
+    /// Distance above the baseline to the center of the ideographic em box at `size`.
+    pub(crate) fn em_centre(&self, size: f32) -> f32 {
+        self.em_centre * (size / self.units_per_em)
+    }
+
+    /// Whether the face provides a drawing vertical form for `ch` via OpenType `vert`.
+    pub(crate) fn has_vertical_form(&self, ch: char) -> bool {
+        if let Some(&known) = self.vertical_forms.lock().get(&ch) {
+            return known;
+        }
+        let Ok(face) = self.skrifa_ref() else {
+            return false;
+        };
+        let Some(horizontal) = face
+            .charmap()
+            .map(ch)
+            .map(|gid| gid.to_u32())
+            .filter(|&id| id != 0)
+        else {
+            self.vertical_forms.lock().insert(ch, false);
+            return false;
+        };
+        let features = [Feature::new(Tag::new(b"vert"), 1, ..)];
+        let shapes_vertical = |script: Option<harfrust::Script>| {
+            let mut buffer = Buffer::new();
+            buffer.push_str(ch.encode_utf8(&mut [0; 4]));
+            buffer.guess_segment_properties();
+            buffer.set_direction(Direction::TopToBottom);
+            if let Some(script) = script {
+                buffer.set_script(Some(script));
+            }
+            let plan = self.shape_plan(
+                buffer.direction(),
+                buffer.script(),
+                buffer.language(),
+                &features,
+            );
+            harfrust::shape(
+                &ShaperFont::new(&self.shaper_font),
+                &mut buffer,
+                ShapeOptions::new().plan(Some(&plan)).features(&features),
+            )
+            .is_ok()
+                && buffer.glyph_infos().first().is_some_and(|info| {
+                    if info.glyph_id == 0 || info.glyph_id == horizontal {
+                        return false;
+                    }
+                    let gid = skrifa::GlyphId::new(info.glyph_id);
+                    let Some(outline) = face.outline_glyphs().get(gid) else {
+                        return false;
+                    };
+                    let mut pen = OutlinePresence::default();
+                    outline
+                        .draw(
+                            DrawSettings::unhinted(Size::new(16.0), self.location()),
+                            &mut pen,
+                        )
+                        .is_ok()
+                        && pen.has_ink
+                })
+        };
+        // Check DFLT first; if a CJK face attaches `vert` only under `hani`,
+        // check Han too since `shape_script_runs` merges Common into Han.
+        let vertical = shapes_vertical(None)
+            || shapes_vertical(harfrust::Script::from_iso15924_tag(Tag::new(b"Hani")));
+        self.vertical_forms.lock().insert(ch, vertical);
+        vertical
     }
 
     pub(crate) fn resource(&self) -> &PreparedResource {

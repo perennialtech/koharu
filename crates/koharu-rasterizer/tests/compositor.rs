@@ -625,3 +625,116 @@ fn emboldening_a_mixed_run_preserves_colr_and_bitmap_pixels() {
         assert_eq!(overlap.get_pixel(24, 38).0, [128, 0, 0, 255]);
     }
 }
+
+#[test]
+fn rotated_glyph_runs_match_between_gpu_and_cpu() {
+    use vello::kurbo::Affine;
+
+    let font = PreparedResource::font(include_bytes!("fixtures/outline.ttf"));
+    let render = |glyph_transform: Option<Affine>| {
+        let frame = glyph_frame(
+            &font,
+            PreparedGlyphRun {
+                font: font.id(),
+                font_index: 0,
+                font_size: 24.0,
+                normalized_coords: vec![],
+                transform: Affine::IDENTITY.as_coeffs(),
+                glyph_transform: glyph_transform.map(Affine::as_coeffs),
+                hint: false,
+                embolden: [0.0; 2],
+                color: [0, 0, 0, 255],
+                glyphs: vec![PreparedGlyph {
+                    id: 1,
+                    x: 48.0,
+                    y: 48.0,
+                }],
+            },
+        );
+        rasterize_both(&frame)
+    };
+    let ink_bbox = |image: &image::RgbaImage| {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, px) in image.enumerate_pixels() {
+            if px[3] > 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+        (min_x, min_y, max_x, max_y)
+    };
+
+    let [gpu_upright, cpu_upright] = render(None);
+    let [gpu_rotated, cpu_rotated] = render(Some(Affine::rotate(std::f64::consts::FRAC_PI_2)));
+    let [gpu_skewed, cpu_skewed] = render(Some(Affine::skew(0.2, 0.0)));
+
+    // GPU and CPU must agree on placement and orientation for upright, rotated,
+    // and skewed glyphs alike (the canvas is 96x96 centered on (48, 48)).
+    let upright_box = ink_bbox(&cpu_upright);
+    let rotated_box = ink_bbox(&cpu_rotated);
+    let skewed_box = ink_bbox(&cpu_skewed);
+    assert_eq!(ink_bbox(&gpu_upright), upright_box);
+    assert_eq!(ink_bbox(&gpu_rotated), rotated_box);
+    assert_eq!(ink_bbox(&gpu_skewed), skewed_box);
+    assert!(
+        rotated_box.0 >= 48 && rotated_box.1 >= 48,
+        "expected 90° CW rotation around (48, 48) into bottom-right quadrant, got {rotated_box:?}"
+    );
+    assert!(
+        skewed_box.0 < upright_box.0,
+        "expected positive X skew to shear Y-up glyph top leftward, got skewed={skewed_box:?} upright={upright_box:?}"
+    );
+
+    // Rotating around (48.0, 48.0) by +90° CW maps pixel center (x+0.5, y+0.5)
+    // to (95-y+0.5, x+0.5). Verify both backends match their own pixel-rotated
+    // upright render within 1 channel unit.
+    for (backend, upright, rotated) in [
+        ("GPU", &gpu_upright, &gpu_rotated),
+        ("CPU", &cpu_upright, &cpu_rotated),
+    ] {
+        for (x, y, up) in upright.enumerate_pixels() {
+            let rp = rotated.get_pixel(95 - y, x);
+            for c in 0..4 {
+                assert!(
+                    up[c].abs_diff(rp[c]) <= 1,
+                    "{backend} rotated pixel mismatch at ({x}, {y}) -> ({}, {x}): upright={:?} rotated={:?}",
+                    95 - y,
+                    up.0,
+                    rp.0
+                );
+            }
+        }
+    }
+
+    // Verify COLR glyphs (glyph 2 in mixed-glyphs.ttf) under a non-identity
+    // run transform + rotated glyph_transform also agree between GPU and CPU.
+    let mixed = PreparedResource::font(include_bytes!("fixtures/mixed-glyphs.ttf"));
+    let colr_frame = glyph_frame(
+        &mixed,
+        PreparedGlyphRun {
+            font: mixed.id(),
+            font_index: 0,
+            font_size: 24.0,
+            normalized_coords: vec![],
+            transform: Affine::translate((6.0, -4.0)).as_coeffs(),
+            glyph_transform: Some(Affine::rotate(std::f64::consts::FRAC_PI_2).as_coeffs()),
+            hint: false,
+            embolden: [0.0; 2],
+            color: [0, 0, 0, 255],
+            glyphs: vec![PreparedGlyph {
+                id: 2,
+                x: 42.0,
+                y: 52.0,
+            }],
+        },
+    );
+    let [gpu_colr, cpu_colr] = rasterize_both(&colr_frame);
+    let colr_box = ink_bbox(&cpu_colr);
+    assert_eq!(ink_bbox(&gpu_colr), colr_box);
+    assert!(
+        colr_box.0 >= 48 && colr_box.1 >= 48,
+        "expected rotated COLR glyph under translated run transform in bottom-right quadrant, got {colr_box:?}"
+    );
+}

@@ -610,11 +610,20 @@ impl PreparedGlyphRun {
         font: &FontData,
         color: Color,
     ) -> DrawGlyphs<'a> {
+        // vello_encoding (outlines) and vello (COLR) apply
+        // `Translate * FLIP_Y * glyph_transform`, while vello_cpu/glifo applies
+        // `Translate * glyph_transform * FLIP_Y`. Conjugate by FLIP_Y so
+        // PreparedGlyphRun uses one Y-down screen-space convention across both
+        // backends. (Upstream vello 0.11's bitmap-strike branch applies
+        // glyph_transform without FLIP_Y around the bitmap corner.)
+        let glyph_transform = self
+            .glyph_transform
+            .map(|coeffs| Affine::FLIP_Y * Affine::new(coeffs) * Affine::FLIP_Y);
         scene
             .draw_glyphs(font)
             .font_size(self.font_size)
             .transform(Affine::new(self.transform))
-            .glyph_transform(self.glyph_transform.map(Affine::new))
+            .glyph_transform(glyph_transform)
             .hint(self.hint)
             .normalized_coords(&self.normalized_coords)
             .brush(color)
