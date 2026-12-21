@@ -25,7 +25,7 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::jobs::{Input, Job, Jobs, Translation};
 
 #[derive(OpenApi)]
-#[openapi(paths(translators, submit, status, events, cancel, result))]
+#[openapi(paths(languages, translators, submit, status, events, cancel, result))]
 struct Api;
 
 /// Translation engines this server can call and the order it uses by default.
@@ -49,6 +49,7 @@ impl FromRef<AppState> for Jobs {
 
 pub(crate) fn router(jobs: Jobs, engines: Engines) -> Router {
     Router::new()
+        .route("/languages", get(languages))
         .route("/translators", get(translators))
         .route("/translations", post(submit))
         .route("/translations/{id}", get(status))
@@ -274,6 +275,41 @@ impl IntoResponse for ApiError {
 
 fn find(jobs: &Jobs, id: &str) -> Result<Arc<Job>, ApiError> {
     jobs.get(id).ok_or(ApiError::NOT_FOUND)
+}
+
+#[derive(Serialize, ToSchema)]
+struct Languages {
+    /// Default target language tag when a submission omits `target_language`.
+    #[schema(example = "en-US")]
+    default: &'static str,
+    /// Target languages accepted by `POST /translations`.
+    languages: Vec<LanguageInfo>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct LanguageInfo {
+    #[schema(example = "en-US")]
+    tag: &'static str,
+    #[schema(example = "English")]
+    name: String,
+}
+
+/// List the target languages accepted for translation.
+#[utoipa::path(
+    get, path = "/languages",
+    responses((status = 200, description = "Supported target languages", body = Languages))
+)]
+async fn languages() -> Json<Languages> {
+    Json(Languages {
+        default: Language::English.tag(),
+        languages: Language::ALL
+            .iter()
+            .map(|&language| LanguageInfo {
+                tag: language.tag(),
+                name: language.to_string(),
+            })
+            .collect(),
+    })
 }
 
 #[derive(Serialize, ToSchema)]
