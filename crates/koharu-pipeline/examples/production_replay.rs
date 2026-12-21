@@ -20,11 +20,13 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use flate2::{Compression, write::GzEncoder};
 use image::{
-    ExtendedColorType, GrayImage, ImageFormat, RgbImage, codecs::jpeg::JpegEncoder, imageops,
+    DynamicImage, ExtendedColorType, GrayImage, ImageFormat, RgbImage, codecs::jpeg::JpegEncoder,
+    imageops,
 };
 use koharu_ml::koharu_layout_rfdetr_seg_2xl::KoharuLayoutMask;
 use koharu_pipeline::{
     DetectionFusionConfig, InferredTypography, ReplayedDetectionPage, replay_detection_page,
+    replay_ocr_crops,
 };
 use koharu_scene::WritingMode;
 use rayon::prelude::*;
@@ -70,6 +72,9 @@ struct Args {
     /// Rasterize three English samples with local fonts and a WGPU adapter.
     #[arg(long)]
     render_audit: bool,
+    /// Export production-parity OCR text crops (PNGs + crops.jsonl) into this directory.
+    #[arg(long)]
+    dump_ocr_crops: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -187,6 +192,25 @@ struct Region {
 }
 
 #[derive(Serialize)]
+struct DumpedCropRecord {
+    image_id: u64,
+    file_name: String,
+    sha256: String,
+    orig_w: u32,
+    orig_h: u32,
+    region_id: usize,
+    reading_order: usize,
+    bubble_id: Option<usize>,
+    score: f32,
+    bbox: [f32; 4],
+    crop_w: u32,
+    crop_h: u32,
+    vertical: Option<bool>,
+    tilt_deg: Option<f32>,
+    crop_path: String,
+}
+
+#[derive(Serialize)]
 struct Typography {
     size: f32,
     orig_size: f32,
@@ -252,6 +276,16 @@ async fn run(args: Args) -> Result<()> {
     } else {
         None
     };
+    let mut crop_manifest = if let Some(dir) = &args.dump_ocr_crops {
+        fs::create_dir_all(dir.join("crops"))
+            .with_context(|| format!("failed to create {}", dir.join("crops").display()))?;
+        let manifest_path = dir.join("crops.jsonl");
+        Some(BufWriter::new(File::create(&manifest_path).with_context(
+            || format!("failed to create {}", manifest_path.display()),
+        )?))
+    } else {
+        None
+    };
     let out = BufWriter::new(
         File::create(&args.out)
             .with_context(|| format!("failed to create {}", args.out.display()))?,
@@ -299,7 +333,7 @@ async fn run(args: Args) -> Result<()> {
             let out = writer.stream();
             for ((number, _), record) in batch.iter().zip(records) {
                 let context = || format!("{}:{number}", dump.display());
-                if let Some((mut record, render_input)) = record.with_context(context)? {
+                if let Some((mut record, crops, render_input)) = record.with_context(context)? {
                     if let (Some(auditor), Some((image, page))) = (&auditor, render_input) {
                         let started = Instant::now();
                         record.render_audit = Some(
@@ -311,17 +345,29 @@ async fn run(args: Args) -> Result<()> {
                     }
                     serde_json::to_writer(&mut *out, &record)?;
                     out.write_all(b"\n")?;
+                    if let Some(manifest) = &mut crop_manifest {
+                        for crop in &crops {
+                            serde_json::to_writer(&mut *manifest, crop)?;
+                            manifest.write_all(b"\n")?;
+                        }
+                    }
                     written += 1;
                 } else {
                     missing += 1;
                 }
             }
             out.flush()?;
+            if let Some(manifest) = &mut crop_manifest {
+                manifest.flush()?;
+            }
             batch.clear();
         }
         if seen == limit {
             break;
         }
+    }
+    if let Some(mut manifest) = crop_manifest {
+        manifest.flush()?;
     }
     match writer {
         Output::Gzip(writer) => writer.finish()?.flush()?,
@@ -345,7 +391,11 @@ impl Output {
     }
 }
 
-type ReplayedRecord<'a> = (PageRecord<'a>, Option<(RgbImage, ReplayedDetectionPage)>);
+type ReplayedRecord<'a> = (
+    PageRecord<'a>,
+    Vec<DumpedCropRecord>,
+    Option<(RgbImage, ReplayedDetectionPage)>,
+);
 
 fn replay_line<'a>(
     line: &str,
@@ -481,6 +531,44 @@ fn replay_line<'a>(
             })
         })
         .collect::<Result<_>>()?;
+    let dumped_crops = if let Some(dir) = &args.dump_ocr_crops {
+        let dynamic = DynamicImage::ImageRgb8(image.clone());
+        let ocr_crops = replay_ocr_crops(&dynamic, &page)?;
+        let mut records = Vec::with_capacity(ocr_crops.len());
+        for crop in ocr_crops {
+            let rel_path = format!("crops/{image_id}_{:03}.png", crop.reading_order);
+            let full_path = dir.join(&rel_path);
+            let tmp_path = dir.join(format!(
+                "crops/.{image_id}_{:03}.png.tmp",
+                crop.reading_order
+            ));
+            crop.image
+                .save_with_format(&tmp_path, ImageFormat::Png)
+                .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+            fs::rename(&tmp_path, &full_path)
+                .with_context(|| format!("failed to rename {}", full_path.display()))?;
+            records.push(DumpedCropRecord {
+                image_id,
+                file_name: file_name.clone(),
+                sha256: sha256.clone(),
+                orig_w,
+                orig_h,
+                region_id: crop.region_id,
+                reading_order: crop.reading_order,
+                bubble_id: crop.bubble_id,
+                score: crop.score,
+                bbox: crop.bbox,
+                crop_w: crop.image.width(),
+                crop_h: crop.image.height(),
+                vertical: crop.vertical,
+                tilt_deg: crop.tilt_deg,
+                crop_path: rel_path,
+            });
+        }
+        records
+    } else {
+        Vec::new()
+    };
     let record = PageRecord {
         schema_version: 1,
         build_sha: &args.build_sha,
@@ -505,7 +593,11 @@ fn replay_line<'a>(
         regions,
         render_audit: None,
     };
-    Ok(Some((record, args.render_audit.then_some((image, page)))))
+    Ok(Some((
+        record,
+        dumped_crops,
+        args.render_audit.then_some((image, page)),
+    )))
 }
 
 struct ImageDirectory<'a> {
@@ -706,6 +798,7 @@ mod tests {
             emit_mask_rle: false,
             perturb: Perturb::None,
             render_audit: false,
+            dump_ocr_crops: None,
         })
         .await?;
         let records: Vec<Value> = dump_reader(&output)?
@@ -831,10 +924,11 @@ mod tests {
                 emit_mask_rle: true,
                 perturb,
                 render_audit: false,
+                dump_ocr_crops: None,
             };
             let roots = vec![dir.path().to_owned()];
             let images = ImageDirectory::new(&roots);
-            let (page, _) =
+            let (page, _, _) =
                 replay_line(&line, &images, &args, &DetectionFusionConfig::default())?.unwrap();
             assert_eq!(page.scale, scale);
             assert_eq!((page.page_w, page.page_h), dims);
@@ -890,6 +984,73 @@ mod tests {
             "x": 0, "y": 0, "width": 3, "height": 1, "counts": [1],
         }))?;
         assert!(bad.decode().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dumps_production_ocr_crops_and_skips_onomatopoeia() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let image = RgbImage::from_fn(120, 80, |x, y| {
+            let ink = (20..60).contains(&x) && (20..50).contains(&y) && x % 4 < 2;
+            image::Rgb([if ink { 15 } else { 244 }; 3])
+        });
+        image.save(root.join("page.png"))?;
+        let dump = root.join("pages.raw.jsonl");
+        fs::write(
+            &dump,
+            format!(
+                "{}\n",
+                json!({
+                    "image_id": 42, "file_name": "page.png", "image_width": 120, "image_height": 80,
+                    "rfdetr": [{
+                        "label_id": 0, "label": "text", "score": 0.96,
+                        "bbox": [18, 18, 62, 52], "area": 1496,
+                        "mask": {"x": 18, "y": 18, "width": 44, "height": 34, "counts": [0, 1496]},
+                    }, {
+                        "label_id": 1, "label": "onomatopoeia", "score": 0.91,
+                        "bbox": [75, 20, 110, 60], "area": 1400,
+                        "mask": {"x": 75, "y": 20, "width": 35, "height": 40, "counts": [0, 1400]},
+                    }],
+                    "ogkalu": [],
+                })
+            ),
+        )?;
+        let out = root.join("replay.jsonl");
+        let crop_dir = root.join("ocr_crops");
+        run(Args {
+            raw_dumps: vec![dump],
+            images_dir: vec![root.to_owned()],
+            allow_missing_images: false,
+            out,
+            batch_size: 4,
+            max_pages: None,
+            bubble_threshold: 0.4,
+            config: Fusion::Default,
+            build_sha: "test".to_owned(),
+            emit_mask_rle: false,
+            perturb: Perturb::None,
+            render_audit: false,
+            dump_ocr_crops: Some(crop_dir.clone()),
+        })
+        .await?;
+        let manifest_lines: Vec<Value> = dump_reader(&crop_dir.join("crops.jsonl"))?
+            .lines()
+            .map(|line| Ok(serde_json::from_str(&line?)?))
+            .collect::<Result<_>>()?;
+        assert_eq!(manifest_lines.len(), 1);
+        assert_eq!(manifest_lines[0]["image_id"], 42);
+        assert_eq!(manifest_lines[0]["reading_order"], 0);
+        let crop_file = crop_dir.join(manifest_lines[0]["crop_path"].as_str().unwrap());
+        let saved = image::open(&crop_file)?;
+        assert_eq!(
+            saved.width(),
+            manifest_lines[0]["crop_w"].as_u64().unwrap() as u32
+        );
+        assert_eq!(
+            saved.height(),
+            manifest_lines[0]["crop_h"].as_u64().unwrap() as u32
+        );
         Ok(())
     }
 }

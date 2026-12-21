@@ -20,8 +20,8 @@ pub use request::{
 pub use scope::{Bounds, Scope};
 pub use stages::{
     DetectionFusionConfig, FusedDetectionLayout, GlyphClaimCounts, InferredTypography,
-    KoharuLayoutRFDetrSeg2XLConfig, LayoutItem, ReplayedDetectionPage, fuse_detections,
-    replay_detection_page,
+    KoharuLayoutRFDetrSeg2XLConfig, LayoutItem, ReplayedDetectionPage, ReplayedOcrCrop,
+    fuse_detections, replay_detection_page, replay_ocr_crops,
 };
 
 use images::ImageCache;

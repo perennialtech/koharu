@@ -2207,7 +2207,7 @@ pub(super) fn rotated_rectangle_geometry(
     oriented_rectangle(corners, angle_degrees)
 }
 
-fn text_geometry(
+pub(super) fn text_geometry(
     detection: &KoharuLayoutDetection,
     angle_degrees: Option<f32>,
     selection: Option<crate::Bounds>,

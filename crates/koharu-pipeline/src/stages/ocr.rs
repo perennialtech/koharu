@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     StageInput, StageProcessor,
-    detection::{GLYPH_MASK, clip_polygon},
+    detection::{GLYPH_MASK, ReplayedDetectionPage, clip_polygon, text_geometry},
     finish, generation,
 };
 use crate::{ModelCell, scope::geometry_extents};
@@ -253,13 +253,25 @@ async fn prepare_targets(
             glyphs.push((region, bounds, image));
         }
     }
+    let mask_slices: Vec<_> = glyphs
+        .iter()
+        .map(|(region, bounds, image)| {
+            let mask = image.as_luma8().expect("validated glyph mask");
+            MaskSlice {
+                id: *region,
+                bounds: *bounds,
+                width: mask.width(),
+                pixels: mask.as_raw(),
+            }
+        })
+        .collect();
     Ok(targets
         .into_iter()
         .map(|(target, window, has_glyph_mask)| {
             // Without an ownership mask the user's entire crop is the selection.
             // An explicit empty mask still lets neighbours claim their own ink.
             let masks = if has_glyph_mask {
-                glyphs.as_slice()
+                mask_slices.as_slice()
             } else {
                 &[]
             };
@@ -267,6 +279,78 @@ async fn prepare_targets(
             (target, image)
         })
         .collect())
+}
+
+/// One text crop prepared identically to the production OCR stage.
+#[derive(Debug)]
+pub struct ReplayedOcrCrop {
+    pub region_id: usize,
+    pub reading_order: usize,
+    pub bubble_id: Option<usize>,
+    pub score: f32,
+    pub bbox: [f32; 4],
+    pub vertical: Option<bool>,
+    pub tilt_deg: Option<f32>,
+    pub image: RgbImage,
+}
+
+/// Produce the exact crops the production OCR stage sends to Hayai for a
+/// replayed detection page, skipping non-text regions such as onomatopoeia.
+pub fn replay_ocr_crops(
+    source: &DynamicImage,
+    page: &ReplayedDetectionPage,
+) -> Result<Vec<ReplayedOcrCrop>> {
+    let mut masks = Vec::new();
+    for item in &page.layout {
+        let detection = &page.detections[item.index];
+        if detection.label != "text" {
+            continue;
+        }
+        let mask = &detection.mask;
+        if mask.width > 0 && mask.height > 0 {
+            masks.push(MaskSlice {
+                id: item.index,
+                bounds: [
+                    mask.x,
+                    mask.y,
+                    mask.x.saturating_add(mask.width),
+                    mask.y.saturating_add(mask.height),
+                ],
+                width: mask.width,
+                pixels: &mask.pixels,
+            });
+        }
+    }
+
+    let mut crops = Vec::new();
+    let mut reading_order = 0;
+    for (item, &inferred) in page.layout.iter().zip(&page.inferred) {
+        let detection = &page.detections[item.index];
+        if detection.label != "text" {
+            continue;
+        }
+        let order = reading_order;
+        reading_order += 1;
+        let angle = inferred.map(|typography| typography.angle_degrees);
+        let Some(geometry) = text_geometry(detection, angle, None) else {
+            continue;
+        };
+        let Some(window) = CropWindow::new(source, &geometry)? else {
+            continue;
+        };
+        let image = window.crop(source, item.index, &masks).into_rgb8();
+        crops.push(ReplayedOcrCrop {
+            region_id: item.index,
+            reading_order: order,
+            bubble_id: item.bubble,
+            score: detection.score,
+            bbox: detection.bbox,
+            vertical: inferred.map(|typography| typography.writing_mode == WritingMode::Vertical),
+            tilt_deg: angle,
+            image,
+        });
+    }
+    Ok(crops)
 }
 
 struct OcrTarget {
@@ -305,7 +389,23 @@ fn misread_dot(character: char) -> bool {
     ) && !matches!(character, '♡' | '♥' | '❤' | '♩' | '♪' | '♫' | '♬')
 }
 
-type GlyphMask = (EntityId, [u32; 4], Arc<DynamicImage>);
+struct MaskSlice<'a, Id> {
+    id: Id,
+    bounds: [u32; 4],
+    width: u32,
+    pixels: &'a [u8],
+}
+
+impl<Id> MaskSlice<'_, Id> {
+    fn contains(&self, x: u32, y: u32) -> bool {
+        let [mx, my, mr, mb] = self.bounds;
+        x >= mx
+            && y >= my
+            && x < mr
+            && y < mb
+            && self.pixels[(y - my) as usize * self.width as usize + (x - mx) as usize] != 0
+    }
+}
 
 fn overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
@@ -363,15 +463,20 @@ impl CropWindow {
         }))
     }
 
-    fn crop(&self, source: &DynamicImage, own: EntityId, masks: &[GlyphMask]) -> DynamicImage {
+    fn crop<Id: PartialEq>(
+        &self,
+        source: &DynamicImage,
+        own: Id,
+        masks: &[MaskSlice<'_, Id>],
+    ) -> DynamicImage {
         let [left, top, right, bottom] = self.bounds;
         let mut crop = source
             .crop_imm(left, top, right - left, bottom - top)
             .to_rgb8();
-        let mine = masks.iter().find(|(id, ..)| *id == own);
+        let mine = masks.iter().find(|mask| mask.id == own);
         let others: Vec<_> = masks
             .iter()
-            .filter(|(id, bounds, _)| *id != own && overlaps(self.bounds, *bounds))
+            .filter(|mask| mask.id != own && overlaps(self.bounds, mask.bounds))
             .collect();
         if others.is_empty() && self.angle == 0.0 {
             return crop.into();
@@ -393,19 +498,11 @@ impl CropWindow {
                 })
                 .unwrap_or(255) as u8
         }));
-        let contains = |mask: &GlyphMask, x: u32, y: u32| {
-            let [mx, my, mr, mb] = mask.1;
-            x >= mx
-                && y >= my
-                && x < mr
-                && y < mb
-                && mask.2.as_luma8().expect("validated glyph mask")[(x - mx, y - my)][0] != 0
-        };
         for other in others {
-            let [x0, y0, x1, y1] = other.1;
+            let [x0, y0, x1, y1] = other.bounds;
             for y in top.max(y0)..bottom.min(y1) {
                 for x in left.max(x0)..right.min(x1) {
-                    if contains(other, x, y) && !mine.is_some_and(|m| contains(m, x, y)) {
+                    if other.contains(x, y) && !mine.is_some_and(|m| m.contains(x, y)) {
                         crop.put_pixel(x - left, y - top, paper);
                     }
                 }
@@ -966,5 +1063,87 @@ mod tests {
         ] {
             assert_eq!(normalize_ocr_text(text.to_owned()), text);
         }
+    }
+
+    #[tokio::test]
+    async fn replay_ocr_crops_matches_scene_prepare_targets_bit_for_bit() -> anyhow::Result<()> {
+        use crate::stages::detection::{DetectionFusionConfig, replay_detection_page};
+        use koharu_ml::koharu_layout_rfdetr_seg_2xl::{
+            KoharuLayoutDetection, KoharuLayoutDetections, KoharuLayoutMask,
+        };
+
+        let source = RgbImage::from_fn(140, 90, |x, y| {
+            let first = (18..58).contains(&x) && (18..46).contains(&y) && (x + y) % 5 < 2;
+            let second = (50..92).contains(&x) && (22..52).contains(&y) && (x + 2 * y) % 7 < 2;
+            let sfx = (100..130).contains(&x) && (55..80).contains(&y);
+            if first {
+                Rgb([12, 16, 20])
+            } else if second {
+                Rgb([24, 18, 14])
+            } else if sfx {
+                Rgb([180, 20, 20])
+            } else {
+                Rgb([238, 232, 224])
+            }
+        });
+        let mask_box = |x0: u32, y0: u32, w: u32, h: u32| KoharuLayoutMask {
+            x: x0,
+            y: y0,
+            width: w,
+            height: h,
+            pixels: vec![255; (w * h) as usize],
+        };
+        let layout = KoharuLayoutDetections {
+            image_width: 140,
+            image_height: 90,
+            detections: vec![
+                KoharuLayoutDetection {
+                    label_id: 0,
+                    label: "text".into(),
+                    score: 0.96,
+                    bbox: [16., 16., 60., 48.],
+                    area: 40 * 28,
+                    mask: mask_box(18, 18, 40, 28).into(),
+                },
+                KoharuLayoutDetection {
+                    label_id: 0,
+                    label: "text".into(),
+                    score: 0.94,
+                    bbox: [48., 20., 94., 54.],
+                    area: 42 * 30,
+                    mask: mask_box(50, 22, 42, 30).into(),
+                },
+                KoharuLayoutDetection {
+                    label_id: 1,
+                    label: "onomatopoeia".into(),
+                    score: 0.92,
+                    bbox: [98., 53., 132., 82.],
+                    area: 30 * 25,
+                    mask: mask_box(100, 55, 30, 25).into(),
+                },
+            ],
+        };
+        let replayed =
+            replay_detection_page(&source, layout, &[], 0.4, &DetectionFusionConfig::default());
+        let dynamic = DynamicImage::ImageRgb8(source.clone());
+        let direct = super::replay_ocr_crops(&dynamic, &replayed)?;
+        assert_eq!(direct.len(), 2, "onomatopoeia must not be exported");
+
+        let mut session = Session::memory().await?;
+        let mut init = session.snapshot().edit();
+        let page = init.add_page(PageDraft::new("page", 140., 90.), At::End)?;
+        let snapshot = session.commit(init.finish()?).await?.snapshot;
+        let patch = replayed.region_patch(snapshot, page)?;
+        let snapshot = session.commit(patch).await?.snapshot;
+        let input = StageInput::new(snapshot, page);
+        let mut edit = input.scene.edit_as(generation(super::PRODUCER, "test")?);
+        let prepared = prepare_targets(&input, &mut edit, &dynamic).await?;
+        assert_eq!(prepared.len(), direct.len());
+        for (crop, (_, prepared_img)) in direct.iter().zip(&prepared) {
+            let expected = prepared_img.as_rgb8().unwrap();
+            assert_eq!(crop.image.dimensions(), expected.dimensions());
+            assert_eq!(crop.image.as_raw(), expected.as_raw());
+        }
+        Ok(())
     }
 }
