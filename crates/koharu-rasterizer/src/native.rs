@@ -116,17 +116,45 @@ pub struct Raster {
 }
 
 impl Raster {
-    /// Encodes the image as PNG. The generic encoder is instantiated in this
-    /// optimized crate rather than in callers built without optimization.
+    /// Encodes the image as PNG in the fewest channels that hold it losslessly
+    /// (`L8`, `La8`, `Rgb8`, or `Rgba8`). The generic encoder is instantiated
+    /// in this optimized crate rather than in callers built without optimization.
     pub fn encode_png(&self) -> Result<Vec<u8>> {
+        let raw = self.image.as_raw();
+        let pixels = raw.as_chunks::<4>().0;
+        let (mut opaque, mut gray) = (true, true);
+        for &[r, g, b, a] in pixels {
+            opaque &= a == u8::MAX;
+            gray &= r == g && g == b;
+            if !opaque && !gray {
+                break;
+            }
+        }
+        let (encoded, color): (std::borrow::Cow<'_, [u8]>, ExtendedColorType) = match (opaque, gray)
+        {
+            (true, true) => (
+                pixels.iter().map(|&[r, _, _, _]| r).collect(),
+                ExtendedColorType::L8,
+            ),
+            (true, false) => {
+                let mut packed = Vec::with_capacity(pixels.len() * 3);
+                for &[r, g, b, _] in pixels {
+                    packed.extend_from_slice(&[r, g, b]);
+                }
+                (std::borrow::Cow::Owned(packed), ExtendedColorType::Rgb8)
+            }
+            (false, true) => {
+                let mut packed = Vec::with_capacity(pixels.len() * 2);
+                for &[r, _, _, a] in pixels {
+                    packed.extend_from_slice(&[r, a]);
+                }
+                (std::borrow::Cow::Owned(packed), ExtendedColorType::La8)
+            }
+            (false, false) => (std::borrow::Cow::Borrowed(raw), ExtendedColorType::Rgba8),
+        };
         let mut png = Vec::new();
         PngEncoder::new_with_quality(&mut png, CompressionType::Fast, PngFilterType::Sub)
-            .write_image(
-                self.image.as_raw(),
-                self.image.width(),
-                self.image.height(),
-                ExtendedColorType::Rgba8,
-            )
+            .write_image(&encoded, self.image.width(), self.image.height(), color)
             .map_err(Error::Png)?;
         Ok(png)
     }
@@ -700,5 +728,36 @@ pub(super) mod tests {
         let targets = &worker.state.as_ref().unwrap().targets;
         assert_eq!(targets.len(), 1);
         assert_eq!((targets[0].width, targets[0].height), (2, 2));
+    }
+
+    #[test]
+    fn encode_png_picks_the_fewest_lossless_channels() {
+        use image::{ColorType, ImageDecoder as _, ImageReader, Rgba};
+        use std::io::Cursor;
+
+        let cases = [
+            (Rgba([42, 42, 42, 255]), ColorType::L8),
+            (Rgba([42, 128, 200, 255]), ColorType::Rgb8),
+            (Rgba([42, 42, 42, 120]), ColorType::La8),
+            (Rgba([42, 128, 200, 120]), ColorType::Rgba8),
+        ];
+        for (pixel, expected_color) in cases {
+            let raster = Raster {
+                image: RgbaImage::from_pixel(3, 2, pixel),
+                left: 0,
+                top: 0,
+            };
+            let png = raster.encode_png().unwrap();
+            let decoder = ImageReader::new(Cursor::new(&png))
+                .with_guessed_format()
+                .unwrap()
+                .into_decoder()
+                .unwrap();
+            assert_eq!(decoder.color_type(), expected_color);
+            let decoded = image::DynamicImage::from_decoder(decoder)
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(decoded, raster.image);
+        }
     }
 }

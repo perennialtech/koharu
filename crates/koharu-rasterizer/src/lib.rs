@@ -19,11 +19,11 @@ pub use frame::{Frame, Layer, RasterImage, RasterTile};
 #[cfg(feature = "native")]
 pub use native::{DownsampleFilter, Raster, RasterOptions, Rasterizer};
 pub use prepared::{
-    Bounds, FillRule, LayerId, LayerKind, PREPARED_FRAME_MANIFEST_VERSION,
-    PREPARED_RASTER_TILE_DIMENSION, PREPARED_RESOURCE_FORMAT_VERSION, PathElement, Point,
-    PreparedContent, PreparedElementFrame, PreparedFrame, PreparedFrameBundle,
-    PreparedFrameManifest, PreparedGlyph, PreparedGlyphRun, PreparedLayer, PreparedPath,
-    PreparedRaster, PreparedRasterTile, PreparedResource, PreparedResourceKind,
-    PreparedResourcePacket, PreparedResourceRef, PreparedResourceStore, PreparedScene,
-    PreparedSceneCommand, Presentation, ResourceId, Revision, validate_surface,
+    Bounds, FillRule, LayerId, LayerKind, MAX_SURFACE_DIMENSION, MAX_SURFACE_PIXELS,
+    PREPARED_FRAME_MANIFEST_VERSION, PREPARED_RASTER_TILE_DIMENSION,
+    PREPARED_RESOURCE_FORMAT_VERSION, PathElement, Point, PreparedContent, PreparedElementFrame,
+    PreparedFrame, PreparedFrameBundle, PreparedFrameManifest, PreparedGlyph, PreparedGlyphRun,
+    PreparedLayer, PreparedPath, PreparedRaster, PreparedRasterTile, PreparedResource,
+    PreparedResourceKind, PreparedResourcePacket, PreparedResourceRef, PreparedResourceStore,
+    PreparedScene, PreparedSceneCommand, Presentation, ResourceId, Revision, validate_surface,
 };

@@ -2668,6 +2668,7 @@ dependencies = [
  "koharu-scene",
  "koharu-translator",
  "libc",
+ "moxcms",
  "serde",
  "serde_json",
  "tokio",

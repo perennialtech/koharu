@@ -16,8 +16,8 @@ pub const PREPARED_RESOURCE_FORMAT_VERSION: u16 = 3;
 /// Logical raster tile edge used by portable frames. The one-pixel sampling
 /// gutter is stored outside this logical extent where adjacent pixels exist.
 pub const PREPARED_RASTER_TILE_DIMENSION: u32 = 1_024;
-const MAX_SURFACE_DIMENSION: u32 = 32_768;
-const MAX_SURFACE_PIXELS: u64 = 268_435_456;
+pub const MAX_SURFACE_DIMENSION: u32 = 32_768;
+pub const MAX_SURFACE_PIXELS: u64 = 268_435_456;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]

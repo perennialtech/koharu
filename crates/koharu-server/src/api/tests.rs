@@ -376,3 +376,106 @@ async fn rejects_removed_upload_fields_before_queueing() {
     }
     assert!(queue.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn converts_non_srgb_icc_uploads_to_srgb_and_keeps_srgb_bytes() {
+    let encode_with_icc = |icc: Vec<u8>| {
+        let mut bytes = Vec::new();
+        let mut encoder = PngEncoder::new(&mut bytes);
+        encoder.set_icc_profile(icc).unwrap();
+        let rgb = [10_u8, 200, 20, 10, 200, 20, 10, 200, 20, 10, 200, 20];
+        encoder
+            .write_image(&rgb, 2, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+        bytes
+    };
+
+    let (jobs, mut queue) = Jobs::new();
+    let app = router(jobs, engines());
+
+    // sRGB profile leaves the uploaded bytes intact.
+    let srgb_png = encode_with_icc(ColorProfile::new_srgb().encode().unwrap());
+    let response = upload(&app, &srgb_png).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let kept = queue.recv().await.unwrap().start().unwrap();
+    assert_eq!(kept.source.as_ref(), srgb_png.as_slice());
+
+    // Adobe RGB green shifts substantially when converted to sRGB.
+    let adobe_png = encode_with_icc(ColorProfile::new_adobe_rgb().encode().unwrap());
+    let response = upload(&app, &adobe_png).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let converted = queue.recv().await.unwrap().start().unwrap();
+    assert_eq!(converted.media_type, "image/png");
+    assert_ne!(converted.source.as_ref(), adobe_png.as_slice());
+    let decoded = image::load_from_memory(&converted.source)
+        .unwrap()
+        .into_rgb8();
+    assert_ne!(decoded.get_pixel(0, 0).0, [10, 200, 20]);
+
+    // Grayscale ICC profile (linear gray gamma 1.0) shifts mid-gray into sRGB.
+    let gray_profile = ColorProfile::new_gray_with_gamma(1.0);
+    let mut gray_png = Vec::new();
+    let mut encoder = PngEncoder::new(&mut gray_png);
+    encoder
+        .set_icc_profile(gray_profile.encode().unwrap())
+        .unwrap();
+    encoder
+        .write_image(&[128_u8; 4], 2, 2, ExtendedColorType::L8)
+        .unwrap();
+    let response = upload(&app, &gray_png).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let gray_converted = queue.recv().await.unwrap().start().unwrap();
+    assert_eq!(gray_converted.media_type, "image/png");
+    let gray_decoded = image::load_from_memory(&gray_converted.source)
+        .unwrap()
+        .into_luma8();
+    assert!(
+        gray_decoded.get_pixel(0, 0).0[0] > 170,
+        "expected linear 0.5 gray to map near ~188 in sRGB, got {}",
+        gray_decoded.get_pixel(0, 0).0[0]
+    );
+}
+
+#[tokio::test]
+async fn rejects_oversized_image_headers_before_allocating_pixels() {
+    // Patch the IHDR width/height/CRC of a valid 2x2 PNG to advertise huge dimensions
+    // without allocating any pixel buffer.
+    fn forged_png(width: u32, height: u32, color_type: ExtendedColorType) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let channels = match color_type {
+            ExtendedColorType::L8 => 1,
+            ExtendedColorType::Rgba8 => 4,
+            _ => unreachable!(),
+        };
+        PngEncoder::new(&mut bytes)
+            .write_image(&vec![0_u8; 4 * channels], 2, 2, color_type)
+            .unwrap();
+        // IHDR starts at byte 8: 4-byte length (13), "IHDR" (12..16), width (16..20), height (20..24),
+        // data (16..29), CRC32 over 12..29 at 29..33.
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in &bytes[12..29] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        bytes
+    }
+
+    let (jobs, mut queue) = Jobs::new();
+    let app = router(jobs, engines());
+    for bytes in [
+        // 20,000 x 20,000 L8 (~381 MiB) fits under 1 GiB max_alloc but exceeds MAX_SURFACE_PIXELS.
+        forged_png(20_000, 20_000, ExtendedColorType::L8),
+        // 65,535 x 65,535 RGBA8 (~16 GiB) decompression-bomb header.
+        forged_png(65_535, 65_535, ExtendedColorType::Rgba8),
+    ] {
+        let response = upload(&app, &bytes).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(queue.try_recv().is_err());
+}
