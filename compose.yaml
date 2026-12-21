@@ -30,6 +30,26 @@ services:
       - OPENROUTER_API_KEY
       - OPENAI_COMPATIBLE_API_KEY
 
+  # Start the optional Gradio web UI with: docker compose --profile ui up -d
+  ui:
+    profiles: [ui]
+    build:
+      context: ./ui
+      dockerfile: Containerfile
+    depends_on:
+      - koharu
+    ports:
+      - 127.0.0.1:7860:7860
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev
+    environment:
+      - KOHARU_URL=http://koharu:8080
+
   # Uncomment to run DeepLX on the Compose network without publishing a port.
   # Set KOHARU_DEEPLX_BASE_URL=http://deeplx:1188 in the host environment.
   # deeplx:
