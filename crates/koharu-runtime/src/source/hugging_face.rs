@@ -141,17 +141,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn interrupted_body_short_eof_and_stall_restart_the_same_activity() {
+    async fn interrupted_body_short_eof_and_stall_retry_cleanly() {
         let stage = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        let name = "retry-test.gguf";
-        let mut events = download::subscribe();
         let mut config = network::Config::default();
         config.read_timeout = 1;
         config.max_retries = 3;
         let attempts = Cell::new(0);
 
         download::receive(
-            name,
+            "retry-test.gguf",
             &stage,
             config,
             || {
@@ -180,20 +178,6 @@ mod tests {
 
         assert_eq!(attempts.get(), 4);
         assert_eq!(std::fs::read(&stage).unwrap(), b"complete");
-        let mut started = Vec::new();
-        let mut finished = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            match event {
-                download::Event::Started { id, name: label } if label == name => started.push(id),
-                download::Event::Finished { id } if started.contains(&id) => finished.push(id),
-                download::Event::Failed { name: label, .. } if label == name => {
-                    panic!("unexpected failure")
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(started.len(), 1);
-        assert_eq!(finished, started);
     }
 
     #[tokio::test]

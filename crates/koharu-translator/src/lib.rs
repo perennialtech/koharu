@@ -119,28 +119,41 @@ impl Translator {
         }
         let provider: &'static str = engine.into();
         let expected = request.segments.len();
-        let translated =
-            remote::translate(&self.client, &self.providers, engine, generation, request).await?;
-        if translated.len() != expected {
-            return Err(Error::SegmentCount {
-                provider,
-                expected,
-                actual: translated.len(),
+        let mut retried = false;
+        loop {
+            let translated =
+                remote::translate(&self.client, &self.providers, engine, generation, request)
+                    .await?;
+            if translated.len() != expected {
+                return Err(Error::SegmentCount {
+                    provider,
+                    expected,
+                    actual: translated.len(),
+                });
+            }
+            if let Some(index) = request
+                .segments
+                .iter()
+                .zip(&translated)
+                .position(|(source, text)| !source.trim().is_empty() && text.trim().is_empty())
+            {
+                if !retried && engine.is_llm() {
+                    retried = true;
+                    tracing::warn!(
+                        %engine,
+                        index,
+                        "translation left a segment blank; retrying page once"
+                    );
+                    continue;
+                }
+                return Err(Error::BlankTranslation { provider, index });
+            }
+            return Ok(TranslationResult {
+                engine,
+                translations: translated,
+                used_image,
             });
         }
-        if let Some(index) = request
-            .segments
-            .iter()
-            .zip(&translated)
-            .position(|(source, text)| !source.trim().is_empty() && text.trim().is_empty())
-        {
-            return Err(Error::BlankTranslation { provider, index });
-        }
-        Ok(TranslationResult {
-            engine,
-            translations: translated,
-            used_image,
-        })
     }
 }
 
@@ -307,18 +320,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_blank_translations_only_for_nonblank_source_segments() {
-        let choice =
+    async fn retries_blank_translation_once_before_failing_over() {
+        let blank =
             serde_json::json!({"message":{"content":r#"{"translations":{"0":"","1":" \t"}}"#}});
-        let error = failover_error(&["", "one"], chat_response(choice.clone())).await;
+        let filled =
+            serde_json::json!({"message":{"content":r#"{"translations":{"0":"","1":"ok"}}"#}});
+
+        // A retry that fills the blank stays on the same engine.
+        let recovered = translate_responses(
+            &["", "one"],
+            &[
+                ("/chat/completions", chat_response(blank.clone())),
+                ("/chat/completions", chat_response(filled)),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.engine, Provider::OpenAiCompatible);
+        assert_eq!(recovered.translations, ["", "ok"]);
+
+        // Two blank answers in a row fail over to the next engine.
+        let error = translate_responses(
+            &["", "one"],
+            &[
+                ("/chat/completions", chat_response(blank.clone())),
+                ("/chat/completions", chat_response(blank.clone())),
+                (
+                    "/translate",
+                    http_response("400 Bad Request", "fallback failed"),
+                ),
+            ],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("blank translation for source segment at index 1"),
             "{error}"
         );
+        assert!(error.contains("fallback failed"), "{error}");
+
         let result = translate_responses(
             &["", "one"],
             &[
-                ("/chat/completions", chat_response(choice)),
+                ("/chat/completions", chat_response(blank.clone())),
+                ("/chat/completions", chat_response(blank)),
                 (
                     "/translate",
                     http_response("200 OK", r#"{"data":[""," ... "]}"#),
@@ -329,6 +375,25 @@ mod tests {
         .unwrap();
         assert_eq!(result.engine, Provider::DeepLx);
         assert_eq!(result.translations, ["", " ... "]);
+
+        // Deterministic MT engines fail immediately on blank output without retrying.
+        let mt_blank = translate_responses(
+            &["", "one"],
+            &[
+                (
+                    "/chat/completions",
+                    http_response("500 Internal Server Error", "down"),
+                ),
+                ("/translate", http_response("200 OK", r#"{"data":["",""]}"#)),
+            ],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            mt_blank.contains("blank translation for source segment at index 1"),
+            "{mt_blank}"
+        );
     }
 
     #[tokio::test]
