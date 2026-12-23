@@ -16,7 +16,7 @@ use super::{
     processor::{HostImageInput, Tokenizer, dual_causal_mask_planes, gather_blocks, mix_indices},
 };
 
-crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "7508a2aab1d4ec54aebc3dd21aa432da9ab9c663" {
+crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "f3c1565edc9231d91e5e3c2395b1476f29db3e2c" {
     VISION = "onnx/hayai-ocr-vision-bf16.onnx",
     DECODER = "onnx/hayai-ocr-decoder-bf16.onnx",
     TABLES = "onnx/hayai-ocr-tables.safetensors",

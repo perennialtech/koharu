@@ -8,7 +8,7 @@
 //! Upstream base architecture and tokenizer:
 //! https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/tree/b00317ed69fccee5f787187d913fcf8a96f37f65
 //! Published Chinese manga fine-tune (drop-in weights, config, and tokenizer):
-//! https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-zh/tree/7508a2aab1d4ec54aebc3dd21aa432da9ab9c663
+//! https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-zh/tree/f3c1565edc9231d91e5e3c2395b1476f29db3e2c
 
 mod config;
 mod model;
@@ -23,7 +23,7 @@ use rayon::prelude::*;
 
 use self::{config::HayaiConfig, model::Model, processor::Tokenizer};
 
-crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "7508a2aab1d4ec54aebc3dd21aa432da9ab9c663" {
+crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "f3c1565edc9231d91e5e3c2395b1476f29db3e2c" {
     CONFIG = "config.json",
     WEIGHTS = "model.safetensors",
     TOKENIZER = "tokenizer.json",
