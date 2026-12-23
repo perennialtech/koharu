@@ -349,6 +349,10 @@ impl Model {
                     finished[row] = true;
                 } else {
                     tokens[row].push(next_token);
+                    if let Some(keep_len) = super::detect_repetition_loop(&tokens[row]) {
+                        tokens[row].truncate(keep_len);
+                        finished[row] = true;
+                    }
                 }
             }
         }
