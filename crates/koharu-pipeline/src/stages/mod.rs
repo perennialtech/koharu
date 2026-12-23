@@ -15,6 +15,7 @@ pub use detection::{
     KoharuLayoutRFDetrSeg2XLConfig, LayoutItem, ReplayedDetectionPage, fuse_detections,
     replay_detection_page,
 };
+pub use ocr::{ReplayedOcrCrop, replay_ocr_crops};
 
 use crate::{Bounds, ImageCache, InpaintingMask, PipelineConfig, RequestTranslation, Stage};
 
