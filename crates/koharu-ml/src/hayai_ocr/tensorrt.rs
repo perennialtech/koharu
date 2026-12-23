@@ -16,7 +16,7 @@ use super::{
     processor::{HostImageInput, Tokenizer, dual_causal_mask_planes, gather_blocks, mix_indices},
 };
 
-crate::model_repository!("8q0sb/koharu-onnx" @ "29d4c41b59b0194385b65985586f4cd4095ba086" {
+crate::model_repository!("8q0sb/koharu-onnx" @ "e5d1f7f2cc703eddf5649dab5369a5657015da98" {
     VISION = "hayai-ocr/hayai-ocr-vision-bf16.onnx",
     DECODER = "hayai-ocr/hayai-ocr-decoder-bf16.onnx",
     TABLES = "hayai-ocr/hayai-ocr-tables.safetensors",
@@ -484,6 +484,10 @@ impl Network {
                         finished[row] = true;
                     } else {
                         tokens[row].push(tok);
+                        if let Some(keep_len) = super::detect_repetition_loop(&tokens[row]) {
+                            tokens[row].truncate(keep_len);
+                            finished[row] = true;
+                        }
                     }
                 }
             }
