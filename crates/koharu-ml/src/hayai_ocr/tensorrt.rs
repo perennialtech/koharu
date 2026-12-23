@@ -16,10 +16,10 @@ use super::{
     processor::{HostImageInput, Tokenizer, dual_causal_mask_planes, gather_blocks, mix_indices},
 };
 
-crate::model_repository!("8q0sb/koharu-onnx" @ "e5d1f7f2cc703eddf5649dab5369a5657015da98" {
-    VISION = "hayai-ocr/hayai-ocr-vision-bf16.onnx",
-    DECODER = "hayai-ocr/hayai-ocr-decoder-bf16.onnx",
-    TABLES = "hayai-ocr/hayai-ocr-tables.safetensors",
+crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "7508a2aab1d4ec54aebc3dd21aa432da9ab9c663" {
+    VISION = "onnx/hayai-ocr-vision-bf16.onnx",
+    DECODER = "onnx/hayai-ocr-decoder-bf16.onnx",
+    TABLES = "onnx/hayai-ocr-tables.safetensors",
 });
 
 pub(super) const MAX_BATCH: usize = 12;

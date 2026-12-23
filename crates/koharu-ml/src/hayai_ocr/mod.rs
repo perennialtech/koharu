@@ -7,9 +7,8 @@
 //!
 //! Upstream base architecture and tokenizer:
 //! https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/tree/b00317ed69fccee5f787187d913fcf8a96f37f65
-//! Fine-tuned weights (`a085_v085` WiSE-FT merge for Chinese manga OCR with
-//! JA/KO/EN non-regression):
-//! https://huggingface.co/8q0sb/koharu-lab/tree/47f1049aa5692a88e4a5522b9e1b3b720530d876/hayai-ocr-v27-zh-ft-v1/wise_ft/a085_v085
+//! Published Chinese manga fine-tune (drop-in weights, config, and tokenizer):
+//! https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-zh/tree/7508a2aab1d4ec54aebc3dd21aa432da9ab9c663
 
 mod config;
 mod model;
@@ -24,13 +23,10 @@ use rayon::prelude::*;
 
 use self::{config::HayaiConfig, model::Model, processor::Tokenizer};
 
-crate::model_repository!("JustANormalTinkerer/hayai-ocr-v2.7-supernova" @ "b00317ed69fccee5f787187d913fcf8a96f37f65" {
+crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "7508a2aab1d4ec54aebc3dd21aa432da9ab9c663" {
     CONFIG = "config.json",
+    WEIGHTS = "model.safetensors",
     TOKENIZER = "tokenizer.json",
-});
-
-crate::model_repository!("8q0sb/koharu-lab" @ "47f1049aa5692a88e4a5522b9e1b3b720530d876" {
-    WEIGHTS = "hayai-ocr-v27-zh-ft-v1/wise_ft/a085_v085/model.safetensors",
 });
 
 // Each crop is padded to the largest patch grid in the batch. Cap the
