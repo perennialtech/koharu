@@ -13,11 +13,8 @@ use imageproc::{distance_transform::Norm, morphology::dilate};
 use koharu_tensorrt::{Binding, DeviceBuffer, Session, ShapeRange, Stream};
 use rayon::prelude::*;
 
-// Single dynamic-shape export of LaMa-Halo-18 v12_tpu_v11bb_s4khalo (thr_pre=0.60,
-// thr_comp=0.65); koharu-lab/projects/manga-inpaint/scripts/export_lama_halo_trt.py --dynamic
-// produces it.
-crate::model_repository!("8q0sb/koharu-onnx" @ "69b11a4a9f90a8fdb0a0a0024e77ac7b6155caf6" {
-    ENGINE = "lama-halo/lama-halo-dynamic.onnx",
+crate::model_repository!("perennialtech/lama-halo" @ "1f49b078a2619229ce7f1d398c24689e58e778be" {
+    ENGINE = "onnx/lama-halo-dynamic.onnx",
 });
 
 const HALO_RING_RADIUS: u8 = 6;
