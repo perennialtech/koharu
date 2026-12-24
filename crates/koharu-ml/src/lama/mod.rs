@@ -13,8 +13,8 @@ use crate::backend::torch_device;
 pub use self::config::{HDStrategy, InpaintRequest};
 use self::{config::FFCResNetGeneratorConfig, model::Model};
 
-crate::model_repository!("8q0sb/koharu-lab" @ "4d2d827c179118892f12b90e221f7e6e4d0f3619" {
-    WEIGHTS = "manga-inpaint/runs/v12_tpu_v11bb_s4khalo/best_val_ema.safetensors"
+crate::model_repository!("perennialtech/lama-halo" @ "1f49b078a2619229ce7f1d398c24689e58e778be" {
+    WEIGHTS = "model.safetensors"
 });
 
 #[derive(Debug)]
