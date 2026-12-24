@@ -1,8 +1,7 @@
 //! Hayai OCR image and text processing.
 //!
 //! Image preprocessing is Hayai's own `HayaiImageProcessor` with its released
-//! settings and the patch budget `HayaiModel.ocr` asks for by default,
-//! `max_patches="auto"`, which picks one per crop:
+//! settings, paired with the multi-tier v2 patch budget (`128..1024`):
 //! https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/blob/b00317ed69fccee5f787187d913fcf8a96f37f65/processing_hayai.py
 //! https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/blob/b00317ed69fccee5f787187d913fcf8a96f37f65/preprocessor_config.json
 
@@ -115,13 +114,15 @@ pub(super) fn preprocess(image: &DynamicImage, device: Device) -> Result<ImageIn
     })
 }
 
-/// Upstream `_select_best_max_patches`: the patch budget, of 128, 192, 256,
-/// 384, and 512, that suits a crop's size and shape, with upstream's
-/// thresholds. The smallest budget wins when a larger one gives the same
-/// patches, as `MAX_SCALE` caps the crop; a short crop takes 128 or 192 while
-/// it's still upscaled enough; a crop that isn't square takes 512 when the 384
-/// budget would leave it small, by its shape; and any other crop the 256
-/// budget would leave small takes 384.
+/// Multi-tier patch budget (`128, 192, 256, 384, 512, 768, 1024`) matching
+/// `select_best_max_patches_v2` used to train our fine-tune
+/// (`perennialtech/hayai-ocr-v2.7-supernova-zh@19eb33e5`).
+///
+/// Deliberate divergence from upstream `_select_best_max_patches`: upstream
+/// nests its `512` rule inside `!square` and caps at `512`, leaving square-ish
+/// multi-column bubbles and dense paragraphs starved at `<=384` patches (`<=96`
+/// merged visual tokens). Small/medium/SFX crops stay on the identical fast
+/// `128..384` tiers while dense or wide-margin crops escalate to `512/768/1024`.
 fn budget(height: i64, width: i64) -> i64 {
     let patch_size = siglip2::PATCH_SIZE;
     let (crop_height, crop_width) = (height.max(1) as f64, width.max(1) as f64);
@@ -136,7 +137,9 @@ fn budget(height: i64, width: i64) -> i64 {
     let (n192, s192) = tier(192);
     let (n256, s256) = tier(256);
     let (n384, s384) = tier(384);
-    let (n512, _) = tier(512);
+    let (n512, s512) = tier(512);
+    let (n768, s768) = tier(768);
+    let (n1024, _) = tier(1024);
     if n128 == n512 {
         return 128;
     }
@@ -150,9 +153,16 @@ fn budget(height: i64, width: i64) -> i64 {
     {
         return 128;
     }
-    // Upstream nests its 512 rule in the non-square case, so the branch it
-    // writes for square crops (`s384 < 0.75`) never runs.
-    if !square && (s384 < 1.05 || (aspect >= 5.5 && s384 < 1.55) || (aspect >= 7.5 && s384 < 2.00))
+    // Escalate genuinely dense/large or wide-margin crops across both square
+    // and non-square shapes.
+    if n1024 > n768 && s768 < 0.88 {
+        return 1024;
+    }
+    if n768 > n512 && s512 < 0.90 {
+        return 768;
+    }
+    if n512 > n384
+        && (s384 < 1.05 || (aspect >= 5.5 && s384 < 1.55) || (aspect >= 7.5 && s384 < 2.00))
     {
         return 512;
     }
@@ -443,8 +453,7 @@ mod tests {
         Ok(())
     }
 
-    // Expected sizes are upstream `_naflex_target_size`'s, and budgets
-    // `_select_best_max_patches`'s, on the same inputs.
+    // Expected sizes are upstream `_naflex_target_size`'s on the same inputs.
 
     #[test]
     fn resize_budget_matches_upstream_binary_search() {
@@ -466,26 +475,30 @@ mod tests {
     }
 
     #[test]
-    fn each_crop_takes_the_budget_upstream_picks_for_it() {
+    fn each_crop_takes_the_v2_multi_tier_budget() {
         // (height, width, budget, resized height, resized width)
+        // Verified against `koharu_zh_ocr_dataset.train_hayai.select_best_max_patches_v2`.
         let crops = [
             // Capped at four times either way, so the smallest budget.
             (32, 32, 128, 128, 128),
-            // Short vertical dialogue, still well upscaled at 128.
+            // Short vertical/horizontal dialogue stays on upstream's fast 128..384 tiers.
             (150, 50, 128, 288, 96),
             (200, 60, 192, 384, 128),
             (64, 180, 192, 128, 368),
             (60, 200, 256, 144, 448),
             (300, 80, 256, 480, 128),
-            // A dense square block and a long strip.
-            (1024, 1024, 384, 304, 304),
             (400, 100, 384, 608, 160),
-            // Square crops never take 512, however small 384 leaves them.
-            (2000, 2000, 384, 304, 304),
-            // A wide line, a tall column, and a block 384 leaves small.
+            // Wide-margin square crop unlocks 512 instead of stalling at 384.
+            (408, 376, 512, 368, 352),
+            // Long thin strips keep 512.
             (120, 900, 512, 128, 960),
             (900, 120, 512, 960, 128),
-            (700, 300, 512, 544, 240),
+            // Large multi-column blocks escalate to 768.
+            (700, 300, 768, 672, 288),
+            // Dense paragraphs and large square blocks escalate to 1024.
+            (402, 684, 1024, 384, 656),
+            (1024, 1024, 1024, 512, 512),
+            (2000, 2000, 1024, 512, 512),
         ];
         for (height, width, budget_expected, resized_height, resized_width) in crops {
             let picked = budget(height, width);

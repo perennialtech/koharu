@@ -23,9 +23,9 @@ crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "19eb33e5
 });
 
 pub(super) const MAX_BATCH: usize = 12;
-const MAX_NEW_TOKENS: usize = 128;
-const MAX_PATCHES: i64 = 512;
-const MAX_MERGED: i64 = 256;
+const MAX_NEW_TOKENS: usize = 256;
+const MAX_PATCHES: i64 = 1024;
+const MAX_MERGED: i64 = 512;
 const MAX_PREFILL_Q: i64 = MAX_MERGED + 1;
 const MAX_PAST: i64 = 1 + MAX_PREFILL_Q + MAX_NEW_TOKENS as i64;
 const MAX_TOTAL: i64 = MAX_PAST + MAX_PREFILL_Q;
