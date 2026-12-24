@@ -20,9 +20,10 @@ use super::{
     processor::{ImageInput, Tokenizer},
 };
 
-/// Upstream `generate`'s default; it decodes greedily and ignores its
-/// `num_beams` and `repetition_penalty` arguments.
-const MAX_NEW_TOKENS: i64 = 128;
+/// Maximum generated tokens per crop (extended from upstream's 128 to cover
+/// dense multi-line paragraphs unlocked by the v2 128..1024 patch tiers;
+/// `detect_repetition_loop` still halts runaway tails early).
+const MAX_NEW_TOKENS: i64 = 256;
 const RMS_NORM_EPS: f64 = 1e-6;
 
 #[derive(Debug)]
