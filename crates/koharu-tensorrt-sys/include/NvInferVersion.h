@@ -24,9 +24,9 @@
 #define NV_INFER_VERSION_H
 
 #define TRT_MAJOR_RTX 1
-#define TRT_MINOR_RTX 7
-#define TRT_PATCH_RTX 1
-#define TRT_BUILD_RTX 116
+#define TRT_MINOR_RTX 8
+#define TRT_PATCH_RTX 2
+#define TRT_BUILD_RTX 18
 #define NV_TENSORRT_MAJOR TRT_MAJOR_RTX //!< TensorRT major version.
 #define NV_TENSORRT_MINOR TRT_MINOR_RTX //!< TensorRT minor version.
 #define NV_TENSORRT_PATCH TRT_PATCH_RTX //!< TensorRT patch version.

@@ -151,6 +151,7 @@ ktrt_blob *ktrt_build_onnx(
         fail("failed to create a TensorRT-RTX builder configuration");
         return nullptr;
     }
+    config->setProfilingVerbosity(nvinfer1::ProfilingVerbosity::kNONE);
     if (range_count > 0) {
         // Owned by the builder.
         nvinfer1::IOptimizationProfile *profile = builder->createOptimizationProfile();
@@ -302,6 +303,10 @@ void ktrt_context_free(ktrt_context *context) {
 
 void ktrt_context_set_device_memory(ktrt_context *context, void *memory, int64_t size) {
     context->context->setDeviceMemoryV2(memory, size);
+}
+
+int32_t ktrt_context_runtime_cache_has_changes(ktrt_context const *context) {
+    return context->cache->hasUnserializedChanges() ? 1 : 0;
 }
 
 ktrt_blob *ktrt_context_runtime_cache(ktrt_context const *context) {

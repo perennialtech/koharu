@@ -48,14 +48,23 @@ pub const cudaMemcpyHostToDevice: c_int = 1;
 pub const cudaMemcpyDeviceToHost: c_int = 2;
 pub const cudaDevAttrComputeCapabilityMajor: c_int = 75;
 pub const cudaDevAttrComputeCapabilityMinor: c_int = 76;
+pub const cudaMemPoolAttrReleaseThreshold: c_int = 4;
 
 /// CUDA runtime functions, resolved from the process's CUDA runtime.
 pub struct Cudart {
     pub set_device: unsafe extern "C" fn(c_int) -> cudaError_t,
+    pub device_synchronize: unsafe extern "C" fn() -> cudaError_t,
     pub malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> cudaError_t,
     pub free: unsafe extern "C" fn(*mut c_void) -> cudaError_t,
+    pub malloc_async: unsafe extern "C" fn(*mut *mut c_void, usize, cudaStream_t) -> cudaError_t,
+    pub free_async: unsafe extern "C" fn(*mut c_void, cudaStream_t) -> cudaError_t,
     pub memcpy_async:
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, cudaStream_t) -> cudaError_t,
+    pub memset_async: unsafe extern "C" fn(*mut c_void, c_int, usize, cudaStream_t) -> cudaError_t,
+    pub device_get_default_mem_pool: unsafe extern "C" fn(*mut *mut c_void, c_int) -> cudaError_t,
+    pub mem_pool_set_attribute:
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> cudaError_t,
+    pub mem_pool_trim_to: unsafe extern "C" fn(*mut c_void, usize) -> cudaError_t,
     pub stream_create_with_flags: unsafe extern "C" fn(*mut cudaStream_t, u32) -> cudaError_t,
     pub stream_destroy: unsafe extern "C" fn(cudaStream_t) -> cudaError_t,
     pub stream_synchronize: unsafe extern "C" fn(cudaStream_t) -> cudaError_t,
@@ -73,8 +82,8 @@ mod names {
 
 #[cfg(target_os = "windows")]
 mod names {
-    pub const TENSORRT: &str = "tensorrt_rtx_1_7.dll";
-    pub const ONNX_PARSER: &str = "tensorrt_onnxparser_rtx_1_7.dll";
+    pub const TENSORRT: &str = "tensorrt_rtx_1_8.dll";
+    pub const ONNX_PARSER: &str = "tensorrt_onnxparser_rtx_1_8.dll";
     pub const CUDART: &str = "cudart64_13.dll";
 }
 
@@ -125,9 +134,16 @@ unsafe fn load_once(log: ktrt_log_fn) -> Result<Loaded, String> {
     let functions = unsafe {
         Cudart {
             set_device: symbol(&cudart, b"cudaSetDevice\0")?,
+            device_synchronize: symbol(&cudart, b"cudaDeviceSynchronize\0")?,
             malloc: symbol(&cudart, b"cudaMalloc\0")?,
             free: symbol(&cudart, b"cudaFree\0")?,
+            malloc_async: symbol(&cudart, b"cudaMallocAsync\0")?,
+            free_async: symbol(&cudart, b"cudaFreeAsync\0")?,
             memcpy_async: symbol(&cudart, b"cudaMemcpyAsync\0")?,
+            memset_async: symbol(&cudart, b"cudaMemsetAsync\0")?,
+            device_get_default_mem_pool: symbol(&cudart, b"cudaDeviceGetDefaultMemPool\0")?,
+            mem_pool_set_attribute: symbol(&cudart, b"cudaMemPoolSetAttribute\0")?,
+            mem_pool_trim_to: symbol(&cudart, b"cudaMemPoolTrimTo\0")?,
             stream_create_with_flags: symbol(&cudart, b"cudaStreamCreateWithFlags\0")?,
             stream_destroy: symbol(&cudart, b"cudaStreamDestroy\0")?,
             stream_synchronize: symbol(&cudart, b"cudaStreamSynchronize\0")?,

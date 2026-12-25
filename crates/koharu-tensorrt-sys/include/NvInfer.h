@@ -7635,7 +7635,6 @@ struct impl::EnumMaxImpl<MoEActType>
     static constexpr int32_t kVALUE = 2;
 };
 
-
 //! <pre>
 //!          ┌──────────────┐┌────────────────────────┐┌────────────────────────┐
 //!          │ hiddenStates ││selectedExpertsForTokens││scoresForSelectedExperts│
@@ -7746,8 +7745,8 @@ struct impl::EnumMaxImpl<MoEActType>
 //!    - Final output for the token: moeOutput = Σ(score_i * output_i)
 //! The output of MoE has the same shape as the input \p hiddenStates.
 //!
-//! \warning MoE requires Blackwell or Thor GPU architecture (SM 10.x or SM 11.x). SM 12.x is not currently
-//! supported. And performance is limited when seqLen > 16.
+//! \warning MoE requires Blackwell GPU architecture (SM 10.x or newer) and is not supported on Windows.
+//! Performance is limited when seqLen > 16.
 //!
 //! \warning Do not inherit from this class, as doing so will break forward-compatibility of the API and ABI.
 //!
@@ -9616,13 +9615,15 @@ public:
     //! \brief Add a MoE (Mixture of Experts) layer to the network.
     //!
     //! \param hiddenStates The hidden states tensor input to the MoE layer. Shape: [batchSize, seqLen, hiddenSize].
-    //! \param selectedExpertsForTokens The tensor containing expert indices selected for each token. Shape: [batchSize, seqLen, topK].
-    //! \param scoresForSelectedExperts The tensor containing scores computed for the selected experts. Shape: [batchSize, seqLen, topK].
+    //! \param selectedExpertsForTokens The tensor containing expert indices selected for each token.
+    //!                                 Shape: [batchSize, seqLen, topK].
+    //! \param scoresForSelectedExperts The tensor containing scores computed for the selected experts.
+    //!                                 Shape: [batchSize, seqLen, topK].
     //!
     //! \see IMoELayer
     //!
-    //! \warning MoE requires Blackwell or Thor GPU architecture (SM 10.x or SM 11.x). SM 12.x is not currently
-    //! supported. And performance is limited when seqLen > 16.
+    //! \warning MoE requires Blackwell GPU architecture (SM 10.x or newer) and is not supported on Windows.
+    //! Performance is limited when seqLen > 16.
     //!
     //! \warning The number of selected experts per token could be inferred from the input \p selectedExpertsForTokens
     //! and should be consistent with the topK in the \p scoresForSelectedExperts.
@@ -9733,7 +9734,9 @@ public:
     //!
     //! \return The new Squeeze layer, or nullptr if it could not be created.
     //!
-    ISqueezeLayer* addSqueeze(ITensor& input, ITensor& axes) noexcept
+    //! \deprecated Deprecated in TensorRT 11.4. Superseded by addSqueezeV2().
+    //!
+    TRT_DEPRECATED ISqueezeLayer* addSqueeze(ITensor& input, ITensor& axes) noexcept
     {
         return mImpl->addSqueeze(input, axes);
     }
@@ -9762,7 +9765,7 @@ public:
     //!
     //! \return The new Squeeze layer, or nullptr if it could not be created.
     //!
-    ISqueezeLayer* addSqueeze(ITensor& input, ITensor* axes) noexcept
+    ISqueezeLayer* addSqueezeV2(ITensor& input, ITensor* axes) noexcept
     {
         return mImpl->addSqueezeV2(input, axes);
     }
@@ -9924,7 +9927,7 @@ enum class BuilderFlag : int32_t
     //! for the plan.
     //!
     //! This flag is only supported by NVIDIA Volta and later GPUs.
-    //! This flag is not supported in NVIDIA Drive(R) products.
+    //! This flag is not supported for NVIDIA DriveOS(R) QNX or safety packages.
     kVERSION_COMPATIBLE = 12,
 
     //! Exclude lean runtime from the plan when version forward compatability is enabled.
@@ -10032,6 +10035,17 @@ enum class BuilderFlag : int32_t
     //! are present, the engine build will fail with an error message.
     kREQUIRE_USER_ALLOCATION = 28,
 
+    //! Build without using local GPU resources.
+    //! Supported for safety builds, TensorRT-RTX, and platforms with CPU-only builder support.
+    //! Enabled by default in TensorRT-RTX, and in Windows on Arm with DLA when GPU compute is unsupported.
+    //! Disabled by default otherwise.
+    kCPU_ONLY = 29,
+
+    //! Build each graph and optimization profile with an independent weight layout.
+    //!
+    //! By default, TensorRT may share compatible weight layouts across graphs and optimization profiles to reduce
+    //! engine size. Enabling this flag disables that sharing for both Standard and Safety engines.
+    kINDEPENDENT_WEIGHT_LAYOUTS = 30,
 
 };
 
@@ -10043,7 +10057,7 @@ enum class BuilderFlag : int32_t
 template <>
 struct impl::EnumMaxImpl<BuilderFlag>
 {
-    static constexpr int32_t kVALUE = 29;
+    static constexpr int32_t kVALUE = 31;
 };
 
 namespace v_1_0
@@ -10597,7 +10611,7 @@ public:
     //!
     //! \brief Set the build mode flags to turn on builder options for this network.
     //!
-    //! The flags are listed in the BuilderFlags enum.
+    //! The flags are listed in the BuilderFlag enum.
     //! The flags set configuration options to build the network.
     //!
     //! \param builderFlags The build option for an engine.
@@ -11143,6 +11157,9 @@ public:
     //! \param paths The paths of plugin libraries.
     //! \param nbPaths The number of paths.
     //!
+    //! \warning Deserializing an engine that contains plugin libraries loads them, which runs their static
+    //!          initializers. The runtime refuses to do so unless IRuntime::setEngineHostCodeAllowed(true) was called.
+    //!
     void setPluginsToSerialize(char const* const* paths, int32_t nbPaths) noexcept
     {
         mImpl->setPluginsToSerialize(paths, nbPaths);
@@ -11185,11 +11202,11 @@ public:
     //! parallelism or if TensorRT determines that using more auxiliary streams does not help improve the performance.
     //!
     //! \note Allowing more auxiliary streams does not always give better performance since there will be
-    //! synchronizations overhead between streams. Using CUDA graphs at runtime can help reduce the overhead caused by
+    //! synchronization overhead between streams. Using CUDA graphs at runtime can help reduce the overhead caused by
     //! cross-stream synchronizations.
     //!
-    //! \note Using more auxiliary leads to more memory usage at runtime since some activation memory blocks will not
-    //! be able to be reused.
+    //! \note Using more auxiliary streams leads to more memory usage at runtime since some activation memory blocks
+    //! will not be able to be reused.
     //!
     //! \param nbStreams The maximum number of auxiliary streams that TRT is allowed to use. Must be non-negative.
     //!
@@ -11689,6 +11706,9 @@ public:
     //! \note This function will synchronize the CUDA stream returned by \p config.getProfileStream() and every
     //!       profile-specific stream before returning.
     //!
+    //! \note Where a safety engine requires a companion library, this function cannot supply it and fails
+    //!       for EngineCapability::kSAFETY. Use IBuilder::buildSerializedSafeNetwork() for those networks.
+    //!
     //! \see INetworkDefinition, IBuilderConfig, IHostMemory, ICudaEngine
     //!
     nvinfer1::IHostMemory* buildSerializedNetwork(INetworkDefinition& network, IBuilderConfig& config) noexcept
@@ -11710,6 +11730,9 @@ public:
     //!
     //! \note This function will synchronize the CUDA stream returned by \p config.getProfileStream() and every
     //!       profile-specific stream before returning.
+    //!
+    //! \note Where a safety engine requires a companion library, this function cannot supply it and fails
+    //!       for EngineCapability::kSAFETY. Use IBuilder::buildSerializedSafeNetwork() for those networks.
     //!
     //! \see INetworkDefinition, IBuilderConfig, IStreamWriter, ICudaEngine
     //!

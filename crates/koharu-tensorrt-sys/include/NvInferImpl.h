@@ -1436,6 +1436,7 @@ public:
     TRT_NODISCARD virtual nvinfer1::IHostMemory* serialize() const noexcept = 0;
     virtual bool deserialize(void const* blob, size_t size) noexcept = 0;
     virtual bool reset() noexcept = 0;
+    TRT_NODISCARD virtual bool hasUnserializedChanges() const noexcept = 0;
 };
 
 class VDistCollectiveLayer : public VRoot

@@ -81,8 +81,9 @@ pub(crate) fn onnx_environment() -> anyhow::Result<&'static ort::environment::En
         .context("ONNX Runtime was not included in process initialization")
 }
 
-/// Releases the shared TensorRT-RTX activation scratch buffer on `device`, if
-/// TensorRT-RTX was initialized on a CUDA device.
+/// Releases the shared TensorRT-RTX activation scratch buffer and trims
+/// CUDA's stream-ordered memory pool on `device`, if TensorRT-RTX was
+/// initialized on a CUDA device.
 pub fn release_scratch(device: &Device) {
     if let Device::Cuda { index, .. } = *device
         && initialized(Feature::TensorRt)

@@ -31,11 +31,6 @@ const MAX_PREFILL_Q: i64 = MAX_MERGED + 1;
 const MIN_CAP: usize = 64;
 const MAX_CAP: usize = 768;
 
-// TensorRT-RTX 1.7.1 (version 10701; major * 10000 + minor * 100 + patch)
-// corrupts subsequent B > 1 inferences in the same dynamic-batch session when
-// the first inference uses B = 1 (fixed in TensorRT-RTX 1.8.0 / 10800).
-const B1_FIRST_BUG_FIXED_VERSION: i32 = 10800;
-
 const SIGLIP_HIDDEN: usize = siglip2::HIDDEN_SIZE as usize;
 const POS_GRID: usize = siglip2::POSITION_EMBEDDING_SIZE as usize;
 const D_MODEL: usize = 512;
@@ -60,7 +55,6 @@ pub(super) struct Network {
     bos_token_id: i64,
     eos_token_id: i64,
     pad_token_id: i64,
-    device: u32,
 }
 
 struct State {
@@ -93,10 +87,6 @@ fn select_cap(m_vision: usize) -> usize {
     } else {
         MAX_CAP
     }
-}
-
-fn needs_b1_first_warmup(library_version: i32) -> bool {
-    library_version < B1_FIRST_BUG_FIXED_VERSION
 }
 
 impl Network {
@@ -134,7 +124,7 @@ impl Network {
             );
             let (min_cap, max_cap) = (MIN_CAP as i64, MAX_CAP as i64);
             let stream = Stream::new(device)?;
-            let mut vision = crate::backend::tensorrt_session(
+            let vision = crate::backend::tensorrt_session(
                 device,
                 &vision_path,
                 "hayai-ocr-vision",
@@ -178,7 +168,7 @@ impl Network {
                     ),
                 ],
             )?;
-            let mut decoder_prefill = crate::backend::tensorrt_session(
+            let decoder_prefill = crate::backend::tensorrt_session(
                 device,
                 &decoder_path,
                 "hayai-ocr-decoder-static-prefill",
@@ -229,7 +219,7 @@ impl Network {
                     sr("write_pos", &[1, 1], &[b_opt, 65], &[b_max, MAX_PREFILL_Q]),
                 ],
             )?;
-            let mut decoder_step = crate::backend::tensorrt_session(
+            let decoder_step = crate::backend::tensorrt_session(
                 device,
                 &decoder_path,
                 "hayai-ocr-decoder-static-step",
@@ -266,16 +256,6 @@ impl Network {
                 ],
             )?;
 
-            if needs_b1_first_warmup(koharu_tensorrt::version()?) {
-                warmup_dynamic_batch_sessions(
-                    device,
-                    &stream,
-                    &mut vision,
-                    &mut decoder_prefill,
-                    &mut decoder_step,
-                )?;
-            }
-
             let inv_freq = compute_inv_freq();
             let (text_rope_cos, text_rope_sin) = compute_text_rope(&inv_freq);
             Ok(Self {
@@ -294,7 +274,6 @@ impl Network {
                 bos_token_id,
                 eos_token_id,
                 pad_token_id,
-                device,
             })
         })
         .await
@@ -364,19 +343,20 @@ impl Network {
             stream,
         } = &mut *state;
 
-        // 1. Vision + Projector + DepthFusion (input buffers drop right after).
+        // 1. Vision + Projector + DepthFusion (input buffers return to CUDA's
+        // stream-ordered pool right after `vision.run`).
         let q_prefill = m_usize + 1;
-        let prefill_hidden = DeviceBuffer::new(self.device, rows * q_prefill * D_MODEL * BF16)?;
+        let prefill_hidden = DeviceBuffer::new(rows * q_prefill * D_MODEL * BF16, stream)?;
         let depth_residuals =
-            DeviceBuffer::new(self.device, N_LAYERS * rows * q_prefill * D_MODEL * BF16)?;
+            DeviceBuffer::new(N_LAYERS * rows * q_prefill * D_MODEL * BF16, stream)?;
         let b = rows as i64;
         {
-            let pv_buf = DeviceBuffer::from_slice(self.device, &pixel_values_host, stream)?;
-            let pe_buf = DeviceBuffer::from_slice(self.device, &pos_embeds_host, stream)?;
-            let vm_buf = DeviceBuffer::from_slice(self.device, &vision_mask_host, stream)?;
-            let gb_buf = DeviceBuffer::from_slice(self.device, &gather_host, stream)?;
-            let mi_buf = DeviceBuffer::from_slice(self.device, &mix_host, stream)?;
-            let dc_buf = DeviceBuffer::from_slice(self.device, &dual_causal_host, stream)?;
+            let pv_buf = DeviceBuffer::from_slice(&pixel_values_host, stream)?;
+            let pe_buf = DeviceBuffer::from_slice(&pos_embeds_host, stream)?;
+            let vm_buf = DeviceBuffer::from_slice(&vision_mask_host, stream)?;
+            let gb_buf = DeviceBuffer::from_slice(&gather_host, stream)?;
+            let mi_buf = DeviceBuffer::from_slice(&mix_host, stream)?;
+            let dc_buf = DeviceBuffer::from_slice(&dual_causal_host, stream)?;
             vision.run(
                 &[
                     Binding::input("pixel_values", &pv_buf, &[b, patches, SIGLIP_HIDDEN as i64]),
@@ -397,13 +377,12 @@ impl Network {
         }
 
         // 2. Static-KV decoder prefill + autoregressive loop with fixed-capacity
-        // ping-pong KV buffers (`cap` in {320, 512, 768}).
-        let kv_elems = N_LAYERS * rows * KV_HEADS * cap * HEAD_DIM;
-        let zero_kv = vec![0u16; kv_elems];
-        let k_a = DeviceBuffer::from_slice(self.device, &zero_kv, stream)?;
-        let v_a = DeviceBuffer::from_slice(self.device, &zero_kv, stream)?;
-        let k_b = DeviceBuffer::new(self.device, kv_elems * BF16)?;
-        let v_b = DeviceBuffer::new(self.device, kv_elems * BF16)?;
+        // ping-pong KV buffers (`cap` in {320, 512, 768}) zeroed on-device.
+        let kv_bytes = N_LAYERS * rows * KV_HEADS * cap * HEAD_DIM * BF16;
+        let k_a = DeviceBuffer::zeroed(kv_bytes, stream)?;
+        let v_a = DeviceBuffer::zeroed(kv_bytes, stream)?;
+        let k_b = DeviceBuffer::new(kv_bytes, stream)?;
+        let v_b = DeviceBuffer::new(kv_bytes, stream)?;
 
         let (prefill_cos, prefill_sin) = self.build_prefill_rope(&merged_shapes, m_usize);
         let prefill_mask = build_prefill_mask(&merged_shapes, m_usize, cap);
@@ -411,11 +390,11 @@ impl Network {
         for _ in 0..rows {
             prefill_write_pos.extend(0..q_prefill as i64);
         }
-        let mut cos_buf = DeviceBuffer::from_slice(self.device, &prefill_cos, stream)?;
-        let mut sin_buf = DeviceBuffer::from_slice(self.device, &prefill_sin, stream)?;
-        let mut mask_buf = DeviceBuffer::from_slice(self.device, &prefill_mask, stream)?;
-        let mut wp_buf = DeviceBuffer::from_slice(self.device, &prefill_write_pos, stream)?;
-        let next_id_buf = DeviceBuffer::new(self.device, rows * I64)?;
+        let mut cos_buf = DeviceBuffer::from_slice(&prefill_cos, stream)?;
+        let mut sin_buf = DeviceBuffer::from_slice(&prefill_sin, stream)?;
+        let mut mask_buf = DeviceBuffer::from_slice(&prefill_mask, stream)?;
+        let mut wp_buf = DeviceBuffer::from_slice(&prefill_write_pos, stream)?;
+        let next_id_buf = DeviceBuffer::new(rows * I64, stream)?;
 
         let kv_shape = [
             N_LAYERS as i64,
@@ -468,9 +447,8 @@ impl Network {
             return Ok(tokens);
         }
 
-        let mut step_hidden = DeviceBuffer::new(self.device, rows * D_MODEL * BF16)?;
-        let zero_depth =
-            DeviceBuffer::from_slice(self.device, &vec![0u16; N_LAYERS * rows * D_MODEL], stream)?;
+        let mut step_hidden = DeviceBuffer::new(rows * D_MODEL * BF16, stream)?;
+        let zero_depth = DeviceBuffer::zeroed(N_LAYERS * rows * D_MODEL * BF16, stream)?;
         let mut step_embed_host = vec![0u16; rows * D_MODEL];
         let mut step_cos_host = vec![0.0f32; rows * ROPE_HALF];
         let mut step_sin_host = vec![0.0f32; rows * ROPE_HALF];
@@ -589,151 +567,6 @@ impl Network {
         }
         (cos, sin)
     }
-}
-
-/// Runs a single synthetic `B = 2` pass through every dynamic-batch Hayai
-/// session so cold `.jit` caches and newly created execution contexts never see
-/// `B = 1` as their first inference on TensorRT-RTX < 1.8.0.
-fn warmup_dynamic_batch_sessions(
-    device: u32,
-    stream: &Stream,
-    vision: &mut Session,
-    decoder_prefill: &mut Session,
-    decoder_step: &mut Session,
-) -> Result<()> {
-    const B: usize = 2;
-    const PATCHES: usize = 4;
-    const MERGED: usize = 1;
-    const Q_PRE: usize = MERGED + 1;
-    const CAP: usize = MIN_CAP;
-
-    let spatial = [[2i64, 2i64]; B];
-    let merged = [[1i64, 1i64]; B];
-    let pv_buf =
-        DeviceBuffer::from_slice(device, &vec![0.0f32; B * PATCHES * SIGLIP_HIDDEN], stream)?;
-    let pe_buf =
-        DeviceBuffer::from_slice(device, &vec![0.0f32; B * PATCHES * SIGLIP_HIDDEN], stream)?;
-    let vm_buf = DeviceBuffer::from_slice(device, &[0.0f32; B * PATCHES], stream)?;
-    let gb_buf = DeviceBuffer::from_slice(
-        device,
-        &gather_blocks(&spatial, &merged, PATCHES as i64, MERGED as i64),
-        stream,
-    )?;
-    let mi_buf = DeviceBuffer::from_slice(device, &mix_indices(&merged, MERGED as i64), stream)?;
-    let dc_buf = DeviceBuffer::from_slice(
-        device,
-        &expand_dual_causal_mask(&merged, MERGED as i64),
-        stream,
-    )?;
-    let prefill_hidden = DeviceBuffer::new(device, B * Q_PRE * D_MODEL * BF16)?;
-    let depth_residuals = DeviceBuffer::new(device, N_LAYERS * B * Q_PRE * D_MODEL * BF16)?;
-    vision.run(
-        &[
-            Binding::input(
-                "pixel_values",
-                &pv_buf,
-                &[B as i64, PATCHES as i64, SIGLIP_HIDDEN as i64],
-            ),
-            Binding::input(
-                "pos_embeds",
-                &pe_buf,
-                &[B as i64, PATCHES as i64, SIGLIP_HIDDEN as i64],
-            ),
-            Binding::input(
-                "vision_attn_mask",
-                &vm_buf,
-                &[B as i64, 1, 1, PATCHES as i64],
-            ),
-            Binding::input("gather_blocks", &gb_buf, &[B as i64, MERGED as i64, 4]),
-            Binding::input("mix_indices", &mi_buf, &[B as i64, MERGED as i64, 9]),
-            Binding::input(
-                "dual_causal_mask",
-                &dc_buf,
-                &[B as i64, FLOW_HEADS as i64, MERGED as i64, MERGED as i64],
-            ),
-            Binding::output("prefill_hidden", &prefill_hidden),
-            Binding::output("depth_residuals", &depth_residuals),
-        ],
-        stream,
-    )?;
-
-    let kv_elems = N_LAYERS * B * KV_HEADS * CAP * HEAD_DIM;
-    let zero_kv = vec![0u16; kv_elems];
-    let k_a = DeviceBuffer::from_slice(device, &zero_kv, stream)?;
-    let v_a = DeviceBuffer::from_slice(device, &zero_kv, stream)?;
-    let k_b = DeviceBuffer::new(device, kv_elems * BF16)?;
-    let v_b = DeviceBuffer::new(device, kv_elems * BF16)?;
-    let kv_shape = [
-        N_LAYERS as i64,
-        B as i64,
-        KV_HEADS as i64,
-        CAP as i64,
-        HEAD_DIM as i64,
-    ];
-    let cos_buf = DeviceBuffer::from_slice(device, &[1.0f32; B * Q_PRE * ROPE_HALF], stream)?;
-    let sin_buf = DeviceBuffer::from_slice(device, &[0.0f32; B * Q_PRE * ROPE_HALF], stream)?;
-    let pre_mask = build_prefill_mask(&merged, MERGED, CAP);
-    let mask_buf = DeviceBuffer::from_slice(device, &pre_mask, stream)?;
-    let wp_pre = DeviceBuffer::from_slice(device, &[0i64, 1, 0, 1], stream)?;
-    let next_id_buf = DeviceBuffer::new(device, B * I64)?;
-
-    decoder_prefill.run(
-        &[
-            Binding::input(
-                "hidden_in",
-                &prefill_hidden,
-                &[B as i64, Q_PRE as i64, D_MODEL as i64],
-            ),
-            Binding::input(
-                "depth_residuals",
-                &depth_residuals,
-                &[N_LAYERS as i64, B as i64, Q_PRE as i64, D_MODEL as i64],
-            ),
-            Binding::input("cos", &cos_buf, &[B as i64, Q_PRE as i64, ROPE_HALF as i64]),
-            Binding::input("sin", &sin_buf, &[B as i64, Q_PRE as i64, ROPE_HALF as i64]),
-            Binding::input(
-                "attn_mask",
-                &mask_buf,
-                &[B as i64, 1, Q_PRE as i64, CAP as i64],
-            ),
-            Binding::input("past_k", &k_a, &kv_shape),
-            Binding::input("past_v", &v_a, &kv_shape),
-            Binding::input("write_pos", &wp_pre, &[B as i64, Q_PRE as i64]),
-            Binding::output("next_token_id", &next_id_buf),
-            Binding::output("present_k", &k_b),
-            Binding::output("present_v", &v_b),
-        ],
-        stream,
-    )?;
-
-    let step_hidden = DeviceBuffer::from_slice(device, &vec![0u16; B * D_MODEL], stream)?;
-    let zero_depth = DeviceBuffer::from_slice(device, &vec![0u16; N_LAYERS * B * D_MODEL], stream)?;
-    let mut step_mask = vec![f32::NEG_INFINITY; B * CAP];
-    for row in 0..B {
-        step_mask[row * CAP..row * CAP + 3].fill(0.0);
-    }
-    let step_mask_buf = DeviceBuffer::from_slice(device, &step_mask, stream)?;
-    let wp_step = DeviceBuffer::from_slice(device, &[2i64; B], stream)?;
-    decoder_step.run(
-        &[
-            Binding::input("hidden_in", &step_hidden, &[B as i64, 1, D_MODEL as i64]),
-            Binding::input(
-                "depth_residuals",
-                &zero_depth,
-                &[N_LAYERS as i64, B as i64, 1, D_MODEL as i64],
-            ),
-            Binding::input("cos", &cos_buf, &[B as i64, 1, ROPE_HALF as i64]),
-            Binding::input("sin", &sin_buf, &[B as i64, 1, ROPE_HALF as i64]),
-            Binding::input("attn_mask", &step_mask_buf, &[B as i64, 1, 1, CAP as i64]),
-            Binding::input("past_k", &k_b, &kv_shape),
-            Binding::input("past_v", &v_b, &kv_shape),
-            Binding::input("write_pos", &wp_step, &[B as i64, 1]),
-            Binding::output("next_token_id", &next_id_buf),
-            Binding::output("present_k", &k_a),
-            Binding::output("present_v", &v_a),
-        ],
-        stream,
-    )
 }
 
 fn load_tables(path: &Path, vocab_size: usize) -> Result<(Vec<f32>, Vec<u16>)> {
@@ -930,14 +763,6 @@ mod tests {
         assert_eq!(select_cap(65), 512);
         assert_eq!(select_cap(256), 512);
         assert_eq!(select_cap(257), 768);
-    }
-
-    #[test]
-    fn b1_first_warmup_triggers_on_tensorrt_rtx_1_7_1_and_skips_1_8() {
-        assert!(needs_b1_first_warmup(10700));
-        assert!(needs_b1_first_warmup(10701));
-        assert!(!needs_b1_first_warmup(10800));
-        assert!(!needs_b1_first_warmup(10802));
     }
 
     #[test]

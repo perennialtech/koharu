@@ -41,7 +41,6 @@ pub(super) enum Model {
     TensorRt {
         session: Box<TrtSession>,
         stream: Stream,
-        device: u32,
     },
 }
 
@@ -73,7 +72,6 @@ impl Model {
         Ok(Self::TensorRt {
             session: Box::new(session),
             stream,
-            device,
         })
     }
 
@@ -99,19 +97,15 @@ impl Model {
                     pred_boxes: pred_boxes.to_vec(),
                 })
             }
-            Self::TensorRt {
-                session,
-                stream,
-                device,
-            } => {
+            Self::TensorRt { session, stream } => {
                 ensure!(
                     pixel_values.len() == PIXEL_VALUES,
                     "comic detector expects {PIXEL_VALUES} input values, got {}",
                     pixel_values.len()
                 );
-                let pixel_buf = DeviceBuffer::from_slice(*device, pixel_values, stream)?;
-                let logits_buf = DeviceBuffer::new(*device, LOGITS * F32)?;
-                let boxes_buf = DeviceBuffer::new(*device, PRED_BOXES * F32)?;
+                let pixel_buf = DeviceBuffer::from_slice(pixel_values, stream)?;
+                let logits_buf = DeviceBuffer::new(LOGITS * F32, stream)?;
+                let boxes_buf = DeviceBuffer::new(PRED_BOXES * F32, stream)?;
                 let shape = [1, 3, SIZE as i64, SIZE as i64];
                 session.run(
                     &[

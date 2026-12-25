@@ -12,7 +12,7 @@ use cuda::Cuda;
 
 const TENSORRT_WHEEL: Wheel = Wheel {
     project: "tensorrt-rtx-cu13-libs",
-    version: "1.7.1.116",
+    version: "1.8.2.18",
     platform: "manylinux_2_28_x86_64",
 };
 
@@ -200,7 +200,7 @@ mod tests {
     fn pins_the_linux_wheel_url() {
         assert_eq!(
             TENSORRT_WHEEL.url(),
-            "https://files.pythonhosted.org/packages/py3/t/tensorrt-rtx-cu13-libs/tensorrt_rtx_cu13_libs-1.7.1.116-py3-none-manylinux_2_28_x86_64.whl"
+            "https://files.pythonhosted.org/packages/py3/t/tensorrt-rtx-cu13-libs/tensorrt_rtx_cu13_libs-1.8.2.18-py3-none-manylinux_2_28_x86_64.whl"
         );
     }
 

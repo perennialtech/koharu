@@ -53,15 +53,6 @@ impl<'a> Binding<'a> {
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const CACHE_SAVE_WINDOW: Duration = Duration::from_secs(30);
 
-// TensorRT-RTX 1.6.1–1.7.1 leaks small host allocations inside
-// `IExecutionContext` across dynamic-shape runs and shape transitions
-// (NVIDIA/TensorRT-RTX#48, fixed in 1.8.0). Recycling the execution context
-// from the already-deserialized engine and warm `.jit` cache after a bounded
-// number of runs caps transient host memory per dynamic session at negligible
-// amortized latency.
-const DYNAMIC_LEAK_FIXED_VERSION: i32 = 10800;
-const MAX_DYNAMIC_RUNS_BEFORE_RECYCLE: usize = 128;
-
 /// Shared per-device activation scratch buffer for all user-managed contexts.
 struct SharedScratch {
     buffer: Option<DeviceBuffer>,
@@ -69,7 +60,7 @@ struct SharedScratch {
     /// `Live::bound_memory` never aliases a freed-and-reused device address.
     generation: u64,
     /// Number of live [`Session`]s on this device; when it drops to zero, the
-    /// scratch buffer is freed automatically.
+    /// scratch buffer is freed and CUDA's stream-ordered pool is trimmed.
     sessions: usize,
 }
 
@@ -87,67 +78,64 @@ fn device_scratch(device: u32) -> Arc<Mutex<SharedScratch>> {
     }))
 }
 
-/// Releases the shared activation scratch buffer on `device`, returning its
-/// VRAM to the CUDA driver until the next inference run reallocates it.
+/// Releases the shared activation scratch buffer and trims CUDA's default
+/// stream-ordered memory pool on `device`, returning unused VRAM to the driver.
 pub fn release_scratch(device: u32) {
     let scratch = device_scratch(device);
     let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
     if guard.buffer.take().is_some() {
         guard.generation = guard.generation.wrapping_add(1);
     }
+    drop(guard);
+    cuda::trim_mem_pool(device);
 }
 
-/// `Drop` stops the saver, so the context is no longer shared, and field
-/// order then drops the context before the engine.
+/// Counts live [`Session`]s on a device and releases shared scratch plus CUDA's
+/// default mempool once the last session—including its `Engine`—has dropped.
+struct ScratchLease(u32);
+
+impl ScratchLease {
+    fn acquire(device: u32) -> Self {
+        let scratch = device_scratch(device);
+        let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+        guard.sessions += 1;
+        Self(device)
+    }
+}
+
+impl Drop for ScratchLease {
+    fn drop(&mut self) {
+        let scratch = device_scratch(self.0);
+        let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
+        guard.sessions = guard.sessions.saturating_sub(1);
+        let empty = guard.sessions == 0;
+        if empty && guard.buffer.take().is_some() {
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+        drop(guard);
+        if empty {
+            cuda::trim_mem_pool(self.0);
+        }
+        trim_host_allocator();
+    }
+}
+
+/// `Drop` stops the saver, so the context is no longer shared; field order
+/// then drops the context before the engine, and `_scratch_lease` trims CUDA
+/// and host memory after both are freed.
 pub struct Session {
     saver: Option<Saver>,
     live: Arc<Mutex<Live>>,
     engine: Engine,
     names: Vec<CString>,
     device: u32,
-    cuda_graph: bool,
     /// Input shapes run so far; `None` for an engine without dynamic inputs,
     /// whose kernels are all compiled when the context is created.
     shapes: Option<HashSet<Vec<Vec<i64>>>>,
-    shape_tracker: ShapeTracker,
-}
-
-/// Tracks the last input shapes bound to the current [`ExecutionContext`] so
-/// unchanged shapes skip redundant `setInputShape` calls and dynamic contexts
-/// on TensorRT-RTX < 1.8 recycle after a bounded number of runs.
-struct ShapeTracker {
-    last: Option<Vec<Vec<i64>>>,
-    runs: usize,
-    recycle_after: Option<usize>,
-}
-
-impl ShapeTracker {
-    fn new(dynamic: bool, library_version: i32) -> Self {
-        Self {
-            last: None,
-            runs: 0,
-            recycle_after: (dynamic && library_version < DYNAMIC_LEAK_FIXED_VERSION)
-                .then_some(MAX_DYNAMIC_RUNS_BEFORE_RECYCLE),
-        }
-    }
-
-    fn take_last(&mut self) -> Option<Vec<Vec<i64>>> {
-        self.last.take()
-    }
-
-    fn commit(&mut self, shapes: Vec<Vec<i64>>) {
-        self.last = Some(shapes);
-        self.runs += 1;
-    }
-
-    fn should_recycle(&self) -> bool {
-        self.recycle_after.is_some_and(|limit| self.runs >= limit)
-    }
-
-    fn reset(&mut self) {
-        self.last = None;
-        self.runs = 0;
-    }
+    /// Last input shapes bound to the execution context so unchanged shapes
+    /// skip redundant `setInputShape` calls.
+    last_shapes: Option<Vec<Vec<i64>>>,
+    _scratch_lease: ScratchLease,
 }
 
 /// The context and its runtime cache's bookkeeping, shared with the saver.
@@ -157,8 +145,8 @@ struct Live {
     /// `setDeviceMemoryV2`.
     bound_memory: Option<(u64, usize, i64)>,
     cache_path: PathBuf,
-    /// The runtime cache as last written.
-    saved: Vec<u8>,
+    /// Digest of the runtime cache as last written to disk.
+    saved_hash: Option<blake3::Hash>,
     last_new_shape: Option<Instant>,
     /// Whether a saver thread is running; it clears this as it exits.
     saving: bool,
@@ -212,6 +200,7 @@ impl Session {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error).context("failed to read the runtime cache"),
         };
+        let cached_hash = (!cached.is_empty()).then(|| blake3::hash(&cached));
         let started = Instant::now();
         let context = ExecutionContext::new(&engine, &cached, cuda_graph)?;
         tracing::info!(
@@ -222,15 +211,21 @@ impl Session {
         );
         // Kernels for fixed shapes are compiled with the context; save them
         // for the next process if anything new was compiled.
-        let compiled = context.runtime_cache()?;
-        if compiled != cached {
-            write_atomic(&cache_path, &compiled)?;
-        }
+        let saved_hash = if context.runtime_cache_has_changes() {
+            let compiled = context.runtime_cache()?;
+            let hash = blake3::hash(&compiled);
+            if cached_hash != Some(hash) {
+                write_atomic(&cache_path, &compiled)?;
+            }
+            Some(hash)
+        } else {
+            cached_hash
+        };
         let live = Live {
             context: Some(context),
             bound_memory: None,
             cache_path,
-            saved: compiled,
+            saved_hash,
             last_new_shape: None,
             saving: false,
         };
@@ -244,20 +239,15 @@ impl Session {
             .tensors()
             .iter()
             .any(|tensor| tensor.input && tensor.shape.iter().any(|extent| *extent < 0));
-        {
-            let scratch = device_scratch(device);
-            let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
-            guard.sessions += 1;
-        }
         Ok(Self {
             saver: None,
             live: Arc::new(Mutex::new(live)),
             engine,
             names,
             device,
-            cuda_graph,
             shapes: dynamic.then(HashSet::new),
-            shape_tracker: ShapeTracker::new(dynamic, library_version),
+            last_shapes: None,
+            _scratch_lease: ScratchLease::acquire(device),
         })
     }
 
@@ -285,7 +275,7 @@ impl Session {
                 // Drop the smaller buffer first so peak VRAM never holds both.
                 scratch.buffer = None;
                 scratch.generation = scratch.generation.wrapping_add(1);
-                scratch.buffer = Some(DeviceBuffer::new(self.device, needed)?);
+                scratch.buffer = Some(DeviceBuffer::new_sync(self.device, needed)?);
             }
             let buffer = scratch.buffer.as_ref().expect("scratch buffer allocated");
             (
@@ -296,15 +286,6 @@ impl Session {
         };
 
         let mut live = lock(&self.live)?;
-        if live.context.is_none() {
-            live.context = Some(ExecutionContext::new(
-                &self.engine,
-                &live.saved,
-                self.cuda_graph,
-            )?);
-            live.bound_memory = None;
-            self.shape_tracker.reset();
-        }
         let binding_key = (memory_gen, memory_ptr as usize, memory_size);
         if live.bound_memory != Some(binding_key) {
             // SAFETY: `scratch` lock keeps `memory_ptr` live and exclusive to
@@ -323,6 +304,11 @@ impl Session {
             .expect("execution context initialized");
         let mut bound = vec![None; self.names.len()];
         for binding in bindings {
+            ensure!(
+                binding.buffer.same_stream(stream),
+                "tensor {} buffer was allocated on a different CUDA stream",
+                binding.name
+            );
             let index = self
                 .engine
                 .tensors()
@@ -362,7 +348,9 @@ impl Session {
             input_shapes.push(shape.to_vec());
         }
 
-        let previous_shapes = self.shape_tracker.take_last();
+        // Clear cached shapes before mutating TensorRT's context so an early
+        // error never leaves `last_shapes` out of sync.
+        let previous_shapes = self.last_shapes.take();
         for (input_pos, (&index, shape)) in input_indices.iter().zip(&input_shapes).enumerate() {
             if previous_shapes
                 .as_ref()
@@ -371,7 +359,7 @@ impl Session {
                 context.set_input_shape(&self.names[index], shape)?;
             }
         }
-        self.shape_tracker.commit(input_shapes.clone());
+        self.last_shapes = Some(input_shapes.clone());
 
         for (index, tensor) in self.engine.tensors().iter().enumerate() {
             let binding = bound[index].expect("every tensor is bound");
@@ -402,10 +390,7 @@ impl Session {
         enqueued?;
         synchronized?;
 
-        if self.shape_tracker.should_recycle() {
-            drop(live);
-            self.recycle_context()?;
-        } else if let Some(shapes) = &mut self.shapes
+        if let Some(shapes) = &mut self.shapes
             && shapes.insert(input_shapes)
         {
             live.last_new_shape = Some(Instant::now());
@@ -423,34 +408,6 @@ impl Session {
             drop(stop);
             let _ = thread.join();
         }
-    }
-
-    /// Destroys and recreates the execution context from the warm runtime cache
-    /// to reclaim host memory leaked by TensorRT-RTX < 1.8 across dynamic-shape
-    /// runs (NVIDIA/TensorRT-RTX#48).
-    fn recycle_context(&mut self) -> Result<()> {
-        self.stop_saver();
-        let started = Instant::now();
-        let runs = self.shape_tracker.runs;
-        let mut live = lock(&self.live)?;
-        live.save();
-        live.context = None;
-        live.bound_memory = None;
-        live.last_new_shape = None;
-        live.saving = false;
-        trim_host_allocator();
-        live.context = Some(ExecutionContext::new(
-            &self.engine,
-            &live.saved,
-            self.cuda_graph,
-        )?);
-        self.shape_tracker.reset();
-        tracing::debug!(
-            runs,
-            elapsed_ms = started.elapsed().as_millis(),
-            "recycled TensorRT-RTX execution context to bound host memory"
-        );
-        Ok(())
     }
 
     /// Starts a thread that saves the runtime cache until the save window
@@ -509,10 +466,14 @@ impl Live {
         let Some(context) = self.context.as_ref() else {
             return;
         };
+        if !context.runtime_cache_has_changes() {
+            return;
+        }
         let result = context.runtime_cache().and_then(|bytes| {
-            if bytes != self.saved {
+            let hash = blake3::hash(&bytes);
+            if self.saved_hash != Some(hash) {
                 write_atomic(&self.cache_path, &bytes)?;
-                self.saved = bytes;
+                self.saved_hash = Some(hash);
             }
             Ok(())
         });
@@ -545,19 +506,9 @@ impl Drop for Session {
             if self.shapes.is_some() {
                 live.save();
             }
-            // Drop the execution context before trimming so glibc can return
-            // its small-chunk arena pages to the OS immediately.
             live.context = None;
             live.bound_memory = None;
         }
-        let scratch = device_scratch(self.device);
-        let mut guard = scratch.lock().unwrap_or_else(|error| error.into_inner());
-        guard.sessions = guard.sessions.saturating_sub(1);
-        if guard.sessions == 0 && guard.buffer.take().is_some() {
-            guard.generation = guard.generation.wrapping_add(1);
-        }
-        drop(guard);
-        trim_host_allocator();
     }
 }
 
@@ -656,59 +607,4 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     file.persist(path)
         .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shape_tracker_skips_unchanged_shapes_and_recycles_on_affected_versions() {
-        let mut tracker = ShapeTracker::new(true, 10701);
-        let a = vec![vec![1, 3, 512, 512]];
-        let b = vec![vec![1, 3, 768, 768]];
-
-        for i in 0..MAX_DYNAMIC_RUNS_BEFORE_RECYCLE {
-            assert!(!tracker.should_recycle());
-            let next = if i < 4 { &a } else { &b };
-            let prev = tracker.take_last();
-            if i == 0 {
-                assert!(prev.is_none());
-            } else if i < 4 {
-                assert_eq!(prev.as_ref(), Some(&a));
-            }
-            tracker.commit(next.clone());
-        }
-        assert!(tracker.should_recycle());
-
-        tracker.reset();
-        assert_eq!(tracker.runs, 0);
-        assert!(tracker.take_last().is_none());
-        assert!(!tracker.should_recycle());
-    }
-
-    #[test]
-    fn shape_tracker_does_not_recycle_fixed_engines_or_fixed_tensorrt_versions() {
-        let mut fixed = ShapeTracker::new(false, 10701);
-        let a = vec![vec![1, 3, 640, 640]];
-        for _ in 0..(MAX_DYNAMIC_RUNS_BEFORE_RECYCLE + 10) {
-            fixed.commit(a.clone());
-        }
-        assert!(!fixed.should_recycle());
-
-        let mut trt_1_8 = ShapeTracker::new(true, DYNAMIC_LEAK_FIXED_VERSION);
-        for _ in 0..(MAX_DYNAMIC_RUNS_BEFORE_RECYCLE + 10) {
-            trt_1_8.commit(a.clone());
-        }
-        assert!(!trt_1_8.should_recycle());
-    }
-
-    #[test]
-    fn shape_tracker_invalidates_cached_shapes_if_binding_fails() {
-        let mut tracker = ShapeTracker::new(true, 10701);
-        tracker.commit(vec![vec![1, 16, 256]]);
-        // Taking last before binding leaves it cleared if an error returns early.
-        let _prev = tracker.take_last();
-        assert!(tracker.take_last().is_none());
-    }
 }

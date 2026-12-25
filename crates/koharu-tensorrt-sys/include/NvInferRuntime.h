@@ -227,7 +227,7 @@ struct impl::EnumMaxImpl<TensorLocation>
 //! \class IDimensionExpr
 //!
 //! \brief An IDimensionExpr represents an integer expression constructed from constants,
-//! input dimensions, and binary operations.  These expressions are can be used
+//! input dimensions, and binary operations.  These expressions can be used
 //! in overrides of IPluginV2DynamicExt::getOutputDimensions or IPluginV3OneBuild::getOutputShapes() to define output
 //! dimensions in terms of input dimensions.
 //!
@@ -1208,6 +1208,10 @@ public:
     //!         return value is [0, nbInputs - 1].
     //!
     //! \note A given plugin input can only be aliased to a single plugin output.
+    //!
+    //! \note If the input is a network input and the output is a network output, ICudaEngine::getAliasedInputTensor()
+    //! may report the pair. When it does, bind both to the same address: IExecutionContext::enqueueV3() fails
+    //! otherwise.
     //!
     //! \note This API will only be called and have an effect when PreviewFeature::kALIASED_PLUGIN_IO_10_03 is turned
     //! on.
@@ -2255,7 +2259,8 @@ public:
     //!
     //! \param allowed Whether the runtime is allowed to deserialize engines with host executable code.
     //!
-    //! The default value is false.
+    //! Host executable code is an embedded lean runtime or a plugin library added with
+    //! IBuilderConfig::setPluginsToSerialize(). The default value is false.
     //!
     void setEngineHostCodeAllowed(bool allowed) noexcept
     {
@@ -3199,7 +3204,11 @@ struct impl::EnumMaxImpl<ExecutionContextAllocationStrategy>
 //! \brief A class for Runtime cache currently used for TensorRT JIT compilation.
 //!        This cache can be serialized and deserialized to support persistence in disk files.
 //!
-//! \see IRuntimeConfig::createRuntimeConfig()
+//! The application owns the IRuntimeCache object. Many execution contexts can share one IRuntimeCache to reuse
+//! the cached kernels. The lifetime of the IRuntimeCache must exceed the lifetime of all execution contexts that
+//! use it.
+//!
+//! \see IRuntimeConfig::createRuntimeCache(), IRuntimeConfig::setRuntimeCache()
 //!
 class IRuntimeCache : public INoCopy
 {
@@ -3209,7 +3218,12 @@ public:
     //!
     //! \brief Serialize the Runtime cache to a stream.
     //!
+    //! \note This method is thread-safe. You can call it at the same time as other methods on the
+    //!       same IRuntimeCache.
+    //!
     //! \return A IHostMemory object that contains the serialized Runtime cache.
+    //!
+    //! \see IRuntimeCache::hasUnserializedChanges()
     //!
     IHostMemory* serialize() const noexcept
     {
@@ -3227,6 +3241,9 @@ public:
     //! - the operating-system family (exact match);
     //! - the CUDA driver version (equal or newer than cached version. Major version must match);
     //!
+    //! \note This method is thread-safe. You can call it at the same time as other methods on the
+    //!       same IRuntimeCache.
+    //!
     //! \param blob The serialized Runtime cache.
     //! \param size The size, in bytes, of the serialized Runtime cache buffer.
     //!
@@ -3242,9 +3259,44 @@ public:
     //!
     //! \brief Reset the Runtime cache. Clears all content within the cache.
     //!
+    //! \note This method is thread-safe. You can call it at the same time as other methods on the
+    //!       same IRuntimeCache. It is however not recommended to call reset() concurrently while execution
+    //!       contexts use this cache, because the cache can lose the kernels that those contexts compile.
+    //!
     bool reset() noexcept
     {
         return mImpl->reset();
+    }
+
+    //!
+    //! \brief Check whether serialize() would return content that the caller does not already have.
+    //!
+    //! Returns false when the cache has no new content since the last successful serialize(), or since
+    //! a deserialize() into an empty cache. A new cache and a cache after reset() also return false. This
+    //! method is much faster than serialize(), and when it returns false, the caller can skip serialization.
+    //!
+    //! Returns true when the cache can hold new content, or when an internal error occurs. The result is
+    //! conservative: the method returns true unless it can confirm that the cache has no new content.
+    //! That is, a true result does not always guarantee new content.
+    //!
+    //! \note If an internal error occurs, this method reports the error to the logger or the error recorder and
+    //!       returns true. Call serialize(), as for any other true result. If the cache is damaged, serialize() also
+    //!       fails and returns nullptr. Then keep the last serialized Runtime cache.
+    //!
+    //! \note The result shows the state of the cache during the call. It can miss content that a
+    //!       concurrent compilation adds. To serialize all compiled content, call this method after the
+    //!       inference completes.
+    //!
+    //! \note This method is thread-safe. You can call it at the same time as other methods on the
+    //!       same IRuntimeCache.
+    //!
+    //! \return true if the cache can hold new content, or if an internal error occurs.
+    //!
+    //! \see IRuntimeCache::serialize(), IRuntimeCache::reset()
+    //!
+    TRT_NODISCARD bool hasUnserializedChanges() const noexcept
+    {
+        return mImpl->hasUnserializedChanges();
     }
 
 protected:
@@ -3369,6 +3421,10 @@ public:
     //!
     //! \brief Set Runtime cache to the runtime config. Enables Runtime caching.
     //!
+    //! The runtime config keeps a pointer to \p cache and does not take ownership. The lifetime of \p cache must
+    //! exceed the lifetime of all execution contexts that use this runtime config. Many runtime configs can use the
+    //! same cache.
+    //!
     //! \param cache The Runtime cache to set.
     //!
     bool setRuntimeCache(IRuntimeCache const& cache) noexcept
@@ -3379,7 +3435,7 @@ public:
     //!
     //! \brief Get the Runtime cache from the runtime config.
     //!
-    //! \return The Runtime cache.
+    //! \return The Runtime cache, or nullptr if the runtime config has no Runtime cache.
     //!
     IRuntimeCache* getRuntimeCache() const noexcept
     {
@@ -3752,7 +3808,8 @@ public:
     //!
     //! \brief Get the input tensor name that an output tensor should alias with.
     //!
-    //! Some operations (e.g., KVCacheUpdate) require that certain output tensors share memory with input tensors.
+    //! Some operations (e.g., KVCacheUpdate, or a plugin aliasing a network input to a network output) require that
+    //! certain output tensors share memory with input tensors.
     //! This method returns the name of the input tensor that a given output tensor should alias with.
     //!
     //! \param tensorName The name of an output tensor.
@@ -3770,6 +3827,10 @@ public:
 
     //!
     //! \brief Create an execution context with TensorRT JIT runtime config.
+    //!
+    //! The execution context keeps a pointer to \p runtimeConfig and does not take ownership. The lifetime of
+    //! \p runtimeConfig must exceed the lifetime of the execution context. Many execution contexts can use the same
+    //! runtime config.
     //!
     //! \param runtimeConfig The runtime config for TensorRT JIT.
     //!
@@ -5541,7 +5602,7 @@ public:
     //!
     //! \brief Get the runtime config object used during execution context creation.
     //!
-    //! \return The runtime config object.
+    //! \return The runtime config object, or nullptr if the execution context has no runtime config.
     //!
     IRuntimeConfig* getRuntimeConfig() const noexcept
     {
