@@ -2,11 +2,17 @@
 
 use std::{
     ffi::{CStr, c_int, c_void},
-    ptr, slice,
+    ptr,
+    sync::Arc,
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use koharu_tensorrt_sys as sys;
+
+// Retain up to 256 MiB in CUDA's default stream-ordered memory pool across
+// synchronizations so transient per-call buffers reuse VRAM without driver
+// page-table churn; `release_scratch` and last-session teardown trim to 0.
+const MEM_POOL_RELEASE_THRESHOLD: u64 = 256 * 1024 * 1024;
 
 fn check(cudart: &sys::Cudart, status: sys::cudaError_t, call: &str) -> Result<()> {
     if status == sys::cudaSuccess {
@@ -67,19 +73,63 @@ pub(crate) fn driver_version() -> Result<i32> {
     Ok(version)
 }
 
-/// A non-blocking CUDA stream on the device current when it was created.
+/// Synchronizes `device` and returns unused memory held by CUDA's default
+/// stream-ordered memory pool back to the driver.
+pub(crate) fn trim_mem_pool(device: u32) {
+    let Some(cudart) = sys::cudart() else {
+        return;
+    };
+    let Ok(device) = c_int::try_from(device) else {
+        return;
+    };
+    // SAFETY: plain CUDA runtime calls; teardown and scratch release are
+    // best-effort and infallible.
+    unsafe {
+        if (cudart.set_device)(device) != sys::cudaSuccess {
+            return;
+        }
+        let _ = (cudart.device_synchronize)();
+        let mut pool = ptr::null_mut();
+        if (cudart.device_get_default_mem_pool)(&mut pool, device) == sys::cudaSuccess
+            && !pool.is_null()
+        {
+            let _ = (cudart.mem_pool_trim_to)(pool, 0);
+        }
+    }
+}
+
 #[derive(Debug)]
-pub struct Stream {
+struct StreamInner {
     raw: sys::cudaStream_t,
+    device: u32,
 }
 
 // SAFETY: a CUDA stream handle may be used from any thread.
-unsafe impl Send for Stream {}
+unsafe impl Send for StreamInner {}
+unsafe impl Sync for StreamInner {}
+
+impl Drop for StreamInner {
+    fn drop(&mut self) {
+        if let Some(cudart) = sys::cudart() {
+            // SAFETY: the stream is live and dropped once after every
+            // stream-allocated `DeviceBuffer` referencing it has enqueued
+            // `cudaFreeAsync`.
+            unsafe { (cudart.stream_destroy)(self.raw) };
+        }
+    }
+}
+
+/// A non-blocking CUDA stream on the device current when it was created.
+#[derive(Debug)]
+pub struct Stream {
+    inner: Arc<StreamInner>,
+}
 
 impl Stream {
     pub fn new(device: u32) -> Result<Self> {
         set_device(device)?;
         let cudart = crate::cudart()?;
+        let device_i32 = c_int::try_from(device)?;
         let mut raw = ptr::null_mut();
         // SAFETY: the out-pointer is valid for the call.
         check(
@@ -87,7 +137,23 @@ impl Stream {
             unsafe { (cudart.stream_create_with_flags)(&mut raw, sys::cudaStreamNonBlocking) },
             "cudaStreamCreateWithFlags",
         )?;
-        Ok(Self { raw })
+        let mut pool = ptr::null_mut();
+        let threshold = MEM_POOL_RELEASE_THRESHOLD;
+        // SAFETY: configures CUDA's default stream-ordered pool on `device`.
+        unsafe {
+            if (cudart.device_get_default_mem_pool)(&mut pool, device_i32) == sys::cudaSuccess
+                && !pool.is_null()
+            {
+                let _ = (cudart.mem_pool_set_attribute)(
+                    pool,
+                    sys::cudaMemPoolAttrReleaseThreshold,
+                    (&threshold as *const u64).cast(),
+                );
+            }
+        }
+        Ok(Self {
+            inner: Arc::new(StreamInner { raw, device }),
+        })
     }
 
     /// Waits for all work enqueued on the stream.
@@ -96,23 +162,13 @@ impl Stream {
         // SAFETY: the stream is live.
         check(
             cudart,
-            unsafe { (cudart.stream_synchronize)(self.raw) },
+            unsafe { (cudart.stream_synchronize)(self.inner.raw) },
             "cudaStreamSynchronize",
         )
     }
 
     pub(crate) fn raw(&self) -> sys::cudaStream_t {
-        self.raw
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        if let Some(cudart) = sys::cudart() {
-            // SAFETY: the stream is live and dropped once. Pending work still
-            // completes after destruction.
-            unsafe { (cudart.stream_destroy)(self.raw) };
-        }
+        self.inner.raw
     }
 }
 
@@ -137,14 +193,15 @@ elements!(f32, f64, i8, i16, i32, i64, u8, u16, u32, u64);
 
 /// Device memory owned by Rust.
 ///
-/// Host transfers are ordered on a [`Stream`] and wait for it before
-/// returning, so a host slice is never read or written after its borrow
-/// ends. Dropping the buffer frees it with `cudaFree`, which waits for work
-/// still using it.
+/// Buffers allocated on a [`Stream`] use CUDA's stream-ordered memory pool
+/// (`cudaMallocAsync`/`cudaFreeAsync`) and must be used on that same stream.
+/// Host transfers wait for the stream before returning, so a host slice is
+/// never read or written after its borrow ends.
 #[derive(Debug)]
 pub struct DeviceBuffer {
     raw: *mut c_void,
     len: usize,
+    stream: Option<Arc<StreamInner>>,
 }
 
 // SAFETY: device memory may be used from any thread.
@@ -152,8 +209,9 @@ unsafe impl Send for DeviceBuffer {}
 unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
-    /// Allocates `len` bytes on `device`, uninitialized.
-    pub fn new(device: u32, len: usize) -> Result<Self> {
+    /// Allocates `len` bytes synchronously on `device` (`cudaMalloc`), not
+    /// tied to any single stream. Used internally for cross-stream scratch.
+    pub(crate) fn new_sync(device: u32, len: usize) -> Result<Self> {
         set_device(device)?;
         let cudart = crate::cudart()?;
         let mut raw = ptr::null_mut();
@@ -163,12 +221,51 @@ impl DeviceBuffer {
             unsafe { (cudart.malloc)(&mut raw, len.max(1)) },
             "cudaMalloc",
         )?;
-        Ok(Self { raw, len })
+        Ok(Self {
+            raw,
+            len,
+            stream: None,
+        })
     }
 
-    /// Allocates a buffer on `device` and uploads `data` to it on `stream`.
-    pub fn from_slice<T: Element>(device: u32, data: &[T], stream: &Stream) -> Result<Self> {
-        let mut buffer = Self::new(device, std::mem::size_of_val(data))?;
+    /// Allocates `len` uninitialized bytes on `stream` from CUDA's
+    /// stream-ordered memory pool.
+    pub fn new(len: usize, stream: &Stream) -> Result<Self> {
+        set_device(stream.inner.device)?;
+        let cudart = crate::cudart()?;
+        let mut raw = ptr::null_mut();
+        // SAFETY: the out-pointer and stream are live for the call.
+        check(
+            cudart,
+            unsafe { (cudart.malloc_async)(&mut raw, len.max(1), stream.raw()) },
+            "cudaMallocAsync",
+        )?;
+        Ok(Self {
+            raw,
+            len,
+            stream: Some(Arc::clone(&stream.inner)),
+        })
+    }
+
+    /// Allocates `len` zero-filled bytes on `stream` via `cudaMemsetAsync`
+    /// without synchronizing the host.
+    pub fn zeroed(len: usize, stream: &Stream) -> Result<Self> {
+        let buffer = Self::new(len, stream)?;
+        if len > 0 {
+            let cudart = crate::cudart()?;
+            // SAFETY: `buffer.raw` holds at least `len` bytes allocated on `stream`.
+            check(
+                cudart,
+                unsafe { (cudart.memset_async)(buffer.raw, 0, len, stream.raw()) },
+                "cudaMemsetAsync",
+            )?;
+        }
+        Ok(buffer)
+    }
+
+    /// Allocates a buffer on `stream` and uploads `data` to it.
+    pub fn from_slice<T: Element>(data: &[T], stream: &Stream) -> Result<Self> {
+        let mut buffer = Self::new(std::mem::size_of_val(data), stream)?;
         buffer.upload(data, stream)?;
         Ok(buffer)
     }
@@ -181,8 +278,18 @@ impl DeviceBuffer {
         self.len == 0
     }
 
+    pub(crate) fn same_stream(&self, stream: &Stream) -> bool {
+        self.stream
+            .as_ref()
+            .is_none_or(|owner| Arc::ptr_eq(owner, &stream.inner))
+    }
+
     /// Copies `data` to the start of the buffer, waiting for the stream.
     pub fn upload<T: Element>(&mut self, data: &[T], stream: &Stream) -> Result<()> {
+        ensure!(
+            self.same_stream(stream),
+            "buffer was allocated on a different CUDA stream"
+        );
         let bytes = std::mem::size_of_val(data);
         ensure!(
             bytes <= self.len,
@@ -212,6 +319,10 @@ impl DeviceBuffer {
 
     /// Copies the start of the buffer into `data`, waiting for the stream.
     pub fn download<T: Element>(&self, data: &mut [T], stream: &Stream) -> Result<()> {
+        ensure!(
+            self.same_stream(stream),
+            "buffer was allocated on a different CUDA stream"
+        );
         let bytes = std::mem::size_of_val(data);
         ensure!(
             bytes <= self.len,
@@ -238,89 +349,6 @@ impl DeviceBuffer {
         stream.synchronize()
     }
 
-    /// Enqueues a device-side zero-fill of the first `bytes` bytes on `stream`
-    /// without synchronizing. Subsequent work on `stream` observes the zeros.
-    pub fn zero_async(&mut self, bytes: usize, stream: &Stream) -> Result<()> {
-        let bytes = checked_memset_bytes(bytes, self.len)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        let cudart = crate::cudart()?;
-        // SAFETY: the destination holds at least `bytes` bytes and `stream` is live.
-        check(
-            cudart,
-            unsafe { (cudart.memset_async)(self.raw, 0, bytes, stream.raw()) },
-            "cudaMemsetAsync",
-        )
-    }
-
-    /// Enqueues an asynchronous host-to-device copy of the first `count`
-    /// elements from page-locked `data` on `stream` without synchronizing.
-    ///
-    /// The caller must synchronize `stream` before mutating or dropping `data`.
-    pub fn upload_pinned_async<T: Element>(
-        &mut self,
-        data: &PinnedBuffer<T>,
-        count: usize,
-        stream: &Stream,
-    ) -> Result<()> {
-        let bytes = checked_transfer_bytes::<T>(count, data.len(), self.len)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        let cudart = crate::cudart()?;
-        // SAFETY: `data` is page-locked memory with at least `count` elements
-        // and `self` holds at least `bytes` bytes.
-        check(
-            cudart,
-            unsafe {
-                (cudart.memcpy_async)(
-                    self.raw,
-                    data.as_slice().as_ptr().cast(),
-                    bytes,
-                    sys::cudaMemcpyHostToDevice,
-                    stream.raw(),
-                )
-            },
-            "cudaMemcpyAsync",
-        )
-    }
-
-    /// Enqueues an asynchronous device-to-host copy of the first `count`
-    /// elements into page-locked `data` on `stream` without synchronizing.
-    ///
-    /// The caller must synchronize `stream` before reading or dropping `data`
-    /// (or use [`crate::Session::run_and_download`], which synchronizes once
-    /// after enqueueing both inference and the copy).
-    pub fn download_pinned_async<T: Element>(
-        &self,
-        data: &mut PinnedBuffer<T>,
-        count: usize,
-        stream: &Stream,
-    ) -> Result<()> {
-        let bytes = checked_transfer_bytes::<T>(count, data.len(), self.len)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        let cudart = crate::cudart()?;
-        // SAFETY: `self` holds at least `bytes` bytes and `data` is
-        // page-locked memory with at least `count` elements of a type valid for
-        // any bit pattern.
-        check(
-            cudart,
-            unsafe {
-                (cudart.memcpy_async)(
-                    data.as_mut_slice().as_mut_ptr().cast(),
-                    self.raw,
-                    bytes,
-                    sys::cudaMemcpyDeviceToHost,
-                    stream.raw(),
-                )
-            },
-            "cudaMemcpyAsync",
-        )
-    }
-
     pub(crate) fn raw(&self) -> *mut c_void {
         self.raw
     }
@@ -329,134 +357,15 @@ impl DeviceBuffer {
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if let Some(cudart) = sys::cudart() {
-            // SAFETY: the allocation is live and freed once.
-            unsafe { (cudart.free)(self.raw) };
+            if let Some(stream) = &self.stream {
+                // SAFETY: `self.raw` was allocated on `stream.raw` via
+                // `cudaMallocAsync`, and `Arc<StreamInner>` keeps the stream
+                // alive until after `cudaFreeAsync` returns.
+                unsafe { (cudart.free_async)(self.raw, stream.raw) };
+            } else {
+                // SAFETY: the synchronous allocation is live and freed once.
+                unsafe { (cudart.free)(self.raw) };
+            }
         }
-    }
-}
-
-/// Page-locked (pinned) host memory allocated with `cudaMallocHost` for
-/// asynchronous DMA transfers on a [`Stream`].
-#[derive(Debug)]
-pub struct PinnedBuffer<T: Element> {
-    raw: *mut T,
-    len: usize,
-}
-
-// SAFETY: page-locked host allocations may be used from any thread; Rust's
-// borrowing rules mediate access to the underlying slice.
-unsafe impl<T: Element> Send for PinnedBuffer<T> {}
-unsafe impl<T: Element> Sync for PinnedBuffer<T> {}
-
-impl<T: Element> PinnedBuffer<T> {
-    /// Allocates `len` zero-initialized elements of page-locked host memory on
-    /// `device`.
-    pub fn new(device: u32, len: usize) -> Result<Self> {
-        set_device(device)?;
-        let cudart = crate::cudart()?;
-        let bytes = len
-            .checked_mul(std::mem::size_of::<T>())
-            .context("pinned buffer size overflow")?;
-        let mut raw = ptr::null_mut();
-        // SAFETY: the out-pointer is valid for the call.
-        check(
-            cudart,
-            unsafe { (cudart.malloc_host)(&mut raw, bytes.max(1)) },
-            "cudaMallocHost",
-        )?;
-        // SAFETY: `cudaMallocHost` returns page-locked memory aligned for any
-        // `Element` with at least `bytes.max(1)` bytes; zeroing ensures
-        // `as_slice` never reads uninitialized memory.
-        unsafe { ptr::write_bytes(raw.cast::<u8>(), 0, bytes) };
-        Ok(Self {
-            raw: raw.cast(),
-            len,
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_slice(&self) -> &[T] {
-        // SAFETY: `raw` is non-null, aligned, and initialized for `len` elements.
-        unsafe { slice::from_raw_parts(self.raw, self.len) }
-    }
-
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        // SAFETY: `raw` is non-null, aligned, and uniquely borrowed for `len` elements.
-        unsafe { slice::from_raw_parts_mut(self.raw, self.len) }
-    }
-}
-
-impl<T: Element> Drop for PinnedBuffer<T> {
-    fn drop(&mut self) {
-        if let Some(cudart) = sys::cudart() {
-            // SAFETY: the allocation is live and freed once.
-            unsafe { (cudart.free_host)(self.raw.cast()) };
-        }
-    }
-}
-
-pub(crate) fn checked_transfer_bytes<T: Element>(
-    count: usize,
-    host_len: usize,
-    device_len: usize,
-) -> Result<usize> {
-    ensure!(
-        count <= host_len,
-        "transfer of {count} elements exceeds pinned buffer length {host_len}"
-    );
-    let bytes = count
-        .checked_mul(std::mem::size_of::<T>())
-        .context("transfer size overflow")?;
-    ensure!(
-        bytes <= device_len,
-        "transfer of {bytes} bytes exceeds device buffer length {device_len}"
-    );
-    Ok(bytes)
-}
-
-fn checked_memset_bytes(bytes: usize, device_len: usize) -> Result<usize> {
-    ensure!(
-        bytes <= device_len,
-        "zero_async of {bytes} bytes exceeds device buffer length {device_len}"
-    );
-    Ok(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checked_transfer_bytes_enforces_host_device_and_overflow_bounds() {
-        assert_eq!(checked_transfer_bytes::<u16>(0, 0, 0).unwrap(), 0);
-        assert_eq!(checked_transfer_bytes::<i64>(4, 4, 32).unwrap(), 32);
-        assert_eq!(checked_transfer_bytes::<f32>(3, 8, 16).unwrap(), 12);
-
-        assert!(checked_transfer_bytes::<i64>(5, 4, 64).is_err());
-        assert!(checked_transfer_bytes::<i64>(4, 4, 31).is_err());
-        assert!(checked_transfer_bytes::<i64>(usize::MAX, usize::MAX, usize::MAX).is_err());
-    }
-
-    #[test]
-    fn checked_memset_bytes_rejects_oversized_zero_fill() {
-        assert_eq!(checked_memset_bytes(0, 0).unwrap(), 0);
-        assert_eq!(checked_memset_bytes(64, 64).unwrap(), 64);
-        assert!(checked_memset_bytes(65, 64).is_err());
-    }
-
-    #[test]
-    fn pinned_and_device_buffers_are_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<DeviceBuffer>();
-        assert_send_sync::<PinnedBuffer<f32>>();
-        assert_send_sync::<PinnedBuffer<u16>>();
-        assert_send_sync::<PinnedBuffer<i64>>();
     }
 }

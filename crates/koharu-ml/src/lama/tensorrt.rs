@@ -40,7 +40,6 @@ pub(super) struct Network {
 struct State {
     session: Session,
     stream: Stream,
-    device: u32,
 }
 
 impl std::fmt::Debug for Network {
@@ -87,11 +86,7 @@ impl Network {
             ],
         )?;
         Ok(Self {
-            state: Mutex::new(State {
-                session,
-                stream,
-                device,
-            }),
+            state: Mutex::new(State { session, stream }),
         })
     }
 
@@ -146,15 +141,11 @@ impl Network {
             });
         let signed_dist = super::processor::signed_distance(&binary, side_x, side_y);
 
-        let State {
-            session,
-            stream,
-            device,
-        } = &mut *state;
-        let image_buf = DeviceBuffer::from_slice(*device, &planes, stream)?;
-        let mask_buf = DeviceBuffer::from_slice(*device, &binary, stream)?;
-        let signed_dist_buf = DeviceBuffer::from_slice(*device, &signed_dist, stream)?;
-        let output_buf = DeviceBuffer::new(*device, plane * 3 * std::mem::size_of::<f32>())?;
+        let State { session, stream } = &mut *state;
+        let image_buf = DeviceBuffer::from_slice(&planes, stream)?;
+        let mask_buf = DeviceBuffer::from_slice(&binary, stream)?;
+        let signed_dist_buf = DeviceBuffer::from_slice(&signed_dist, stream)?;
+        let output_buf = DeviceBuffer::new(plane * 3 * std::mem::size_of::<f32>(), stream)?;
         let image_shape = [1, 3, i64::from(engine_height), i64::from(engine_width)];
         let mask_shape = [1, 1, i64::from(engine_height), i64::from(engine_width)];
         session.run(

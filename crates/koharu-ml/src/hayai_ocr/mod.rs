@@ -33,10 +33,6 @@ crate::model_repository!("perennialtech/hayai-ocr-v2.7-supernova-zh" @ "8c7905b9
 // number of simultaneous vision activations and decoder KV caches per page.
 const MAX_BATCH: usize = 24;
 
-pub(crate) fn release_scratch(device: u32) {
-    tensorrt::release_scratch(device);
-}
-
 #[derive(Debug)]
 pub struct HayaiOcr {
     network: Network,
