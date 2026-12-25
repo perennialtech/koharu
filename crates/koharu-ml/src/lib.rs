@@ -5,8 +5,9 @@ mod backend;
 
 pub mod comic_text_bubble_detector;
 pub mod hayai_ocr;
-pub mod koharu_layout_rfdetr_seg_2xl;
+pub mod koharu_layout_3;
 pub mod lama;
+pub mod manga_panel_detector;
 
 pub use koharu_runtime::{Device, Feature, cuda_memory};
 

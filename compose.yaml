@@ -17,6 +17,7 @@ services:
     volumes:
       - koharu-cache:/var/cache/koharu
     environment:
+      - KOHARU_ACCEPT_DINOV3_LICENSE
       - KOHARU_TRANSLATORS
       - KOHARU_DEEPLX_BASE_URL
       - KOHARU_OPENAI_COMPATIBLE_BASE_URL

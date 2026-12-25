@@ -89,7 +89,7 @@ class _MockKoharuServer:
                                 {
                                     "stage": "detection",
                                     "status": "completed",
-                                    "model": "rfdetr",
+                                    "model": "koharu-layout-3",
                                     "elapsed_ms": 15,
                                 },
                                 {

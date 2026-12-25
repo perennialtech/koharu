@@ -7,17 +7,18 @@ Koharu translates manga pages over HTTP. Upload a JPEG, PNG, or WebP page and do
 On Linux x86-64, install Docker, an NVIDIA GPU driver, and the NVIDIA Container Toolkit. Run these commands from the repository root.
 
 ```sh
-docker compose up -d
+KOHARU_ACCEPT_DINOV3_LICENSE=1 docker compose up -d
 docker compose logs -f koharu
 ```
 
-[Compose](compose.yaml) binds port 8080 to loopback and keeps downloaded runtimes and weights in the `koharu-cache` volume. The first translation may take longer while models download. Use `docker compose down` to stop the server and keep the cache, or `docker compose up --build -d` to build locally.
+[Compose](compose.yaml) binds port 8080 to loopback and keeps downloaded runtimes and weights in the `koharu-cache` volume. The first translation may take longer while models download. Set `KOHARU_ACCEPT_DINOV3_LICENSE=1` (or pass `--accept-dinov3-license`) after reviewing [Meta's DINOv3 License](https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md) to allow downloading the `koharu-layout-3` weights. Use `docker compose down` to stop the server and keep the cache, or `docker compose up --build -d` to build locally.
 
 You can also run the published image without a checkout.
 
 ```sh
 docker run --rm --name koharu --gpus all \
   --publish 127.0.0.1:8080:8080 \
+  --env KOHARU_ACCEPT_DINOV3_LICENSE=1 \
   --cap-drop ALL --security-opt no-new-privileges \
   --read-only --tmpfs /tmp:rw,nosuid,nodev \
   --mount type=volume,source=koharu-cache,target=/var/cache/koharu \
@@ -69,15 +70,27 @@ Install Rust 1.99 or newer, Clang, libclang, and Fontconfig. These commands assu
 ```sh
 sudo apt-get install clang libclang-dev libfontconfig1
 LIBCLANG_PATH=/usr/lib/llvm-18/lib cargo build --locked -p koharu-server
-./target/debug/koharu-server --listen 127.0.0.1:8080
+./target/debug/koharu-server --accept-dinov3-license --listen 127.0.0.1:8080
 ```
 
 Adjust `LIBCLANG_PATH` for your distribution. For contribution rules and the CI check, see [AGENTS.md](AGENTS.md).
 
-Library callers can use [Pipeline::load](crates/koharu-pipeline/src/lib.rs) for TOML settings in `~/.koharu/config.toml`. To replay recorded detections without running the detectors, use `cargo run -p koharu-pipeline --example detection_fuzz -- --help` for proposal scoring or `cargo run -p koharu-pipeline --example production_replay -- --help` for page processing and render audits. Use the same installed fonts and WGPU backend when comparing audits.
+Library callers can use [Pipeline::load](crates/koharu-pipeline/src/lib.rs) for TOML settings in `~/.koharu/config.toml`. To replay recorded detections without running the detectors, use `cargo run -p koharu-pipeline --example production_replay -- --help` for page processing and render audits. Use the same installed fonts and WGPU backend when comparing audits.
 
 ## License
 
 Copyright 2025–2026 Mayo Takanashi and Koharu contributors. Choose [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE).
+
+### Downloaded model weights and licenses
+
+Koharu does not bundle model weights in this repository or container image; weights are downloaded at runtime into the cache directory under their own licenses:
+
+| Stage | Repository | License |
+| --- | --- | --- |
+| Lettering detection & stroke/outline masks | [`perennialtech/koharu-layout-3-onnx`](https://huggingface.co/perennialtech/koharu-layout-3-onnx) | [DINOv3 License](https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md) (explicit opt-in required via `--accept-dinov3-license`, `KOHARU_ACCEPT_DINOV3_LICENSE=1`, or `accept_dinov3_license = true`) |
+| Panel detection | [`forkger/manga-panel-rfdetr`](https://huggingface.co/forkger/manga-panel-rfdetr) | Apache 2.0 |
+| Speech-bubble detection | [`8q0sb/koharu-onnx`](https://huggingface.co/8q0sb/koharu-onnx) (`ogkalu/comic-text-and-bubble-detector`) | Apache 2.0 |
+| OCR | [`perennialtech/hayai-ocr-v2.7-supernova-zh`](https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-zh) | Apache 2.0 |
+| Inpainting | [`perennialtech/lama-halo`](https://huggingface.co/perennialtech/lama-halo) | Apache 2.0 |
 
 The [LaMa benchmark](crates/koharu-ml/benches/lama.rs) records SHA-256 digests for its fixtures. The [fixture files](crates/koharu-ml/benches/fixtures/inpaint) include the 3840-pixel rendition of [*Landscape*](https://commons.wikimedia.org/wiki/File:MET_LC-51_95_002.jpg), attributed to Kanō Motonobu and contributed by the Metropolitan Museum of Art (CC0 1.0), and a nearest-neighbor resize of [mask_1.png](https://github.com/enesmsahin/simple-lama-inpainting/blob/main/tests/data/mask_1.png) to 3840×2074 (Apache 2.0).

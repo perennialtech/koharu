@@ -1,7 +1,7 @@
 use koharu_translator::{GenerationConfig, Language, Provider};
 use serde::{Deserialize, Serialize};
 
-use crate::stages::KoharuLayoutRFDetrSeg2XLConfig;
+use crate::stages::KoharuLayout3Config;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,9 +15,7 @@ pub struct PipelineConfig {
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
-            detection: DetectionModel::KoharuLayoutRFDetrSeg2XL(
-                KoharuLayoutRFDetrSeg2XLConfig::default(),
-            ),
+            detection: DetectionModel::KoharuLayout3(KoharuLayout3Config::default()),
             ocr: OcrModel::HayaiOcr,
             translation: TranslationConfig::default(),
             inpainting: InpaintingModel::LaMa {},
@@ -56,8 +54,8 @@ impl PipelineConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "model")]
 pub enum DetectionModel {
-    #[serde(rename = "koharu-layout-rfdetr-seg-2xl")]
-    KoharuLayoutRFDetrSeg2XL(KoharuLayoutRFDetrSeg2XLConfig),
+    #[serde(rename = "koharu-layout-3")]
+    KoharuLayout3(KoharuLayout3Config),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,7 +82,7 @@ mod tests {
 
         assert!(matches!(
             config.detection,
-            DetectionModel::KoharuLayoutRFDetrSeg2XL(_)
+            DetectionModel::KoharuLayout3(ref settings) if !settings.accept_dinov3_license
         ));
         assert!(matches!(config.ocr, OcrModel::HayaiOcr));
         assert!(matches!(config.inpainting, InpaintingModel::LaMa {}));
@@ -95,7 +93,8 @@ mod tests {
         let config: PipelineConfig = toml::from_str(
             r#"
                 [detection]
-                model = "koharu-layout-rfdetr-seg-2xl"
+                model = "koharu-layout-3"
+                accept_dinov3_license = true
 
                 [ocr]
                 model = "hayai-ocr"
@@ -108,7 +107,7 @@ mod tests {
 
         assert!(matches!(
             config.detection,
-            DetectionModel::KoharuLayoutRFDetrSeg2XL(_)
+            DetectionModel::KoharuLayout3(ref settings) if settings.accept_dinov3_license
         ));
         assert!(matches!(config.ocr, OcrModel::HayaiOcr));
         assert!(matches!(config.inpainting, InpaintingModel::LaMa {}));
@@ -126,7 +125,7 @@ mod tests {
         let config = toml::from_str::<PipelineConfig>(
             r#"
                 [detection]
-                model = "koharu-layout-rfdetr-seg-2xl"
+                model = "koharu-layout-3"
                 legacy_threshold = 0.5
 
                 [ocr]
@@ -140,10 +139,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(
-            config.detection,
-            DetectionModel::KoharuLayoutRFDetrSeg2XL(_)
-        ));
+        assert!(matches!(config.detection, DetectionModel::KoharuLayout3(_)));
         assert!(matches!(config.ocr, OcrModel::HayaiOcr));
         assert!(matches!(config.inpainting, InpaintingModel::LaMa {}));
     }
@@ -153,29 +149,32 @@ mod tests {
         let config = toml::from_str::<PipelineConfig>(
             r#"
                 [detection]
-                model = "koharu-layout-rfdetr-seg-2xl"
-
+                model = "koharu-layout-3"
+                accept_dinov3_license = true
                 text_threshold = 0.25
-                bubble_threshold = 0.45
-                panel_threshold = 0.55
-
+                onomatopoeia_threshold = 0.40
+                bubble_threshold = 0.50
+                panel_threshold = 0.45
             "#,
         )
         .unwrap();
 
         assert!(matches!(
             config.detection,
-            DetectionModel::KoharuLayoutRFDetrSeg2XL(config)
-                if config.text_threshold == Some(0.25)
-                    && config.bubble_threshold == Some(0.45)
-                    && config.panel_threshold == Some(0.55)
+            DetectionModel::KoharuLayout3(config)
+                if config.accept_dinov3_license
+                    && config.text_threshold == Some(0.25)
+                    && config.onomatopoeia_threshold == Some(0.40)
+                    && config.bubble_threshold == Some(0.50)
+                    && config.panel_threshold == Some(0.45)
         ));
     }
 
     #[test]
     fn round_trips_model_settings_under_their_stage() {
         let config = PipelineConfig {
-            detection: DetectionModel::KoharuLayoutRFDetrSeg2XL(KoharuLayoutRFDetrSeg2XLConfig {
+            detection: DetectionModel::KoharuLayout3(KoharuLayout3Config {
+                accept_dinov3_license: true,
                 text_threshold: Some(0.25),
                 ..Default::default()
             }),
@@ -184,7 +183,8 @@ mod tests {
             inpainting: InpaintingModel::LaMa {},
         };
         let document = toml::to_string(&config).unwrap();
-        assert!(document.contains("[detection]\nmodel = \"koharu-layout-rfdetr-seg-2xl\""));
+        assert!(document.contains("[detection]\nmodel = \"koharu-layout-3\""));
+        assert!(document.contains("accept_dinov3_license = true"));
         assert!(document.contains("text_threshold = 0.25"));
         assert!(document.contains("[ocr]\nmodel = \"hayai-ocr\""));
         assert!(document.contains("[translation]"));

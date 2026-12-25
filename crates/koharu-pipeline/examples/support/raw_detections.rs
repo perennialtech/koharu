@@ -9,9 +9,8 @@ use flate2::bufread::MultiGzDecoder;
 use image::{GrayImage, imageops};
 use koharu_ml::{
     comic_text_bubble_detector::{ComicTextBubbleDetection, ComicTextBubbleLabel},
-    koharu_layout_rfdetr_seg_2xl::{
-        KoharuLayoutDetection, KoharuLayoutDetections, KoharuLayoutMask,
-    },
+    koharu_layout_3::{KoharuLayoutDetection, KoharuLayoutDetections, KoharuLayoutMask},
+    manga_panel_detector::MangaPanelDetection,
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,8 +75,7 @@ impl From<&KoharuLayoutMask> for RleMask {
 }
 
 #[derive(Deserialize)]
-struct RawRfdetrDetection {
-    label_id: usize,
+struct RawLayoutDetection {
     label: String,
     score: f32,
     bbox: [f32; 4],
@@ -93,12 +91,22 @@ struct RawOgkaluDetection {
 }
 
 #[derive(Deserialize)]
+struct RawPanelDetection {
+    score: f32,
+    bbox: [f32; 4],
+}
+
+#[derive(Deserialize)]
 pub struct RawDumpLine {
     pub image_id: u64,
     pub file_name: String,
     pub image_width: u32,
     pub image_height: u32,
-    rfdetr: Vec<RawRfdetrDetection>,
+    #[serde(default)]
+    layout: Vec<RawLayoutDetection>,
+    #[serde(default)]
+    panels: Vec<RawPanelDetection>,
+    #[serde(default)]
     ogkalu: Vec<RawOgkaluDetection>,
 }
 
@@ -107,7 +115,11 @@ impl RawDumpLine {
         self,
         scale: f32,
         (page_w, page_h): (u32, u32),
-    ) -> Result<(KoharuLayoutDetections, Vec<ComicTextBubbleDetection>)> {
+    ) -> Result<(
+        KoharuLayoutDetections,
+        Vec<MangaPanelDetection>,
+        Vec<ComicTextBubbleDetection>,
+    )> {
         let scale_bbox = |bbox: [f32; 4]| {
             if scale == 1.0 {
                 return bbox;
@@ -121,7 +133,7 @@ impl RawDumpLine {
             ]
         };
         let detections = self
-            .rfdetr
+            .layout
             .into_iter()
             .map(|raw| {
                 ensure!(
@@ -165,15 +177,24 @@ impl RawDumpLine {
                     area = mask.pixels.iter().filter(|&&p| p != 0).count() as u32;
                 }
                 Ok(KoharuLayoutDetection {
-                    label_id: raw.label_id,
                     label: raw.label,
                     score: raw.score,
                     bbox: scale_bbox(raw.bbox),
                     area,
                     mask: mask.into(),
+                    stroke_mask: None,
+                    outline_mask: None,
                 })
             })
             .collect::<Result<_>>()?;
+        let panels = self
+            .panels
+            .into_iter()
+            .map(|raw| MangaPanelDetection {
+                score: raw.score,
+                bbox: scale_bbox(raw.bbox),
+            })
+            .collect();
         let comic = self
             .ogkalu
             .into_iter()
@@ -197,6 +218,7 @@ impl RawDumpLine {
                 image_height: page_h,
                 detections,
             },
+            panels,
             comic,
         ))
     }

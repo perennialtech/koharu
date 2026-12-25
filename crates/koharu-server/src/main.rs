@@ -11,7 +11,7 @@ use std::{future::Future, io::Write, net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use koharu_pipeline::PipelineConfig;
+use koharu_pipeline::{DetectionModel, PipelineConfig};
 use koharu_translator::{Provider, ProvidersConfig};
 use tracing_subscriber::EnvFilter;
 use url::Url;
@@ -75,6 +75,16 @@ struct Arguments {
     )]
     concurrency: u16,
 
+    /// Accept Meta's DINOv3 License before downloading or loading koharu-layout-3
+    /// weights (https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md).
+    #[arg(
+        long,
+        env = "KOHARU_ACCEPT_DINOV3_LICENSE",
+        action = clap::ArgAction::SetTrue,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    accept_dinov3_license: bool,
+
     /// Run as the model worker. The server starts it with this flag.
     #[arg(long, hide = true)]
     worker: bool,
@@ -83,6 +93,8 @@ struct Arguments {
 impl Arguments {
     fn configs(&self) -> Result<(PipelineConfig, ProvidersConfig)> {
         let mut pipeline = PipelineConfig::default();
+        let DetectionModel::KoharuLayout3(ref mut detection) = pipeline.detection;
+        detection.accept_dinov3_license = self.accept_dinov3_license;
         let providers = ProvidersConfig {
             deeplx_base_url: self.deeplx_base_url.clone(),
             openai_compatible_base_url: self.openai_compatible_base_url.clone(),
@@ -141,6 +153,7 @@ fn main() {
 }
 
 async fn serve(arguments: Arguments) -> Result<()> {
+    koharu_ml::koharu_layout_3::require_dinov3_license(arguments.accept_dinov3_license)?;
     let (pipeline_config, provider_config) = arguments.configs()?;
     let engines = api::Engines {
         providers: provider_config,
@@ -327,6 +340,19 @@ mod tests {
             config.translation.engines,
             [Provider::GoogleWeb, Provider::MicrosoftEdge]
         );
+        assert!(matches!(
+            config.detection,
+            DetectionModel::KoharuLayout3(ref settings) if !settings.accept_dinov3_license
+        ));
+    }
+
+    #[test]
+    fn cli_accepts_dinov3_license_flag() {
+        let (config, _) = configs(&["--accept-dinov3-license"]).unwrap();
+        assert!(matches!(
+            config.detection,
+            DetectionModel::KoharuLayout3(ref settings) if settings.accept_dinov3_license
+        ));
     }
 
     #[test]
@@ -352,6 +378,38 @@ mod tests {
                 Provider::OpenAiCompatible
             ]
         );
+    }
+
+    #[test]
+    fn accept_dinov3_license_flag_and_env_accept_boolish_values() {
+        const CHILD: &str = "KOHARU_DINOV3_ENV_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let parsed = Arguments::try_parse_from(["koharu-server"]).unwrap();
+            assert!(parsed.accept_dinov3_license);
+            return;
+        }
+        let default = Arguments::try_parse_from(["koharu-server"]).unwrap();
+        assert!(!default.accept_dinov3_license);
+        let flagged =
+            Arguments::try_parse_from(["koharu-server", "--accept-dinov3-license"]).unwrap();
+        assert!(flagged.accept_dinov3_license);
+
+        for value in ["1", "true"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::accept_dinov3_license_flag_and_env_accept_boolish_values",
+                ])
+                .env(CHILD, "1")
+                .env("KOHARU_ACCEPT_DINOV3_LICENSE", value)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "KOHARU_ACCEPT_DINOV3_LICENSE={value} failed: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
     }
 
     #[test]

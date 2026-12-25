@@ -11,8 +11,7 @@ use image::DynamicImage;
 use koharu_scene::{Edit, EntityId, Generation, Patch, ProducerId, Snapshot};
 
 pub use detection::{
-    DetectionFusionConfig, FusedDetectionLayout, GlyphClaimCounts, InferredTypography,
-    KoharuLayoutRFDetrSeg2XLConfig, LayoutItem, ReplayedDetectionPage, fuse_detections,
+    InferredTypography, KoharuLayout3Config, LayoutItem, ReplayedDetectionPage,
     replay_detection_page,
 };
 pub use ocr::{ReplayedOcrCrop, replay_ocr_crops};
@@ -143,12 +142,7 @@ mod tests {
 
         assert_eq!(
             Stage::ALL.map(|stage| stages.processor(stage).model()),
-            [
-                "koharu-layout-rfdetr-seg-2xl",
-                "hayai-ocr",
-                "translator",
-                "lama",
-            ]
+            ["koharu-layout-3", "hayai-ocr", "translator", "lama",]
         );
     }
 

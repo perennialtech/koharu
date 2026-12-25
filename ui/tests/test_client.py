@@ -91,7 +91,7 @@ def test_submit_streams_sse_and_downloads_png():
                 {
                     "stage": "detection",
                     "status": "completed" if completed >= 1 else "pending",
-                    "model": "rfdetr" if completed >= 1 else None,
+                    "model": "koharu-layout-3" if completed >= 1 else None,
                     "elapsed_ms": 42 if completed >= 1 else None,
                 }
             ],

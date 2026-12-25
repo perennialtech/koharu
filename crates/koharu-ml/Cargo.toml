@@ -15,7 +15,6 @@ publish.workspace = true
 koharu-runtime = { workspace = true }
 koharu-tensorrt = { workspace = true }
 koharu-torch = { workspace = true }
-ab_glyph = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 image = { workspace = true }
@@ -37,8 +36,4 @@ criterion = { workspace = true }
 
 [[bench]]
 name = "lama"
-harness = false
-
-[[bench]]
-name = "koharu_layout_rfdetr_seg_2xl"
 harness = false
