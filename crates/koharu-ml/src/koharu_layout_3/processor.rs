@@ -338,8 +338,8 @@ pub(super) fn preprocess(
         .enumerate()
         .for_each(|(y, (((((xr, xg), xb), yr), yg), yb))| {
             let row = &pad_slice[y * bw * 3..(y + 1) * bw * 3];
-            for (col, p) in row.chunks_exact(3).enumerate() {
-                let (r, g, b) = (usize::from(p[0]), usize::from(p[1]), usize::from(p[2]));
+            for (col, &[r, g, b]) in row.as_chunks::<3>().0.iter().enumerate() {
+                let (r, g, b) = (usize::from(r), usize::from(g), usize::from(b));
                 xr[col] = lut_f32[0][r];
                 xg[col] = lut_f32[1][g];
                 xb[col] = lut_f32[2][b];
@@ -360,10 +360,10 @@ pub(super) fn preprocess(
         .enumerate()
         .for_each(|(y, ((vr, vg), vb))| {
             let row = &vit_slice[y * vw * 3..(y + 1) * vw * 3];
-            for (col, p) in row.chunks_exact(3).enumerate() {
-                vr[col] = lut_half[0][usize::from(p[0])];
-                vg[col] = lut_half[1][usize::from(p[1])];
-                vb[col] = lut_half[2][usize::from(p[2])];
+            for (col, &[r, g, b]) in row.as_chunks::<3>().0.iter().enumerate() {
+                vr[col] = lut_half[0][usize::from(r)];
+                vg[col] = lut_half[1][usize::from(g)];
+                vb[col] = lut_half[2][usize::from(b)];
             }
         });
 
