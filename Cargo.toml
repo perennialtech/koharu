@@ -84,7 +84,7 @@ jieba-rs = "0.11.0"
 pyvi = { git = "https://github.com/koharu-rs/pyvi", rev = "37f5c15eb69f14ddae55378278b53b31bbe93ebc" }
 fontique = { version = "0.12.0", features = ["fontconfig-dlopen"] }
 pollster = "1.0.1"
-vello = "0.11.0"
+vello = "0.12.1"
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "png", "text", "u8_pipeline", "multithreading"] }
 uuid = { version = "1.26.1", features = ["v4", "v7", "serde"] }
 fs4 = "1.1.0"
