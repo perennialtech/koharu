@@ -256,6 +256,11 @@ impl ExecutionContext {
         unsafe { sys::ktrt_context_set_device_memory(self.raw, memory, size) };
     }
 
+    pub(crate) fn runtime_cache_has_changes(&self) -> bool {
+        // SAFETY: the context is live.
+        unsafe { sys::ktrt_context_runtime_cache_has_changes(self.raw) != 0 }
+    }
+
     pub(crate) fn runtime_cache(&self) -> Result<Vec<u8>> {
         // SAFETY: the context is live.
         let blob = Blob(unsafe { sys::ktrt_context_runtime_cache(self.raw) });

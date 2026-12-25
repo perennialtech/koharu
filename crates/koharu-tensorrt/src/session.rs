@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use memmap2::Mmap;
 
 use crate::{
-    DeviceBuffer, ShapeRange, Stream, TensorInfo, cuda,
+    DeviceBuffer, Element, PinnedBuffer, ShapeRange, Stream, TensorInfo, cuda,
     engine::{self, Engine, ExecutionContext},
 };
 
@@ -222,15 +222,20 @@ impl Session {
         );
         // Kernels for fixed shapes are compiled with the context; save them
         // for the next process if anything new was compiled.
-        let compiled = context.runtime_cache()?;
-        if compiled != cached {
-            write_atomic(&cache_path, &compiled)?;
-        }
+        let saved = if context.runtime_cache_has_changes() {
+            let compiled = context.runtime_cache()?;
+            if compiled != cached {
+                write_atomic(&cache_path, &compiled)?;
+            }
+            compiled
+        } else {
+            cached
+        };
         let live = Live {
             context: Some(context),
             bound_memory: None,
             cache_path,
-            saved: compiled,
+            saved,
             last_new_shape: None,
             saving: false,
         };
@@ -268,6 +273,40 @@ impl Session {
     /// Runs the model on `stream` and returns once the outputs are written.
     /// Every engine tensor must be bound exactly once.
     pub fn run(&mut self, bindings: &[Binding<'_>], stream: &Stream) -> Result<()> {
+        self.run_inner(
+            bindings,
+            stream,
+            None::<(&DeviceBuffer, &mut PinnedBuffer<u8>, usize)>,
+        )
+    }
+
+    /// Runs the model on `stream`, enqueues an asynchronous download of
+    /// `download_count` elements from `download_src` into `download_dst`, and
+    /// synchronizes `stream` once after both complete.
+    pub fn run_and_download<T: Element>(
+        &mut self,
+        bindings: &[Binding<'_>],
+        download_src: &DeviceBuffer,
+        download_dst: &mut PinnedBuffer<T>,
+        download_count: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        self.run_inner(
+            bindings,
+            stream,
+            Some((download_src, download_dst, download_count)),
+        )
+    }
+
+    fn run_inner<T: Element>(
+        &mut self,
+        bindings: &[Binding<'_>],
+        stream: &Stream,
+        download: Option<(&DeviceBuffer, &mut PinnedBuffer<T>, usize)>,
+    ) -> Result<()> {
+        if let Some((src, dst, count)) = &download {
+            cuda::checked_transfer_bytes::<T>(*count, dst.len(), src.len())?;
+        }
         cuda::set_device(self.device)?;
         let needed = usize::try_from(self.engine.device_memory().max(0))?;
         let scratch_arc = device_scratch(self.device);
@@ -396,10 +435,20 @@ impl Session {
         // SAFETY: every tensor is bound to a large enough live buffer and the
         // stream is live; the borrows outlast the synchronization.
         let enqueued = unsafe { context.enqueue(stream.raw()) };
-        // A failed enqueue may still have submitted work on the stream.
+        let downloaded = if enqueued.is_ok() {
+            if let Some((src, dst, count)) = download {
+                src.download_pinned_async(dst, count, stream)
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        // A failed enqueue or download may still have submitted work on the stream.
         let synchronized = stream.synchronize();
         drop(scratch);
         enqueued?;
+        downloaded?;
         synchronized?;
 
         if self.shape_tracker.should_recycle() {
@@ -509,6 +558,9 @@ impl Live {
         let Some(context) = self.context.as_ref() else {
             return;
         };
+        if !context.runtime_cache_has_changes() {
+            return;
+        }
         let result = context.runtime_cache().and_then(|bytes| {
             if bytes != self.saved {
                 write_atomic(&self.cache_path, &bytes)?;

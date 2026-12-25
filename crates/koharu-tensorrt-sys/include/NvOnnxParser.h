@@ -44,9 +44,6 @@ namespace nvonnxparser
 
 //! \return the numerical value of the highest-valued enumerator for type T.
 //! It must be specialized for each enum type that uses it.
-//! {$nv-internal-release begin}
-//! \note This is different from nvinfer1::EnumMax<T>(), which is one more than that.
-//! {$nv-internal-release end}
 template <typename T>
 constexpr int32_t EnumMax() noexcept = delete;
 
@@ -87,8 +84,7 @@ constexpr int32_t EnumMax<ErrorCode>() noexcept
 //!
 //! \see IParser::setFlags() and IParser::getFlags()
 //!
-using OnnxParserFlags
-    = uint32_t;
+using OnnxParserFlags = uint32_t;
 
 enum class OnnxParserFlag : int32_t
 {
@@ -112,6 +108,8 @@ enum class OnnxParserFlag : int32_t
     //! performance. This flag is set to be OFF by default.
     kENABLE_PLUGIN_OVERRIDE = 3,
     //! Opportunistically rewrite or modify layers to make them more amenable to running on DLA.
+    //! Note: When this flag is ON, an INT64 ONNX graph output that the parser produces as INT32, such as TopK indices,
+    //! is INT32. Other INT64 graph outputs stay INT64.
     kADJUST_FOR_DLA = 4
 };
 
@@ -176,7 +174,7 @@ public:
     virtual int32_t localFunctionStackSize() const = 0;
 
 protected:
-    virtual ~IParserError() {}
+    virtual ~IParserError() = default;
 };
 
 class IRefitterObserver;
@@ -209,7 +207,7 @@ public:
     //! \see getNbErrors() getError()
     //!
     virtual bool parse(
-        void const* serialized_onnx_model, size_t serialized_onnx_model_size, const char* model_path = nullptr) noexcept
+        void const* serialized_onnx_model, size_t serialized_onnx_model_size, char const* model_path = nullptr) noexcept
         = 0;
 
     //!
@@ -233,7 +231,7 @@ public:
     //!
     //! \param op_name The name of the ONNX operator to check for support
     //!
-    virtual bool supportsOperator(const char* op_name) const noexcept = 0;
+    virtual bool supportsOperator(char const* op_name) const noexcept = 0;
 
     //!
     //!\brief Get the number of errors that occurred during prior calls to
@@ -353,7 +351,8 @@ public:
     //! \return true if the model is supported
     //!
     virtual bool supportsModelV2(
-        void const* serializedOnnxModel, size_t serializedOnnxModelSize, char const* modelPath = nullptr) noexcept = 0;
+        void const* serializedOnnxModel, size_t serializedOnnxModelSize, char const* modelPath = nullptr) noexcept
+        = 0;
 
     //!
     //! \brief Get the number of subgraphs. Calling this function before calling \p supportsModelV2 results in undefined
@@ -403,7 +402,8 @@ public:
     //! \see getNbErrors() getError()
     //!
     virtual bool loadModelProto(
-        void const* serializedOnnxModel, size_t serializedOnnxModelSize, char const* modelPath = nullptr) noexcept = 0;
+        void const* serializedOnnxModel, size_t serializedOnnxModelSize, char const* modelPath = nullptr) noexcept
+        = 0;
 
     //!
     //! \brief Prompt the ONNX parser to load an initializer with user-provided binary data.
@@ -441,7 +441,7 @@ public:
     //!
     //! \return true if the IBuilderConfig was set successfully, false otherwise.
     //!
-    virtual bool setBuilderConfig(const nvinfer1::IBuilderConfig* const builderConfig) noexcept = 0;
+    virtual bool setBuilderConfig(nvinfer1::IBuilderConfig const* const builderConfig) noexcept = 0;
 
     //!
     //! \brief Set or clear an optional observer notified once per refittable weight during parsing.
@@ -683,7 +683,8 @@ public:
     //! \see getNbErrors() getError()
     //!
     virtual bool loadModelProto(
-        void const* serializedOnnxModel, size_t serializedOnnxModelSize, char const* modelPath = nullptr) noexcept = 0;
+        void const* serializedOnnxModel, size_t serializedOnnxModelSize, char const* modelPath = nullptr) noexcept
+        = 0;
 
     //!
     //! \brief Prompt the ONNX refitter to load an initializer with user-provided binary data.

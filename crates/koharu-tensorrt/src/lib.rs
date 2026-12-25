@@ -18,7 +18,7 @@ use anyhow::{Result, anyhow};
 use koharu_tensorrt_sys as sys;
 
 pub use self::{
-    cuda::{DeviceBuffer, Element, Stream},
+    cuda::{DeviceBuffer, Element, PinnedBuffer, Stream},
     engine::{DataType, ShapeRange, TensorInfo},
     session::{Binding, Session, release_scratch},
 };
