@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn deskew_keeps_the_tall_center_glyph_of_a_tilted_line() {
         use crate::stages::detection::rotated_rectangle_geometry;
-        use koharu_ml::koharu_layout_rfdetr_seg_2xl::{KoharuLayoutDetection, KoharuLayoutMask};
+        use koharu_ml::koharu_layout_3::{KoharuLayoutDetection, KoharuLayoutMask};
         for degrees in [-20.0_f32, 20.0] {
             let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
             let mut source = RgbImage::from_pixel(120, 80, Rgb([255; 3]));
@@ -648,12 +648,13 @@ mod tests {
                 }
             }
             let text = KoharuLayoutDetection {
-                label_id: 0,
                 label: "text".into(),
                 score: 0.9,
                 bbox: [10., 20., 110., 60.],
                 area: mask.pixels.iter().filter(|p| **p != 0).count() as u32,
                 mask: mask.into(),
+                stroke_mask: None,
+                outline_mask: None,
             };
             let geometry = rotated_rectangle_geometry(&text, degrees);
             let (top, bottom) = (geometry.points[0], geometry.points[3]);
@@ -1067,8 +1068,8 @@ mod tests {
 
     #[tokio::test]
     async fn replay_ocr_crops_matches_scene_prepare_targets_bit_for_bit() -> anyhow::Result<()> {
-        use crate::stages::detection::{DetectionFusionConfig, replay_detection_page};
-        use koharu_ml::koharu_layout_rfdetr_seg_2xl::{
+        use crate::stages::detection::replay_detection_page;
+        use koharu_ml::koharu_layout_3::{
             KoharuLayoutDetection, KoharuLayoutDetections, KoharuLayoutMask,
         };
 
@@ -1098,33 +1099,35 @@ mod tests {
             image_height: 90,
             detections: vec![
                 KoharuLayoutDetection {
-                    label_id: 0,
                     label: "text".into(),
                     score: 0.96,
                     bbox: [16., 16., 60., 48.],
                     area: 40 * 28,
                     mask: mask_box(18, 18, 40, 28).into(),
+                    stroke_mask: None,
+                    outline_mask: None,
                 },
                 KoharuLayoutDetection {
-                    label_id: 0,
                     label: "text".into(),
                     score: 0.94,
                     bbox: [48., 20., 94., 54.],
                     area: 42 * 30,
                     mask: mask_box(50, 22, 42, 30).into(),
+                    stroke_mask: None,
+                    outline_mask: None,
                 },
                 KoharuLayoutDetection {
-                    label_id: 1,
                     label: "onomatopoeia".into(),
                     score: 0.92,
                     bbox: [98., 53., 132., 82.],
                     area: 30 * 25,
                     mask: mask_box(100, 55, 30, 25).into(),
+                    stroke_mask: None,
+                    outline_mask: None,
                 },
             ],
         };
-        let replayed =
-            replay_detection_page(&source, layout, &[], 0.4, &DetectionFusionConfig::default());
+        let replayed = replay_detection_page(&source, layout, &[], &[], 0.5);
         let dynamic = DynamicImage::ImageRgb8(source.clone());
         let direct = super::replay_ocr_crops(&dynamic, &replayed)?;
         assert_eq!(direct.len(), 2, "onomatopoeia must not be exported");

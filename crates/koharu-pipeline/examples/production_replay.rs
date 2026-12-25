@@ -23,10 +23,9 @@ use image::{
     DynamicImage, ExtendedColorType, GrayImage, ImageFormat, RgbImage, codecs::jpeg::JpegEncoder,
     imageops,
 };
-use koharu_ml::koharu_layout_rfdetr_seg_2xl::KoharuLayoutMask;
+use koharu_ml::koharu_layout_3::KoharuLayoutMask;
 use koharu_pipeline::{
-    DetectionFusionConfig, InferredTypography, ReplayedDetectionPage, replay_detection_page,
-    replay_ocr_crops,
+    InferredTypography, ReplayedDetectionPage, replay_detection_page, replay_ocr_crops,
 };
 use koharu_scene::WritingMode;
 use rayon::prelude::*;
@@ -56,11 +55,9 @@ struct Args {
     /// Cap input records, including skipped images.
     #[arg(long)]
     max_pages: Option<usize>,
-    /// Filter comic detector bubbles during fusion. RF-DETR thresholds come from the dumps.
-    #[arg(long, default_value_t = 0.40)]
+    /// Filter comic detector bubbles during replay.
+    #[arg(long, default_value_t = 0.50)]
     bubble_threshold: f32,
-    #[arg(long, value_enum, default_value = "default")]
-    config: Fusion,
     #[arg(long, default_value = "unknown")]
     build_sha: String,
     /// Include crop-local row-major text and sound-effect mask runs, starting with background.
@@ -75,12 +72,6 @@ struct Args {
     /// Export production-parity OCR text crops (PNGs + crops.jsonl) into this directory.
     #[arg(long)]
     dump_ocr_crops: Option<PathBuf>,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Fusion {
-    Default,
-    Legacy,
 }
 
 #[derive(Clone, Copy, Serialize, ValueEnum)]
@@ -181,8 +172,6 @@ struct Region {
     reading_order: Option<usize>,
     mask_px: u32,
     empty_mask: bool,
-    competing_claim_px: u32,
-    cross_owner_cleanup_px: u32,
     stroke_edge_support: Option<f32>,
     non_text_edge_mass: Option<f32>,
     typo_none: bool,
@@ -267,10 +256,6 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 
-    let config = match args.config {
-        Fusion::Default => DetectionFusionConfig::default(),
-        Fusion::Legacy => DetectionFusionConfig::legacy(),
-    };
     let auditor = if args.render_audit {
         Some(RenderAuditor::new()?)
     } else {
@@ -328,7 +313,7 @@ async fn run(args: Args) -> Result<()> {
             }
             let records: Vec<_> = batch
                 .par_iter()
-                .map(|(_, line)| replay_line(line, &images, &args, &config))
+                .map(|(_, line)| replay_line(line, &images, &args))
                 .collect();
             let out = writer.stream();
             for ((number, _), record) in batch.iter().zip(records) {
@@ -401,7 +386,6 @@ fn replay_line<'a>(
     line: &str,
     images: &ImageDirectory<'_>,
     args: &'a Args,
-    config: &DetectionFusionConfig,
 ) -> Result<Option<ReplayedRecord<'a>>> {
     let started = Instant::now();
     let raw: RawDumpLine = serde_json::from_str(line).context("invalid raw detection record")?;
@@ -446,8 +430,8 @@ fn replay_line<'a>(
     let is_color = chromatic * 50 > image_area;
     let (image, scale) = args.perturb.apply(image)?;
     let (page_w, page_h) = image.dimensions();
-    let (layout, comic) = raw.into_detections(scale, (page_w, page_h))?;
-    let page = replay_detection_page(&image, layout, &comic, args.bubble_threshold, config);
+    let (layout, panels, comic) = raw.into_detections(scale, (page_w, page_h))?;
+    let page = replay_detection_page(&image, layout, &panels, &comic, args.bubble_threshold);
 
     let mut counts = Counts::default();
     let luma = page
@@ -521,8 +505,6 @@ fn replay_line<'a>(
                 reading_order,
                 mask_px,
                 empty_mask: mask_px == 0,
-                competing_claim_px: page.glyph_claims[id].competing_claim_px,
-                cross_owner_cleanup_px: page.glyph_claims[id].cross_owner_cleanup_px,
                 stroke_edge_support,
                 non_text_edge_mass,
                 typo_none: typo.is_none(),
@@ -764,7 +746,7 @@ mod tests {
                 "{}\n",
                 json!({
                     "image_id": id, "file_name": file_name, "image_width": 8, "image_height": 12,
-                    "rfdetr": [], "ogkalu": [],
+                    "layout": [], "panels": [], "ogkalu": [],
                 })
             )
         };
@@ -793,7 +775,6 @@ mod tests {
             batch_size: 1,
             max_pages: Some(3),
             bubble_threshold: 0.4,
-            config: Fusion::Default,
             build_sha: "test".to_owned(),
             emit_mask_rle: false,
             perturb: Perturb::None,
@@ -831,11 +812,12 @@ mod tests {
                 "{}",
                 json!({
                     "image_id": id, "file_name": "page.png", "image_width": 160, "image_height": 96,
-                    "rfdetr": [{
+                    "layout": [{
                         "label_id": 0, "label": "text", "score": 0.95,
                         "bbox": [26, 20, 136, 72], "area": 5720,
                         "mask": {"x": 26, "y": 20, "width": 110, "height": 52, "counts": [0, 5720]},
                     }],
+                    "panels": [],
                     "ogkalu": [],
                 })
             )?;
@@ -898,13 +880,14 @@ mod tests {
         image.save(dir.path().join("page.png"))?;
         let line = json!({
             "image_id": 4, "file_name": "page.png", "image_width": 32, "image_height": 24,
-            "rfdetr": [{
+            "layout": [{
                 "label_id": 0, "label": "text", "score": 0.95, "bbox": [8, 0, 16, 20], "area": 160,
                 "mask": {"x": 8, "y": 0, "width": 8, "height": 20, "counts": [0, 160]},
             }, {
                 "label_id": 3, "label": "panel", "score": 0.95, "bbox": [24, 16, 36, 24], "area": 96,
                 "mask": {"x": 24, "y": 16, "width": 12, "height": 8, "counts": [0, 96]},
             }],
+            "panels": [],
             "ogkalu": [{"label": "bubble", "score": 0.9, "bbox": [0, 0, 25, 22]}],
         }).to_string();
         for (perturb, scale, dims, panel_bbox, panel_mask) in [
@@ -919,7 +902,6 @@ mod tests {
                 batch_size: 1,
                 max_pages: None,
                 bubble_threshold: 0.4,
-                config: Fusion::Default,
                 build_sha: "test".to_owned(),
                 emit_mask_rle: true,
                 perturb,
@@ -928,8 +910,7 @@ mod tests {
             };
             let roots = vec![dir.path().to_owned()];
             let images = ImageDirectory::new(&roots);
-            let (page, _, _) =
-                replay_line(&line, &images, &args, &DetectionFusionConfig::default())?.unwrap();
+            let (page, _, _) = replay_line(&line, &images, &args)?.unwrap();
             assert_eq!(page.scale, scale);
             assert_eq!((page.page_w, page.page_h), dims);
             let panel = page.regions.iter().find(|r| r.label == "panel").unwrap();
@@ -1003,7 +984,7 @@ mod tests {
                 "{}\n",
                 json!({
                     "image_id": 42, "file_name": "page.png", "image_width": 120, "image_height": 80,
-                    "rfdetr": [{
+                    "layout": [{
                         "label_id": 0, "label": "text", "score": 0.96,
                         "bbox": [18, 18, 62, 52], "area": 1496,
                         "mask": {"x": 18, "y": 18, "width": 44, "height": 34, "counts": [0, 1496]},
@@ -1012,6 +993,7 @@ mod tests {
                         "bbox": [75, 20, 110, 60], "area": 1400,
                         "mask": {"x": 75, "y": 20, "width": 35, "height": 40, "counts": [0, 1400]},
                     }],
+                    "panels": [],
                     "ogkalu": [],
                 })
             ),
@@ -1026,7 +1008,6 @@ mod tests {
             batch_size: 4,
             max_pages: None,
             bubble_threshold: 0.4,
-            config: Fusion::Default,
             build_sha: "test".to_owned(),
             emit_mask_rle: false,
             perturb: Perturb::None,

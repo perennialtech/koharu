@@ -48,10 +48,10 @@ pub(crate) fn tensorrt_device(device: Device, minimum_capability: u32) -> Option
 ///
 /// On CUDA, intermediates are not planned into one preallocated block, and
 /// with [`Shapes::Fixed`] the device arena grows by what each allocation
-/// requests instead of by powers of two. Together they cut RF-DETR's peak
-/// VRAM on an RTX 3080 from 6.3 to 3.1 GiB with no measurable change in
-/// latency. [`Shapes::Dynamic`] keeps power-of-two growth: exact growth would
-/// add an arena region for each new largest shape, and regions never merge.
+/// requests instead of by powers of two. Together they cut fixed-shape peak
+/// VRAM roughly in half with no measurable change in latency.
+/// [`Shapes::Dynamic`] keeps power-of-two growth: exact growth would add an
+/// arena region for each new largest shape, and regions never merge.
 pub(crate) fn onnx_session(
     device: &Device,
     model: &Path,
