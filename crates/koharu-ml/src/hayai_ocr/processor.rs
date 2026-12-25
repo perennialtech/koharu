@@ -116,7 +116,7 @@ pub(super) fn preprocess(image: &DynamicImage, device: Device) -> Result<ImageIn
 
 /// Multi-tier patch budget (`128, 192, 256, 384, 512, 768, 1024`) matching
 /// `select_best_max_patches_v2` used to train our fine-tune
-/// (`perennialtech/hayai-ocr-v2.7-supernova-zh@19eb33e5`).
+/// (`perennialtech/hayai-ocr-v2.7-supernova-zh@8c7905b9`).
 ///
 /// Deliberate divergence from upstream `_select_best_max_patches`: upstream
 /// nests its `512` rule inside `!square` and caps at `512`, leaving square-ish
