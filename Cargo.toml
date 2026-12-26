@@ -20,7 +20,7 @@ publish = false
 [workspace.dependencies]
 anyhow = "1.0.104"
 fontique = { version = "0.12.0", features = ["fontconfig-dlopen"] }
-harfrust = "0.15.0"
+harfrust = "0.16.2"
 hypher = "0.1.8"
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 icu_properties = "2.3.0"
