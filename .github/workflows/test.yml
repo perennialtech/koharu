@@ -24,6 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --frozen --dev
       - run: ./scripts/check.sh lint
 
   test:
@@ -32,16 +37,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
       - name: Build tests and install runtime dependencies
         run: |
           (
             sudo rm -f /var/lib/man-db/auto-update
             sudo apt-get update -qq
             sudo apt-get install -y -qq --no-install-recommends \
-              libfontconfig1 libvulkan1 mesa-vulkan-drivers fonts-noto-cjk
+              libfontconfig1 fonts-noto-cjk
           ) &
           packages=$!
           cargo test --workspace --tests --no-run
+          uv sync --frozen --dev
           wait "$packages"
       - run: ./scripts/check.sh test
 

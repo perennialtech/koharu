@@ -1,0 +1,717 @@
+"""Hayai OCR v2.7 Supernova on TensorRT-RTX (BF16 static-KV ScatterElements).
+
+Exact Torch-free port of `crates/koharu-ml/src/hayai_ocr/{mod,config,processor,tensorrt}.rs`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import struct
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from koharu.runtime.hf import HuggingFaceFile, tensorrt_cache_dir
+from koharu.runtime.trt import DeviceBuffer, ShapeRange, Stream, TrtSession
+
+REPO = "perennialtech/hayai-ocr-v2.7-supernova-zh"
+REV = "8c7905b9a7adb0d8e4cfefeca6b0c367d901bab1"
+
+CONFIG_FILE = HuggingFaceFile(REPO, REV, "config.json")
+TOKENIZER_FILE = HuggingFaceFile(REPO, REV, "tokenizer.json")
+VISION_FILE = HuggingFaceFile(REPO, REV, "onnx/hayai-ocr-vision-bf16.onnx")
+DECODER_FILE = HuggingFaceFile(REPO, REV, "onnx/hayai-ocr-decoder-static-bf16.onnx")
+TABLES_FILE = HuggingFaceFile(REPO, REV, "onnx/hayai-ocr-tables.safetensors")
+
+SIGLIP_HIDDEN = 768
+PATCH_SIZE = 16
+POS_GRID = 16
+D_MODEL = 512
+N_LAYERS = 12
+KV_HEADS = 2
+HEAD_DIM = 64
+ROPE_HALF = HEAD_DIM // 2
+ROPE_AXIS_FREQS = ROPE_HALF // 2
+ROPE_THETA = 10_000.0
+DOWNSCALE = 2
+FLOW_HEADS = 8
+TEXT_ROPE_OFFSET = 64.0
+
+MIN_PATCHES = 64
+MAX_SCALE = 4.0
+MAX_BATCH = 12
+MAX_NEW_TOKENS = 256
+MAX_PATCHES = 1024
+MAX_MERGED = 512
+MAX_PREFILL_Q = MAX_MERGED + 1
+MIN_CAP = 64
+MAX_CAP = 768
+
+
+@dataclass(slots=True)
+class HostImageInput:
+    pixel_values: np.ndarray  # (patches, 768) float32
+    spatial_shape: tuple[int, int]  # (patch_h, patch_w)
+
+
+def select_cap(m_vision: int) -> int:
+    if m_vision <= 64:
+        return 320
+    if m_vision <= 256:
+        return 512
+    return MAX_CAP
+
+
+def target_size(height: int, width: int, patch_budget: int) -> tuple[int, int]:
+    """Upstream `_naflex_target_size` binary search."""
+    eps = 1e-5
+
+    def scaled(scale: float, size: int) -> int:
+        return max(PATCH_SIZE, math.ceil(size * scale / PATCH_SIZE) * PATCH_SIZE)
+
+    def search(low: float, high: float, limit: int) -> float:
+        while high - low >= eps:
+            mid = 0.5 * (low + high)
+            patches = (scaled(mid, height) // PATCH_SIZE) * (scaled(mid, width) // PATCH_SIZE)
+            if patches <= limit:
+                low = mid
+            else:
+                high = mid
+        return low
+
+    scale = search(eps, MAX_SCALE, patch_budget)
+    if (scaled(scale, height) // PATCH_SIZE) * (scaled(scale, width) // PATCH_SIZE) < MIN_PATCHES:
+        scale = search(scale, 100.0, min(MIN_PATCHES, patch_budget))
+    return scaled(scale, height), scaled(scale, width)
+
+
+def budget(height: int, width: int) -> int:
+    """Multi-tier v2 patch budget (`128..1024`) matching `select_best_max_patches_v2`."""
+    crop_h = float(max(height, 1))
+    crop_w = float(max(width, 1))
+
+    def tier(lim: int) -> tuple[int, float]:
+        th, tw = target_size(height, width, lim)
+        patches = (th // PATCH_SIZE) * (tw // PATCH_SIZE)
+        scale = min(th / crop_h, tw / crop_w)
+        return patches, scale
+
+    n128, s128 = tier(128)
+    n192, s192 = tier(192)
+    n256, s256 = tier(256)
+    n384, s384 = tier(384)
+    n512, s512 = tier(512)
+    n768, s768 = tier(768)
+    n1024, _ = tier(1024)
+    if n128 == n512:
+        return 128
+    aspect = max(crop_h, crop_w) / min(crop_h, crop_w)
+    wide = crop_w / crop_h
+    square = 0.77 <= wide <= 1.30
+    horizontal = wide > 1.30
+    if not square and (
+        (not horizontal and s128 >= 1.65 and aspect < 3.8)
+        or (horizontal and s128 >= 2.35 and aspect < 3.2)
+    ):
+        return 128
+    if n1024 > n768 and s768 < 0.88:
+        return 1024
+    if n768 > n512 and s512 < 0.90:
+        return 768
+    if n512 > n384 and (
+        s384 < 1.05 or (aspect >= 5.5 and s384 < 1.55) or (aspect >= 7.5 and s384 < 2.00)
+    ):
+        return 512
+    if n384 > n256 and (
+        s256 < 1.28
+        or (square and s256 < 2.20)
+        or (horizontal and s256 < 1.45)
+        or (aspect >= 3.8 and s256 < 1.75)
+        or (aspect >= 5.0 and s256 < 2.20)
+    ):
+        return 384
+    if n192 == n128:
+        return 128
+    if n256 == n192:
+        return 192
+    if not square and (
+        (not horizontal and s192 >= 1.55 and aspect < 3.6)
+        or (horizontal and s192 >= 1.85 and aspect < 3.0)
+    ):
+        return 192
+    return 256
+
+
+def preprocess_hayai_crop(image: Image.Image) -> HostImageInput:
+    """Resize with Pillow bilinear to v2 NaFlex budget and patchify to `[-1, 1]`."""
+    if image.width <= 0 or image.height <= 0:
+        raise ValueError("cannot recognize an empty image")
+    th, tw = target_size(image.height, image.width, budget(image.height, image.width))
+    ph, pw = th // PATCH_SIZE, tw // PATCH_SIZE
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    if rgb.size != (tw, th):
+        rgb = rgb.resize((tw, th), Image.Resampling.BILINEAR)
+    arr = np.asarray(rgb, dtype=np.float32) * (2.0 / 255.0) - 1.0  # (th, tw, 3)
+    patches = arr.reshape(ph, PATCH_SIZE, pw, PATCH_SIZE, 3).transpose(0, 2, 1, 3, 4)
+    flat = np.ascontiguousarray(patches.reshape(ph * pw, PATCH_SIZE * PATCH_SIZE * 3))
+    return HostImageInput(pixel_values=flat, spatial_shape=(ph, pw))
+
+
+def detect_repetition_loop(tokens: Sequence[int]) -> int | None:
+    """Detect degenerate repetition tail and return truncated length to keep."""
+    max_period = 24
+    length = len(tokens)
+    for period in range(1, max_period + 1):
+        if period == 1:
+            min_repeats, keep_copies = 16, 3
+        elif period <= 3:
+            min_repeats, keep_copies = 11, 1
+        elif period <= 5:
+            min_repeats, keep_copies = 8, 1
+        else:
+            min_repeats, keep_copies = 7, 1
+        if length < period * min_repeats:
+            continue
+        unit = tokens[length - period :]
+        repeats = 1
+        pos = length - period
+        while pos >= period and tokens[pos - period : pos] == unit:
+            repeats += 1
+            pos -= period
+        if repeats >= min_repeats:
+            return length - (repeats - keep_copies) * period
+    return None
+
+
+class HayaiTokenizer:
+    """Pure-Python ByteLevel BPE decoder matching `hayai_ocr/processor.rs::Tokenizer`."""
+
+    def __init__(self, data: dict) -> None:
+        if data["model"]["type"] != "BPE" or data["decoder"]["type"] != "ByteLevel":
+            raise ValueError("expected Hayai's byte-level BPE vocabulary")
+        vocab: dict[str, int] = dict(data["model"]["vocab"])
+        special: dict[str, int] = {}
+        for added in data["added_tokens"]:
+            if not added.get("special"):
+                raise ValueError("unexpected non-special added token")
+            content = added["content"]
+            tid = int(added["id"])
+            if content in vocab and vocab[content] != tid:
+                raise ValueError(f"conflicting ID for {content}")
+            vocab[content] = tid
+            if content in special:
+                raise ValueError(f"duplicate added token {content}")
+            special[content] = tid
+
+        escaped = 256
+        alphabet: dict[str, int] = {}
+        for byte in range(256):
+            if (33 <= byte <= 126) or (161 <= byte <= 172) or (174 <= byte <= 255):
+                ch = chr(byte)
+            else:
+                ch = chr(escaped)
+                escaped += 1
+            alphabet[ch] = byte
+
+        pieces: list[bytes | None] = [None] * len(vocab)
+        for token, tid in vocab.items():
+            if tid < 0 or tid >= len(pieces) or pieces[tid] is not None:
+                raise ValueError(f"invalid or duplicate Hayai token ID {tid}")
+            if token in special:
+                pieces[tid] = b""
+            else:
+                pieces[tid] = bytes(alphabet[ch] for ch in token)
+
+        self._pieces: list[bytes] = [p for p in pieces if p is not None]
+        self.bos_token_id = special["<bos>"]
+        self.eos_token_id = special["<eos>"]
+        self.pad_token_id = special["<pad>"]
+
+    @classmethod
+    def from_file(cls, path: Path) -> HayaiTokenizer:
+        return cls(json.loads(path.read_text(encoding="utf-8")))
+
+    def __len__(self) -> int:
+        return len(self._pieces)
+
+    def decode(self, token_ids: Sequence[int]) -> str:
+        buf = bytearray()
+        n = len(self._pieces)
+        for tid in token_ids:
+            if tid < 0 or tid >= n:
+                raise ValueError(f"invalid Hayai token ID {tid}")
+            buf.extend(self._pieces[tid])
+        return buf.decode("utf-8", errors="replace")
+
+
+def gather_blocks(
+    spatial_shapes: Sequence[tuple[int, int]],
+    merged: Sequence[tuple[int, int]],
+    patches: int,
+    length: int,
+) -> np.ndarray:
+    r = DOWNSCALE
+    out = np.empty((len(spatial_shapes), length, r * r), dtype=np.int64)
+    tokens = np.arange(length, dtype=np.int64)
+    for row, ((h, w), (_, mw)) in enumerate(zip(spatial_shapes, merged, strict=True)):
+        stride = max(mw, 1)
+        ty = tokens // stride
+        tx = tokens % stride
+        idx = 0
+        for dy in range(r):
+            sy = np.clip(ty * r + dy, 0, h - 1)
+            for dx in range(r):
+                sx = np.clip(tx * r + dx, 0, w - 1)
+                out[row, :, idx] = row * patches + sy * w + sx
+                idx += 1
+    return np.ascontiguousarray(out)
+
+
+def mix_indices(merged: Sequence[tuple[int, int]], length: int) -> np.ndarray:
+    out = np.empty((len(merged), length, 9), dtype=np.int64)
+    tokens = np.arange(length, dtype=np.int64)
+    for row, (h, w) in enumerate(merged):
+        last_y = max(h - 1, 0)
+        last_x = max(w - 1, 0)
+        stride = max(w, 1)
+        ty = tokens // stride
+        tx = tokens % stride
+        ys = (np.maximum(ty - 1, 0), np.minimum(ty, last_y), np.minimum(ty + 1, last_y))
+        xs = (np.maximum(tx - 1, 0), np.minimum(tx, last_x), np.minimum(tx + 1, last_x))
+        idx = 0
+        for sy in ys:
+            for sx in xs:
+                out[row, :, idx] = row * length + sy * w + sx
+                idx += 1
+    return np.ascontiguousarray(out)
+
+
+def expand_dual_causal_mask(merged: Sequence[tuple[int, int]], length: int) -> np.ndarray:
+    half = FLOW_HEADS // 2
+    out = np.full((len(merged), FLOW_HEADS, length, length), -np.inf, dtype=np.float32)
+    q = np.arange(length, dtype=np.int64)[:, None]
+    k = np.arange(length, dtype=np.int64)[None, :]
+    for row, (h, w) in enumerate(merged):
+        h_c = max(h, 1)
+        w_c = max(w, 1)
+        valid = h_c * w_c
+        horiz = ((q >= k) & (k < valid)) | ((q >= valid) & (k == 0))
+        rank_q = (w_c - 1 - q % w_c) * h_c + q // w_c
+        rank_k = (w_c - 1 - k % w_c) * h_c + k // w_c
+        vert = ((rank_q >= rank_k) & (k < valid)) | ((q >= valid) & (k == 0))
+        out[row, :half] = np.where(horiz, 0.0, -np.inf)
+        out[row, half:] = np.where(vert, 0.0, -np.inf)
+    return np.ascontiguousarray(out)
+
+
+def aa_bilinear_weights(in_size: int, out_size: int) -> np.ndarray:
+    """Dense `[out_size, in_size]` antialiased bilinear matrix matching PyTorch."""
+    scale = in_size / out_size
+    support = max(scale, 1.0)
+    invscale = (1.0 / scale) if scale >= 1.0 else 1.0
+    mat = np.zeros((out_size, in_size), dtype=np.float32)
+    for i in range(out_size):
+        center = scale * (i + 0.5)
+        xmin = max(0, math.floor(center - support + 0.5))
+        xmax = max(0, min(in_size, math.floor(center + support + 0.5)))
+        taps = []
+        for x in range(xmin, xmax):
+            w = max(0.0, 1.0 - abs((x + 0.5 - center) * invscale))
+            if w > 0.0:
+                taps.append((x, w))
+        inv = 1.0 / max(sum(w for _, w in taps), 1e-12)
+        for x, w in taps:
+            mat[i, x] = w * inv
+    return mat
+
+
+def interpolate_pos_embeddings(table: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Interpolate `[16, 16, 768]` position embeddings to `[height * width, 768]`."""
+    if height == POS_GRID and width == POS_GRID:
+        return table.reshape(POS_GRID * POS_GRID, SIGLIP_HIDDEN)
+    wx = aa_bilinear_weights(POS_GRID, width)  # (width, 16)
+    wy = aa_bilinear_weights(POS_GRID, height)  # (height, 16)
+    grid = table.reshape(POS_GRID, POS_GRID, SIGLIP_HIDDEN)
+    horiz = np.einsum("ox,yxc->yoc", wx, grid)
+    out = np.einsum("oy,yxc->oxc", wy, horiz)
+    return np.ascontiguousarray(out.reshape(height * width, SIGLIP_HIDDEN), dtype=np.float32)
+
+
+def build_prefill_mask(merged: Sequence[tuple[int, int]], m_vision: int, cap: int) -> np.ndarray:
+    q = m_vision + 1
+    mask = np.full((len(merged), 1, q, cap), -np.inf, dtype=np.float32)
+    for row, (h, w) in enumerate(merged):
+        valid = h * w
+        mask[row, 0, :, :valid] = 0.0
+        mask[row, 0, m_vision, m_vision] = 0.0
+    return np.ascontiguousarray(mask)
+
+
+def _load_tables(path: Path, vocab_size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Read `position_embedding` (F32) and `token_embeddings` (BF16 as uint16) without torch."""
+    raw = path.read_bytes()
+    header_len = struct.unpack_from("<Q", raw, 0)[0]
+    header = json.loads(raw[8 : 8 + header_len].decode("utf-8"))
+    data_off = 8 + header_len
+
+    pos_meta = header["position_embedding"]
+    if pos_meta["dtype"] != "F32" or pos_meta["shape"] != [POS_GRID * POS_GRID, SIGLIP_HIDDEN]:
+        raise RuntimeError(f"unexpected position_embedding tensor: {pos_meta}")
+    p0, p1 = pos_meta["data_offsets"]
+    pos = np.frombuffer(raw, dtype="<f4", count=(p1 - p0) // 4, offset=data_off + p0).copy()
+    pos = pos.reshape(POS_GRID, POS_GRID, SIGLIP_HIDDEN)
+
+    tok_meta = header["token_embeddings"]
+    if tok_meta["dtype"] != "BF16" or tok_meta["shape"] != [vocab_size, D_MODEL]:
+        raise RuntimeError(f"unexpected token_embeddings tensor: {tok_meta}")
+    t0, t1 = tok_meta["data_offsets"]
+    tok = np.frombuffer(raw, dtype="<u2", count=(t1 - t0) // 2, offset=data_off + t0).copy()
+    tok = tok.reshape(vocab_size, D_MODEL)
+    return pos, tok
+
+
+class HayaiOcr:
+    """TensorRT-RTX static-KV Hayai OCR v2.7 Supernova engine."""
+
+    def __init__(self, device: int = 0, stream: Stream | None = None) -> None:
+        cfg_path = CONFIG_FILE.resolve()
+        tok_path = TOKENIZER_FILE.resolve()
+        vision_path = VISION_FILE.resolve()
+        decoder_path = DECODER_FILE.resolve()
+        tables_path = TABLES_FILE.resolve()
+
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        vocab_size = int(cfg["vocab_size"])
+        self.tokenizer = HayaiTokenizer.from_file(tok_path)
+        if len(self.tokenizer) != vocab_size:
+            raise RuntimeError(
+                f"Hayai OCR vocabulary has {len(self.tokenizer)} entries, expected {vocab_size}"
+            )
+        if (
+            int(cfg["d_model"]) != D_MODEL
+            or int(cfg["n_layers"]) != N_LAYERS
+            or int(cfg["d_vision"]) != SIGLIP_HIDDEN
+        ):
+            raise RuntimeError("Hayai OCR config dimensions do not match TRT export")
+
+        self._vocab_size = vocab_size
+        self._pos_emb, self._tok_emb = _load_tables(tables_path, vocab_size)
+
+        ln_theta = math.log(ROPE_THETA)
+        self._inv_freq = np.array(
+            [math.exp(-((k * 2) / ROPE_HALF) * ln_theta) for k in range(ROPE_AXIS_FREQS)],
+            dtype=np.float32,
+        )
+        steps = np.arange(MAX_NEW_TOKENS + 1, dtype=np.float32) + np.float32(TEXT_ROPE_OFFSET)
+        angles = steps[:, None] * self._inv_freq[None, :]
+        self._text_cos = np.ascontiguousarray(
+            np.concatenate([np.cos(angles), np.cos(angles)], axis=-1), dtype=np.float32
+        )
+        self._text_sin = np.ascontiguousarray(
+            np.concatenate([np.sin(angles), np.sin(angles)], axis=-1), dtype=np.float32
+        )
+
+        b_opt = min(4, MAX_BATCH)
+        b_max = MAX_BATCH
+        self._owns_stream = stream is None
+        self._stream = stream or Stream(device)
+        self._vision = TrtSession(
+            vision_path,
+            tensorrt_cache_dir("hayai-ocr-vision"),
+            device=device,
+            ranges=(
+                ShapeRange(
+                    "pixel_values",
+                    (1, 1, SIGLIP_HIDDEN),
+                    (b_opt, 256, SIGLIP_HIDDEN),
+                    (b_max, MAX_PATCHES, SIGLIP_HIDDEN),
+                ),
+                ShapeRange(
+                    "pos_embeds",
+                    (1, 1, SIGLIP_HIDDEN),
+                    (b_opt, 256, SIGLIP_HIDDEN),
+                    (b_max, MAX_PATCHES, SIGLIP_HIDDEN),
+                ),
+                ShapeRange(
+                    "vision_attn_mask", (1, 1, 1, 1), (b_opt, 1, 1, 256), (b_max, 1, 1, MAX_PATCHES)
+                ),
+                ShapeRange("gather_blocks", (1, 1, 4), (b_opt, 64, 4), (b_max, MAX_MERGED, 4)),
+                ShapeRange("mix_indices", (1, 1, 9), (b_opt, 64, 9), (b_max, MAX_MERGED, 9)),
+                ShapeRange(
+                    "dual_causal_mask",
+                    (1, FLOW_HEADS, 1, 1),
+                    (b_opt, FLOW_HEADS, 64, 64),
+                    (b_max, FLOW_HEADS, MAX_MERGED, MAX_MERGED),
+                ),
+            ),
+        )
+
+        def _decoder_ranges(q_opt: int, q_max: int) -> tuple[ShapeRange, ...]:
+            return (
+                ShapeRange(
+                    "hidden_in", (1, 1, D_MODEL), (b_opt, q_opt, D_MODEL), (b_max, q_max, D_MODEL)
+                ),
+                ShapeRange(
+                    "depth_residuals",
+                    (N_LAYERS, 1, 1, D_MODEL),
+                    (N_LAYERS, b_opt, q_opt, D_MODEL),
+                    (N_LAYERS, b_max, q_max, D_MODEL),
+                ),
+                ShapeRange(
+                    "cos", (1, 1, ROPE_HALF), (b_opt, q_opt, ROPE_HALF), (b_max, q_max, ROPE_HALF)
+                ),
+                ShapeRange(
+                    "sin", (1, 1, ROPE_HALF), (b_opt, q_opt, ROPE_HALF), (b_max, q_max, ROPE_HALF)
+                ),
+                ShapeRange(
+                    "attn_mask",
+                    (1, 1, 1, MIN_CAP),
+                    (b_opt, 1, q_opt, 320),
+                    (b_max, 1, q_max, MAX_CAP),
+                ),
+                ShapeRange(
+                    "past_k",
+                    (N_LAYERS, 1, KV_HEADS, MIN_CAP, HEAD_DIM),
+                    (N_LAYERS, b_opt, KV_HEADS, 320, HEAD_DIM),
+                    (N_LAYERS, b_max, KV_HEADS, MAX_CAP, HEAD_DIM),
+                ),
+                ShapeRange(
+                    "past_v",
+                    (N_LAYERS, 1, KV_HEADS, MIN_CAP, HEAD_DIM),
+                    (N_LAYERS, b_opt, KV_HEADS, 320, HEAD_DIM),
+                    (N_LAYERS, b_max, KV_HEADS, MAX_CAP, HEAD_DIM),
+                ),
+                ShapeRange("write_pos", (1, 1), (b_opt, q_opt), (b_max, q_max)),
+            )
+
+        self._decoder_prefill = TrtSession(
+            decoder_path,
+            tensorrt_cache_dir("hayai-ocr-decoder-static-prefill"),
+            device=device,
+            ranges=_decoder_ranges(65, MAX_PREFILL_Q),
+        )
+        self._decoder_step = TrtSession(
+            decoder_path,
+            tensorrt_cache_dir("hayai-ocr-decoder-static-step"),
+            device=device,
+            ranges=_decoder_ranges(1, 1),
+        )
+
+    def inference(self, images: Sequence[Image.Image]) -> list[str]:
+        if not images:
+            return []
+        preprocessed = [preprocess_hayai_crop(img) for img in images]
+        order = sorted(
+            range(len(preprocessed)),
+            key=lambda i: preprocessed[i].spatial_shape[0] * preprocessed[i].spatial_shape[1],
+        )
+        texts = [""] * len(images)
+        for start in range(0, len(order), MAX_BATCH):
+            chunk = order[start : start + MAX_BATCH]
+            batch = [preprocessed[i] for i in chunk]
+            token_ids = self._generate_batch(batch)
+            for orig_idx, ids in zip(chunk, token_ids, strict=True):
+                texts[orig_idx] = self.tokenizer.decode(ids)
+        return texts
+
+    def _build_prefill_rope(
+        self, merged: Sequence[tuple[int, int]], m_vision: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        q = m_vision + 1
+        cos = np.ones((len(merged), q, ROPE_HALF), dtype=np.float32)
+        sin = np.zeros((len(merged), q, ROPE_HALF), dtype=np.float32)
+        for row, (h, w) in enumerate(merged):
+            yy, xx = np.mgrid[0:h, 0:w]
+            ay = yy.reshape(-1, 1).astype(np.float32) * self._inv_freq[None, :]
+            ax = xx.reshape(-1, 1).astype(np.float32) * self._inv_freq[None, :]
+            n_vis = h * w
+            cos[row, :n_vis, :ROPE_AXIS_FREQS] = np.cos(ay)
+            sin[row, :n_vis, :ROPE_AXIS_FREQS] = np.sin(ay)
+            cos[row, :n_vis, ROPE_AXIS_FREQS:] = np.cos(ax)
+            sin[row, :n_vis, ROPE_AXIS_FREQS:] = np.sin(ax)
+            cos[row, m_vision] = self._text_cos[0]
+            sin[row, m_vision] = self._text_sin[0]
+        return np.ascontiguousarray(cos), np.ascontiguousarray(sin)
+
+    def _generate_batch(self, inputs: Sequence[HostImageInput]) -> list[list[int]]:
+        rows = len(inputs)
+        spatial_shapes = [inp.spatial_shape for inp in inputs]
+        patches = max(h * w for h, w in spatial_shapes)
+        merged = [
+            ((h + DOWNSCALE - 1) // DOWNSCALE, (w + DOWNSCALE - 1) // DOWNSCALE)
+            for h, w in spatial_shapes
+        ]
+        m_vision = max(1, max(h * w for h, w in merged))
+        cap = select_cap(m_vision)
+
+        pv_host = np.zeros((rows, patches, SIGLIP_HIDDEN), dtype=np.float32)
+        pe_host = np.zeros((rows, patches, SIGLIP_HIDDEN), dtype=np.float32)
+        vm_host = np.zeros((rows, 1, 1, patches), dtype=np.float32)
+        for row, (inp, (h, w)) in enumerate(zip(inputs, spatial_shapes, strict=True)):
+            vp = h * w
+            pv_host[row, :vp] = inp.pixel_values
+            pe_host[row, :vp] = interpolate_pos_embeddings(self._pos_emb, h, w)
+            if vp < patches:
+                vm_host[row, 0, 0, vp:] = -np.inf
+
+        gb_host = gather_blocks(spatial_shapes, merged, patches, m_vision)
+        mi_host = mix_indices(merged, m_vision)
+        dc_host = expand_dual_causal_mask(merged, m_vision)
+
+        q_prefill = m_vision + 1
+        kv_bytes = N_LAYERS * rows * KV_HEADS * cap * HEAD_DIM * 2
+        with contextlib.ExitStack() as stack:
+
+            def alloc(nbytes: int, *, zero: bool = False) -> DeviceBuffer:
+                buf = (
+                    DeviceBuffer.zeroed(nbytes, self._stream)
+                    if zero
+                    else DeviceBuffer.new(nbytes, self._stream)
+                )
+                stack.callback(buf.free)
+                return buf
+
+            def upload(arr: np.ndarray) -> DeviceBuffer:
+                buf = DeviceBuffer.from_array(arr, self._stream)
+                stack.callback(buf.free)
+                return buf
+
+            prefill_hidden = alloc(rows * q_prefill * D_MODEL * 2)
+            depth_residuals = alloc(N_LAYERS * rows * q_prefill * D_MODEL * 2)
+            k_a = alloc(kv_bytes, zero=True)
+            v_a = alloc(kv_bytes, zero=True)
+            k_b = alloc(kv_bytes)
+            v_b = alloc(kv_bytes)
+            next_id_buf = alloc(rows * 8)
+
+            # 1. Vision + Projector + DepthFusion
+            vis_inputs = {
+                "pixel_values": (upload(pv_host), (rows, patches, SIGLIP_HIDDEN)),
+                "pos_embeds": (upload(pe_host), (rows, patches, SIGLIP_HIDDEN)),
+                "vision_attn_mask": (upload(vm_host), (rows, 1, 1, patches)),
+                "gather_blocks": (upload(gb_host), (rows, m_vision, 4)),
+                "mix_indices": (upload(mi_host), (rows, m_vision, 9)),
+                "dual_causal_mask": (upload(dc_host), (rows, FLOW_HEADS, m_vision, m_vision)),
+            }
+            self._vision.run(
+                inputs=vis_inputs,
+                outputs={"prefill_hidden": prefill_hidden, "depth_residuals": depth_residuals},
+                stream=self._stream,
+            )
+            for buf, _ in vis_inputs.values():
+                buf.free()
+
+            # 2. Prefill
+            prefill_cos, prefill_sin = self._build_prefill_rope(merged, m_vision)
+            prefill_mask = build_prefill_mask(merged, m_vision, cap)
+            prefill_wp = np.ascontiguousarray(
+                np.broadcast_to(np.arange(q_prefill, dtype=np.int64)[None, :], (rows, q_prefill))
+            )
+            cos_buf = upload(prefill_cos)
+            sin_buf = upload(prefill_sin)
+            mask_buf = upload(prefill_mask)
+            wp_buf = upload(prefill_wp)
+            kv_shape = (N_LAYERS, rows, KV_HEADS, cap, HEAD_DIM)
+            self._decoder_prefill.run(
+                inputs={
+                    "hidden_in": (prefill_hidden, (rows, q_prefill, D_MODEL)),
+                    "depth_residuals": (depth_residuals, (N_LAYERS, rows, q_prefill, D_MODEL)),
+                    "cos": (cos_buf, (rows, q_prefill, ROPE_HALF)),
+                    "sin": (sin_buf, (rows, q_prefill, ROPE_HALF)),
+                    "attn_mask": (mask_buf, (rows, 1, q_prefill, cap)),
+                    "past_k": (k_a, kv_shape),
+                    "past_v": (v_a, kv_shape),
+                    "write_pos": (wp_buf, (rows, q_prefill)),
+                },
+                outputs={"next_token_id": next_id_buf, "present_k": k_b, "present_v": v_b},
+                stream=self._stream,
+            )
+            prefill_hidden.free()
+            depth_residuals.free()
+
+            next_ids = next_id_buf.download(np.empty((rows,), dtype=np.int64), self._stream)
+            eos, pad = self.tokenizer.eos_token_id, self.tokenizer.pad_token_id
+            finished = [int(t) in (eos, pad) for t in next_ids]
+            tokens: list[list[int]] = [
+                [] if done else [int(t)] for t, done in zip(next_ids, finished, strict=True)
+            ]
+            if all(finished):
+                return tokens
+
+            # 3. Autoregressive step loop (async H2D + run, 1 stream sync per token on D2H)
+            step_hidden = alloc(rows * D_MODEL * 2)
+            zero_depth = alloc(N_LAYERS * rows * D_MODEL * 2, zero=True)
+            step_embed = np.empty((rows, 1, D_MODEL), dtype=np.uint16)
+            step_cos = np.empty((rows, 1, ROPE_HALF), dtype=np.float32)
+            step_sin = np.empty((rows, 1, ROPE_HALF), dtype=np.float32)
+            step_wp = np.empty((rows, 1), dtype=np.int64)
+            step_mask = np.full((rows, 1, 1, cap), -np.inf, dtype=np.float32)
+            for row, (h, w) in enumerate(merged):
+                step_mask[row, 0, 0, : h * w] = 0.0
+                step_mask[row, 0, 0, m_vision] = 0.0
+
+            use_b_as_past = True
+            for step in range(1, MAX_NEW_TOKENS):
+                if all(finished):
+                    break
+                for row, tok in enumerate(next_ids):
+                    tid = int(tok)
+                    if not (0 <= tid < self._vocab_size):
+                        tid = self.tokenizer.bos_token_id
+                    step_embed[row, 0] = self._tok_emb[tid]
+                step_hidden.upload(step_embed, self._stream)
+
+                step_cos[:, 0, :] = self._text_cos[step]
+                step_sin[:, 0, :] = self._text_sin[step]
+                cos_buf.upload(step_cos, self._stream)
+                sin_buf.upload(step_sin, self._stream)
+
+                slot = m_vision + step
+                step_mask[:, 0, 0, slot] = 0.0
+                mask_buf.upload(step_mask, self._stream)
+                step_wp.fill(slot)
+                wp_buf.upload(step_wp, self._stream)
+
+                pk, pv, nk, nv = (k_b, v_b, k_a, v_a) if use_b_as_past else (k_a, v_a, k_b, v_b)
+                self._decoder_step.run(
+                    inputs={
+                        "hidden_in": (step_hidden, (rows, 1, D_MODEL)),
+                        "depth_residuals": (zero_depth, (N_LAYERS, rows, 1, D_MODEL)),
+                        "cos": (cos_buf, (rows, 1, ROPE_HALF)),
+                        "sin": (sin_buf, (rows, 1, ROPE_HALF)),
+                        "attn_mask": (mask_buf, (rows, 1, 1, cap)),
+                        "past_k": (pk, kv_shape),
+                        "past_v": (pv, kv_shape),
+                        "write_pos": (wp_buf, (rows, 1)),
+                    },
+                    outputs={"next_token_id": next_id_buf, "present_k": nk, "present_v": nv},
+                    stream=self._stream,
+                )
+                use_b_as_past = not use_b_as_past
+                next_id_buf.download(next_ids, self._stream)
+
+                for row, tok in enumerate(next_ids):
+                    if finished[row]:
+                        continue
+                    t = int(tok)
+                    if t in (eos, pad):
+                        finished[row] = True
+                    else:
+                        tokens[row].append(t)
+                        keep = detect_repetition_loop(tokens[row])
+                        if keep is not None:
+                            del tokens[row][keep:]
+                            finished[row] = True
+            return tokens
+
+    def close(self) -> None:
+        self._vision.close()
+        self._decoder_prefill.close()
+        self._decoder_step.close()
+        if self._owns_stream:
+            self._stream.close()

@@ -1,0 +1,55 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "koharu"
+version = "0.84.0"
+description = "Manga translation server and ML pipeline with Rust typography rendering"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "huggingface-hub>=1.0",
+    "numpy>=2.0",
+    "opencv-python-headless>=4.10",
+    "pillow>=11.0",
+    "python-multipart>=0.0.20",
+    "uvicorn>=0.34",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "cuda-python>=13.0,<14",
+    "tensorrt-rtx-cu13==1.8.2.18",
+]
+
+[project.scripts]
+koharu-server = "koharu.server.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.15",
+]
+
+[tool.maturin]
+manifest-path = "crates/koharu-render/Cargo.toml"
+python-source = "src"
+module-name = "koharu._render"
+features = ["python"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -1,0 +1,37 @@
+[package]
+name = "koharu-render"
+version.workspace = true
+edition.workspace = true
+description = "Synchronous manga typography layout, Vello CPU rasterization, and PyO3 bindings."
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "_render"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+anyhow = { workspace = true }
+fontique = { workspace = true }
+harfrust = { workspace = true }
+hypher = { workspace = true }
+icu_normalizer = { workspace = true }
+icu_properties = { workspace = true, features = ["compiled_data"] }
+icu_segmenter = { workspace = true, features = ["compiled_data", "unstable"] }
+jieba-rs = { workspace = true }
+kurbo = { workspace = true }
+peniko = { workspace = true }
+png = { workspace = true }
+pyo3 = { version = "0.30.1", features = ["abi3-py312", "extension-module"], optional = true }
+pyvi = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+skrifa = { workspace = true }
+unicode-bidi = { workspace = true }
+vello_cpu = { workspace = true }
