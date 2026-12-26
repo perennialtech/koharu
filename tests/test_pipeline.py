@@ -1,0 +1,312 @@
+"""Unit tests for detection postprocessing, typography, OCR crops, inpainting, and CUDA lane."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+
+import numpy as np
+import pytest
+
+from koharu.models.bubbles import ComicTextBubbleDetection, ComicTextBubbleLabel
+from koharu.models.layout3 import LayoutDetection, LayoutDetections, LayoutMask
+from koharu.models.panels import MangaPanelDetection
+from koharu.pipeline.detection import (
+    classical_bubble_contour,
+    combine_detections,
+    infer_typography,
+    join_split_bubbles,
+    layout_order,
+    merge_text_blocks,
+    non_maximum_suppression,
+    normalize_text_color,
+    postprocess_page,
+    rotated_rectangle_points,
+)
+from koharu.pipeline.inpainting import (
+    LAMA_TILE_CONTEXT,
+    TILE_SIZE,
+    FlatFillRegion,
+    inpaint_tiled,
+    inpaint_tiles,
+)
+from koharu.pipeline.ocr import CropWindow, normalize_ocr_text
+from koharu.pipeline.orchestrator import AcceleratorGate, Stage
+from koharu.pipeline.translator import is_ocr_stroke_noise
+from koharu.runtime.trt import is_out_of_memory
+
+
+def _full_mask(x: int, y: int, w: int, h: int) -> LayoutMask:
+    return LayoutMask(x=x, y=y, width=w, height=h, pixels=np.full((h, w), 255, dtype=np.uint8))
+
+
+def _box_det(label: str, score: float, bbox: tuple[float, float, float, float]) -> LayoutDetection:
+    x0, y0 = math.floor(bbox[0]), math.floor(bbox[1])
+    w = max(1, math.ceil(bbox[2]) - x0)
+    h = max(1, math.ceil(bbox[3]) - y0)
+    return LayoutDetection(
+        label=label, score=score, bbox=bbox, area=w * h, mask=_full_mask(x0, y0, w, h)
+    )
+
+
+def _rect_region(left: int, top: int, right: int, bottom: int) -> FlatFillRegion:
+    return FlatFillRegion(
+        bounds=(left, top, right, bottom),
+        polygon=[(left, top), (right, top), (right, bottom), (left, bottom)],
+    )
+
+
+def test_classical_bubble_contour_recovers_rect_and_falls_back_on_art() -> None:
+    rect_page = np.full((100, 120, 3), 140, dtype=np.uint8)
+    rect_page[12:88, 12:108] = 0
+    rect_page[14:86, 14:106] = 252
+    rect_mask = classical_bubble_contour(rect_page, (10.0, 10.0, 110.0, 90.0), [])
+    assert rect_mask.contains(16, 16)
+    assert rect_mask.contains(103, 83)
+
+    yy, xx = np.mgrid[0:100, 0:120]
+    noisy = np.empty((100, 120, 3), dtype=np.uint8)
+    v = np.where((xx + yy) % 2 == 0, 40, 220).astype(np.uint8)
+    noisy[:, :, 0] = v
+    noisy[:, :, 1] = 255 - v
+    noisy[:, :, 2] = v
+    fb = classical_bubble_contour(noisy, (10.0, 10.0, 110.0, 90.0), [])
+    assert fb.contains(60, 50)
+    assert not fb.contains(12, 12)
+
+
+def test_combine_detections_and_postprocess_excludes_onomatopoeia_from_text_mask() -> None:
+    text = LayoutDetection("text", 0.92, (20.0, 20.0, 40.0, 80.0), 1200, _full_mask(20, 20, 20, 60))
+    ono = LayoutDetection(
+        "onomatopoeia", 0.90, (120.0, 20.0, 140.0, 50.0), 600, _full_mask(120, 20, 20, 30)
+    )
+    layout = LayoutDetections(200, 120, [text, ono])
+    panels = [MangaPanelDetection(0.95, (0.0, 0.0, 200.0, 120.0))]
+    comic = [
+        ComicTextBubbleDetection(ComicTextBubbleLabel.BUBBLE, 0.9, (10.0, 10.0, 55.0, 90.0)),
+        ComicTextBubbleDetection(ComicTextBubbleLabel.TEXT_FREE, 0.9, (150.0, 10.0, 180.0, 60.0)),
+    ]
+    img = np.full((120, 200, 3), 255, dtype=np.uint8)
+    combined = combine_detections(img, layout, panels, comic, 0.5)
+    processed = postprocess_page(img, combined)
+    labels = [d.label for d in processed.detections]
+    assert labels.count("text") == 1
+    assert labels.count("bubble") == 1
+    assert labels.count("panel") == 1
+    assert processed.page_text_mask[30, 30] == 255
+    assert processed.page_text_mask[30, 130] == 0
+
+
+def test_merge_text_blocks_join_bubbles_nms_and_layout_order() -> None:
+    dets = [
+        _box_det("text", 0.8, (0.0, 0.0, 150.0, 100.0)),
+        _box_det("text", 0.9, (0.0, 0.0, 100.0, 100.0)),
+        _box_det("bubble", 0.7, (0.0, 0.0, 100.0, 100.0)),
+        _box_det("bubble", 0.5, (5.0, 5.0, 105.0, 105.0)),
+        _box_det("text", 0.6, (200.0, 0.0, 250.0, 50.0)),
+    ]
+    dets = non_maximum_suppression(dets, 0.5)
+    dets = merge_text_blocks(dets)
+    assert len([d for d in dets if d.label == "text"]) == 2
+    assert [d.score for d in dets if d.label == "bubble"] == [0.7]
+
+    split = [
+        _box_det("bubble", 0.9, (4380.0, 4876.0, 4782.0, 6045.0)),
+        _box_det("bubble", 0.9, (3808.0, 4894.0, 4513.0, 6630.0)),
+        _box_det("text", 0.9, (3967.0, 5052.0, 4628.0, 6543.0)),
+    ]
+    joined = join_split_bubbles(split)
+    bubbles = [d.bbox for d in joined if d.label == "bubble"]
+    assert bubbles == [(3808.0, 4876.0, 4782.0, 6630.0)]
+
+    ordered_dets = [
+        _box_det("text", 0.63, (20.0, 30.0, 70.0, 70.0)),
+        _box_det("bubble", 0.7, (10.0, 20.0, 80.0, 80.0)),
+        _box_det("panel", 0.9, (100.0, 0.0, 200.0, 200.0)),
+        _box_det("text", 0.62, (130.0, 110.0, 180.0, 150.0)),
+        _box_det("bubble", 0.8, (120.0, 20.0, 190.0, 80.0)),
+        _box_det("panel", 0.9, (0.0, 0.0, 95.0, 200.0)),
+        _box_det("text", 0.61, (130.0, 30.0, 180.0, 70.0)),
+        _box_det("bubble", 0.7, (120.0, 100.0, 190.0, 160.0)),
+    ]
+    text_scores = [
+        ordered_dets[item.index].score
+        for item in layout_order(ordered_dets)
+        if ordered_dets[item.index].label == "text"
+    ]
+    assert text_scores == [0.61, 0.62, 0.63]
+
+
+def test_typography_tilt_orientation_color_and_neural_outline() -> None:
+    assert normalize_text_color((20, 31, 24)) == (0, 0, 0)
+    assert normalize_text_color((230, 240, 250)) == (255, 255, 255)
+    assert normalize_text_color((255, 0, 0)) == (255, 0, 0)
+
+    def make_masked(lw: float, lh: float, deg: float, color: tuple[int, int, int]):
+        img = np.full((96, 96, 3), (200, 180, 160), dtype=np.uint8)
+        yy, xx = np.mgrid[0:96, 0:96]
+        dx = xx + 0.5 - 48.0
+        dy = yy + 0.5 - 48.0
+        s, c = math.sin(math.radians(deg)), math.cos(math.radians(deg))
+        lx = dx * c + dy * s
+        ly = -dx * s + dy * c
+        fg = (np.abs(lx) <= lw * 0.5) & (np.abs(ly) <= lh * 0.5)
+        img[fg] = color
+        mask = LayoutMask(0, 0, 96, 96, np.where(fg, 255, 0).astype(np.uint8))
+        return img, LayoutDetection("text", 1.0, (0.0, 0.0, 96.0, 96.0), int(fg.sum()), mask)
+
+    h_img, h_det = make_masked(52.0, 12.0, 12.0, (24, 80, 160))
+    h_typo = infer_typography(h_img, h_det)
+    assert h_typo is not None
+    assert abs(h_typo.angle_degrees - 12.0) < 1.0
+    assert h_typo.color == (24, 80, 160)
+    assert h_typo.writing_mode == "horizontal"
+
+    v_img, v_det = make_masked(12.0, 52.0, 9.0, (120, 80, 40))
+    v_typo = infer_typography(v_img, v_det)
+    assert v_typo is not None
+    assert abs(v_typo.angle_degrees - 9.0) < 1.0
+    assert v_typo.writing_mode == "vertical"
+
+    # Neural outline width measurement.
+    for sw in (2, 3, 5):
+        img = np.full((96, 96, 3), (16, 24, 88), dtype=np.uint8)
+        comb = np.zeros((96, 96), dtype=np.uint8)
+        stroke = np.zeros((96, 96), dtype=np.uint8)
+        outline = np.zeros((96, 96), dtype=np.uint8)
+        comb[38:58, 20:76] = 255
+        stroke[38 + sw : 58 - sw, 20 + sw : 76 - sw] = 255
+        outline = np.where((comb != 0) & (stroke == 0), 255, 0).astype(np.uint8)
+        img[outline != 0] = (255, 255, 255)
+        img[stroke != 0] = (0, 0, 0)
+        det = LayoutDetection(
+            "text",
+            1.0,
+            (20.0, 38.0, 76.0, 58.0),
+            int(np.count_nonzero(comb)),
+            LayoutMask(0, 0, 96, 96, comb),
+            stroke_mask=LayoutMask(0, 0, 96, 96, stroke),
+            outline_mask=LayoutMask(0, 0, 96, 96, outline),
+        )
+        typo = infer_typography(img, det)
+        assert typo is not None
+        assert typo.color == (0, 0, 0)
+        assert typo.stroke_color == (255, 255, 255)
+        assert typo.stroke_width == float(sw)
+
+
+def test_ocr_deskew_neighbor_blanking_and_dot_normalization() -> None:
+    for text in ("☐ ☐ ☐", "□\n□", "○●●", "● ● ●", "⬛\ufe0f⬛\ufe0f⬛\ufe0f", "・ ●  ・ ●"):
+        assert normalize_ocr_text(text) == "…"
+    for text in ("待って…", "・・・", "♡♡", "♪♪", "○○…", "☐", "●待って"):
+        assert normalize_ocr_text(text) == text
+
+    for deg in (-25.0, 22.0):
+        s, c = math.sin(math.radians(deg)), math.cos(math.radians(deg))
+        cx, cy = 73.0, 49.0
+        paper = (211, 182, 157)
+        yy, xx = np.mgrid[0:100, 0:120]
+        dx, dy = xx + 0.5 - cx, yy + 0.5 - cy
+        u, v = dx * c + dy * s, dy * c - dx * s
+        src = np.full((100, 120, 3), paper, dtype=np.uint8)
+        src[(np.abs(u) < 18.0) & (np.abs(v) < 2.0)] = (8, 8, 8)
+        pts = [
+            [cx + ux * c - vy * s, cy + ux * s + vy * c]
+            for ux, vy in ((-20, -4), (20, -4), (20, 4), (-20, 4))
+        ]
+        win = CropWindow.from_points(120, 100, pts)
+        assert win is not None
+        upright = np.asarray(win.crop(src, 0, []))
+        for x in range(5, 35):
+            assert upright[4, x, 0] < 40
+            assert tuple(int(v) for v in upright[0, x]) == paper
+
+    # Rotated geometry keeps tall center glyph.
+    det = _box_det("text", 0.9, (10.0, 20.0, 110.0, 60.0))
+    pts = rotated_rectangle_points(det, 15.0)
+    assert len(pts) == 4
+
+
+def test_inpainting_flat_fill_crossing_rule_halo_and_tiling() -> None:
+    # Uniform bubble fills with 0 inference calls.
+    img = np.full((96, 96, 3), (240, 241, 242), dtype=np.uint8)
+    mask = np.zeros((96, 96), dtype=np.uint8)
+    img[40:56, 32:64] = (20, 20, 20)
+    mask[40:56, 32:64] = 255
+    calls = 0
+
+    def fail_inf(c: np.ndarray, m: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        return c
+
+    out = inpaint_tiled(
+        img,
+        mask,
+        [_rect_region(0, 0, 96, 96)],
+        LAMA_TILE_CONTEXT,
+        lambda w, h: None,
+        fail_inf,
+    )
+    assert calls == 0
+    assert np.all(out == np.array([240, 241, 242], dtype=np.uint8))
+
+    # Exterior halo ring-6 edits apply inside ring6, not 8px out.
+    bg = np.array([20, 40, 60], dtype=np.uint8)
+    img2 = np.broadcast_to(bg, (64, 64, 3)).copy()
+    mask2 = np.zeros((64, 64), dtype=np.uint8)
+    mask2[24:36, 24:36] = 255
+
+    def halo_inf(tile: np.ndarray, _m: np.ndarray) -> np.ndarray:
+        res = tile.copy()
+        res[28, 28] = (10, 20, 30)
+        res[28, 21] = (200, 200, 200)
+        res[28, 16] = (250, 0, 0)
+        return res
+
+    out2 = inpaint_tiled(img2, mask2, [], LAMA_TILE_CONTEXT, lambda w, h: None, halo_inf)
+    assert tuple(out2[28, 28]) == (10, 20, 30)
+    assert tuple(out2[28, 21]) == (200, 200, 200)
+    assert tuple(out2[28, 16]) == (20, 40, 60)
+
+    # Oversized mask splits into 2 tiles bounded by TILE_SIZE + 2*context.
+    big_mask = np.zeros((300, 1000), dtype=np.uint8)
+    big_mask[100:120, 50:850] = 255
+    _, tiles = inpaint_tiles(big_mask, LAMA_TILE_CONTEXT)
+    assert len(tiles) == 2
+    for t in tiles:
+        assert t.crop[2] - t.crop[0] <= TILE_SIZE + LAMA_TILE_CONTEXT * 2
+
+
+@pytest.mark.asyncio
+async def test_accelerator_gate_prioritizes_ocr_then_detection_then_inpainting() -> None:
+    gate = AcceleratorGate()
+    await gate.acquire(Stage.DETECTION)
+    order: list[Stage] = []
+
+    async def waiter(st: Stage) -> None:
+        await gate.acquire(st)
+        order.append(st)
+        gate.release()
+
+    t_inp = asyncio.create_task(waiter(Stage.INPAINTING))
+    t_det = asyncio.create_task(waiter(Stage.DETECTION))
+    t_ocr = asyncio.create_task(waiter(Stage.OCR))
+    await asyncio.sleep(0)
+    gate.release()
+    await asyncio.gather(t_inp, t_det, t_ocr)
+    assert order == [Stage.OCR, Stage.DETECTION, Stage.INPAINTING]
+
+
+def test_oom_detection_and_ocr_stroke_noise() -> None:
+    assert is_out_of_memory(RuntimeError("CUDA_ERROR_OUT_OF_MEMORY"))
+    assert is_out_of_memory(RuntimeError("Error Code 2: OutOfMemory"))
+    assert is_out_of_memory(RuntimeError("Failed to allocate memory for requested buffer"))
+    assert not is_out_of_memory(RuntimeError("invalid shape"))
+
+    assert is_ocr_stroke_noise("l|I")
+    assert is_ocr_stroke_noise("|||")
+    assert is_ocr_stroke_noise("l/I")
+    assert not is_ocr_stroke_noise("I")
+    assert not is_ocr_stroke_noise("Hello")
+    assert not is_ocr_stroke_noise("待って")
