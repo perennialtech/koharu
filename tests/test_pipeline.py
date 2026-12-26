@@ -355,3 +355,89 @@ def test_page_renderer_render_layers_returns_coordinated_per_layer_rgba() -> Non
     assert w > 0 and h > 0
     rgba = np.frombuffer(layer["rgba"], dtype=np.uint8).reshape(h, w, 4)
     assert np.any(rgba[:, :, 3] > 16)
+
+
+def test_build_render_scene_matches_renderer_schema() -> None:
+    import json
+
+    from koharu._render import PageRenderer
+
+    from koharu.pipeline.orchestrator import build_render_scene
+
+    img = np.full((120, 200, 3), 255, dtype=np.uint8)
+    layout = LayoutDetections(
+        200,
+        120,
+        [LayoutDetection("text", 0.92, (20.0, 20.0, 80.0, 70.0), 3000, _full_mask(20, 20, 60, 50))],
+    )
+    panels = [MangaPanelDetection(0.95, (0.0, 0.0, 200.0, 120.0))]
+    comic = [ComicTextBubbleDetection(ComicTextBubbleLabel.BUBBLE, 0.9, (10.0, 10.0, 95.0, 85.0))]
+    page = postprocess_page(img, combine_detections(img, layout, panels, comic, 0.5))
+
+    scene = build_render_scene(
+        200,
+        120,
+        page,
+        target_language="en",
+        translations=["OK!"],
+    )
+    assert len(scene["panels"]) == 1
+    assert len(scene["bubbles"]) == 1
+    assert len(scene["texts"]) == 1
+    assert scene["texts"][0]["translation"] == "OK!"
+    layers = PageRenderer().render_layers(json.dumps(scene))
+    assert len(layers) == 1
+    assert layers[0]["text_index"] == 0
+
+
+@pytest.mark.asyncio
+async def test_pipeline_detect_page_and_ocr_page_stage_methods() -> None:
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from koharu.pipeline.orchestrator import Pipeline, PipelineConfig
+    from koharu.pipeline.translator import ProvidersConfig
+
+    img_rgb = np.full((120, 200, 3), 255, dtype=np.uint8)
+    pil_img = Image.fromarray(img_rgb, mode="RGB")
+
+    pipe = Pipeline(PipelineConfig(accept_dinov3_license=True), ProvidersConfig())
+    pipe._stream = SimpleNamespace(close=lambda: None)  # type: ignore[assignment]
+    pipe._det_models = SimpleNamespace(
+        layout=SimpleNamespace(
+            inference=lambda _im: LayoutDetections(
+                200,
+                120,
+                [
+                    LayoutDetection(
+                        "text", 0.92, (20.0, 20.0, 80.0, 70.0), 3000, _full_mask(20, 20, 60, 50)
+                    )
+                ],
+            )
+        ),
+        panels=SimpleNamespace(
+            inference=lambda _im, _thr: [MangaPanelDetection(0.95, (0.0, 0.0, 200.0, 120.0))]
+        ),
+        bubbles=SimpleNamespace(
+            inference=lambda _im, _thr: [
+                ComicTextBubbleDetection(ComicTextBubbleLabel.BUBBLE, 0.9, (10.0, 10.0, 95.0, 85.0))
+            ]
+        ),
+        close=lambda: None,
+    )  # type: ignore[assignment]
+    pipe._ocr_model = SimpleNamespace(
+        inference=lambda crops: ["テスト" for _ in crops],
+        close=lambda: None,
+    )  # type: ignore[assignment]
+    try:
+        page = await pipe.detect_page(pil_img, img_rgb)
+        assert page is not None
+        assert any(d.label == "text" for d in page.detections)
+        ocr_res = await pipe.ocr_page(img_rgb, page)
+        assert ocr_res is not None
+        targets, texts = ocr_res
+        assert len(targets) == 1
+        assert texts == ["テスト"]
+    finally:
+        await pipe.close()

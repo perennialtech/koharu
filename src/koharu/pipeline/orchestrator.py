@@ -23,6 +23,7 @@ from koharu.models.lama_halo import LaMaHalo, crop_size
 from koharu.models.layout3 import KoharuLayout3
 from koharu.models.panels import RECOMMENDED_PANEL_THRESHOLD, MangaPanelDetector
 from koharu.pipeline.detection import (
+    ProcessedDetectionPage,
     bubble_points,
     combine_detections,
     postprocess_page,
@@ -166,6 +167,107 @@ class _DetectionModels:
         self.bubbles.close()
 
 
+def _noop_emit(_progress: StageProgress) -> None:
+    return None
+
+
+def build_render_scene(
+    width: int,
+    height: int,
+    page: ProcessedDetectionPage,
+    *,
+    target_language: str,
+    source_texts: Sequence[str] | None = None,
+    translations: Sequence[str | None] | None = None,
+    ocr_targets: Sequence[Any] | None = None,
+    bubbles: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build the JSON scene dict consumed by `koharu._render.PageRenderer`."""
+    panel_items = [
+        {"points": rectangle_points(d.bbox)}
+        for item in page.layout
+        if (d := page.detections[item.index]).label == "panel"
+    ]
+    bubble_entries = (
+        list(bubbles)
+        if bubbles is not None
+        else [
+            {"id": item.index, "points": bubble_points(d)}
+            for item in page.layout
+            if (d := page.detections[item.index]).label == "bubble"
+        ]
+    )
+    target_by_pos = (
+        {t.layout_pos: i for i, t in enumerate(ocr_targets)} if ocr_targets is not None else None
+    )
+    text_entries: list[dict[str, Any]] = []
+    text_seq_idx = 0
+    for pos, (item, inf) in enumerate(zip(page.layout, page.inferred, strict=True)):
+        det = page.detections[item.index]
+        if det.label != "text":
+            continue
+        if target_by_pos is not None:
+            t_idx: int | None = target_by_pos.get(pos)
+            assert ocr_targets is not None
+            pts = (
+                ocr_targets[t_idx].points
+                if t_idx is not None
+                else text_points(det, inf.angle_degrees if inf is not None else None)
+            )
+            direction = (
+                ocr_targets[t_idx].direction
+                if t_idx is not None
+                else (inf.writing_mode if inf is not None else None)
+            )
+        else:
+            t_idx = text_seq_idx
+            pts = text_points(det, inf.angle_degrees if inf is not None else None)
+            direction = inf.writing_mode if inf is not None else None
+        text_seq_idx += 1
+
+        typo_dict = None
+        if inf is not None:
+            typo_dict = {
+                "size": inf.size,
+                "color": [inf.color[0], inf.color[1], inf.color[2], 255],
+                "stroke_color": (
+                    [inf.stroke_color[0], inf.stroke_color[1], inf.stroke_color[2], 255]
+                    if inf.stroke_color is not None
+                    else None
+                ),
+                "stroke_width": inf.stroke_width,
+                "writing_mode": inf.writing_mode,
+            }
+        source_val = (
+            source_texts[t_idx]
+            if source_texts is not None and t_idx is not None and t_idx < len(source_texts)
+            else ""
+        )
+        translation_val = (
+            translations[t_idx]
+            if translations is not None and t_idx is not None and t_idx < len(translations)
+            else None
+        )
+        text_entries.append(
+            {
+                "points": pts,
+                "bubble_id": item.bubble,
+                "source": source_val,
+                "translation": translation_val,
+                "target_language": target_language,
+                "direction": direction,
+                "typography": typo_dict,
+            }
+        )
+    return {
+        "width": width,
+        "height": height,
+        "panels": panel_items,
+        "bubbles": bubble_entries,
+        "texts": text_entries,
+    }
+
+
 def _decode_source(source_bytes: bytes) -> tuple[Image.Image, np.ndarray, np.ndarray | None]:
     with Image.open(io.BytesIO(source_bytes)) as raw:
         has_alpha = raw.mode in ("RGBA", "LA", "PA") or "transparency" in raw.info
@@ -222,15 +324,14 @@ class Pipeline:
         return False
 
     def _load_stage_sync(self, stage: Stage) -> None:
-        stream = self._ensure_stream_sync()
         if stage == Stage.DETECTION and self._det_models is None:
             self._det_models = _DetectionModels(
-                self.config.accept_dinov3_license, self.device, stream
+                self.config.accept_dinov3_license, self.device, self._ensure_stream_sync()
             )
         elif stage == Stage.OCR and self._ocr_model is None:
-            self._ocr_model = HayaiOcr(device=self.device, stream=stream)
+            self._ocr_model = HayaiOcr(device=self.device, stream=self._ensure_stream_sync())
         elif stage == Stage.INPAINTING and self._lama_model is None:
-            self._lama_model = LaMaHalo(device=self.device, stream=stream)
+            self._lama_model = LaMaHalo(device=self.device, stream=self._ensure_stream_sync())
 
     async def preload_models(self) -> None:
         await self.gate.acquire(Stage.DETECTION)
@@ -350,6 +451,86 @@ class Pipeline:
         finally:
             await self.gate.acquire(requested)
 
+    async def detect_page(
+        self,
+        source_img: Image.Image,
+        source_rgb: np.ndarray,
+        *,
+        stop: asyncio.Event | None = None,
+        emit: Callable[[StageProgress], None] | None = None,
+    ) -> ProcessedDetectionPage | None:
+        """Run Stage 1 (GPU detection models + CPU postprocessing) on one page."""
+        stop_ev = stop or asyncio.Event()
+        emit_fn = emit or _noop_emit
+        det_started = time.monotonic()
+
+        def _detect_gpu() -> tuple[Any, Any, Any]:
+            assert self._det_models is not None
+            m = self._det_models
+            layout = m.layout.inference(source_img)
+            panels = m.panels.inference(source_img, RECOMMENDED_PANEL_THRESHOLD)
+            comic = m.bubbles.inference(source_img, RECOMMENDED_BUBBLE_THRESHOLD)
+            return layout, panels, comic
+
+        raw_det = await self._run_gpu_stage(
+            Stage.DETECTION,
+            "koharu-layout-3",
+            stop_ev,
+            emit_fn,
+            _detect_gpu,
+            emit_completed=False,
+        )
+        if raw_det is None or stop_ev.is_set():
+            return None
+        layout, panels, comic = raw_det
+        page = await asyncio.to_thread(
+            lambda: postprocess_page(
+                source_rgb,
+                combine_detections(source_rgb, layout, panels, comic, RECOMMENDED_BUBBLE_THRESHOLD),
+            )
+        )
+        emit_fn(
+            StageProgress(
+                stage=Stage.DETECTION,
+                status=StageStatus.COMPLETED,
+                model="koharu-layout-3",
+                elapsed_ms=int((time.monotonic() - det_started) * 1000),
+            )
+        )
+        return None if stop_ev.is_set() else page
+
+    async def ocr_page(
+        self,
+        source_rgb: np.ndarray,
+        page: ProcessedDetectionPage,
+        *,
+        ocr_targets: Sequence[Any] | None = None,
+        stop: asyncio.Event | None = None,
+        emit: Callable[[StageProgress], None] | None = None,
+    ) -> tuple[list[Any], list[str]] | None:
+        """Run Stage 2 (Hayai OCR + normalization) on one detected page."""
+        stop_ev = stop or asyncio.Event()
+        emit_fn = emit or _noop_emit
+        targets = (
+            list(ocr_targets)
+            if ocr_targets is not None
+            else await asyncio.to_thread(prepare_ocr_targets, source_rgb, page)
+        )
+        if not targets:
+            emit_fn(StageProgress(stage=Stage.OCR, status=StageStatus.SKIPPED))
+            return [], []
+
+        crops = [t.crop for t in targets]
+
+        def _run_ocr() -> list[str]:
+            assert self._ocr_model is not None
+            return [normalize_ocr_text(t) for t in self._ocr_model.inference(crops)]
+
+        source_texts = await self._run_gpu_stage(Stage.OCR, "hayai-ocr", stop_ev, emit_fn, _run_ocr)
+        if source_texts is None or stop_ev.is_set():
+            return None
+        return targets, source_texts
+
     async def process_page(
         self,
         *,
@@ -366,45 +547,11 @@ class Pipeline:
         height, width = source_rgb.shape[:2]
 
         # Stage 1: GPU Detection, then CPU postprocessing off the CUDA lane.
-        det_started = time.monotonic()
-
-        def _detect_gpu() -> tuple[Any, Any, Any]:
-            assert self._det_models is not None
-            m = self._det_models
-            layout = m.layout.inference(source_img)
-            panels = m.panels.inference(source_img, RECOMMENDED_PANEL_THRESHOLD)
-            comic = m.bubbles.inference(source_img, RECOMMENDED_BUBBLE_THRESHOLD)
-            return layout, panels, comic
-
-        raw_det = await self._run_gpu_stage(
-            Stage.DETECTION, "koharu-layout-3", stop, emit, _detect_gpu, emit_completed=False
-        )
-        if raw_det is None or stop.is_set():
-            return None
-        layout, panels, comic = raw_det
-        page = await asyncio.to_thread(
-            lambda: postprocess_page(
-                source_rgb,
-                combine_detections(source_rgb, layout, panels, comic, RECOMMENDED_BUBBLE_THRESHOLD),
-            )
-        )
-        emit(
-            StageProgress(
-                stage=Stage.DETECTION,
-                status=StageStatus.COMPLETED,
-                model="koharu-layout-3",
-                elapsed_ms=int((time.monotonic() - det_started) * 1000),
-            )
-        )
-        if stop.is_set():
+        page = await self.detect_page(source_img, source_rgb, stop=stop, emit=emit)
+        if page is None:
             return None
 
-        # Precompute geometry for bubbles, panels, and OCR targets on CPU.
-        panel_items = [
-            {"points": rectangle_points(d.bbox)}
-            for item in page.layout
-            if (d := page.detections[item.index]).label == "panel"
-        ]
+        # Precompute geometry for bubbles and OCR targets on CPU.
         bubble_entries: list[dict[str, Any]] = []
         flat_fill_regions: list[FlatFillRegion] = []
         for item in page.layout:
@@ -420,19 +567,14 @@ class Pipeline:
 
         # Stage 2+3 (OCR -> Translation) and Stage 4 (Inpainting) run concurrently.
         async def _ocr_and_translate() -> tuple[list[str], list[str | None]]:
-            if not ocr_targets:
-                emit(StageProgress(stage=Stage.OCR, status=StageStatus.SKIPPED))
-                emit(StageProgress(stage=Stage.TRANSLATION, status=StageStatus.SKIPPED))
+            ocr_res = await self.ocr_page(
+                source_rgb, page, ocr_targets=ocr_targets, stop=stop, emit=emit
+            )
+            if ocr_res is None or stop.is_set():
                 return [], []
-
-            crops = [t.crop for t in ocr_targets]
-
-            def _run_ocr() -> list[str]:
-                assert self._ocr_model is not None
-                return [normalize_ocr_text(t) for t in self._ocr_model.inference(crops)]
-
-            source_texts = await self._run_gpu_stage(Stage.OCR, "hayai-ocr", stop, emit, _run_ocr)
-            if source_texts is None or stop.is_set():
+            _, source_texts = ocr_res
+            if not source_texts:
+                emit(StageProgress(stage=Stage.TRANSLATION, status=StageStatus.SKIPPED))
                 return [], []
 
             tr_started = time.monotonic()
@@ -546,62 +688,17 @@ class Pipeline:
         cleaned_rgb = inpaint_task.result()
 
         # Build scene JSON for Rust `koharu-render` (`vello_cpu`).
-        target_by_pos = {t.layout_pos: i for i, t in enumerate(ocr_targets)}
-        text_entries: list[dict[str, Any]] = []
-        for pos, (item, inf) in enumerate(zip(page.layout, page.inferred, strict=True)):
-            det = page.detections[item.index]
-            if det.label != "text":
-                continue
-            t_idx = target_by_pos.get(pos)
-            pts = (
-                ocr_targets[t_idx].points
-                if t_idx is not None
-                else text_points(det, inf.angle_degrees if inf is not None else None)
-            )
-            direction = (
-                ocr_targets[t_idx].direction
-                if t_idx is not None
-                else (inf.writing_mode if inf is not None else None)
-            )
-            typo_dict = None
-            if inf is not None:
-                typo_dict = {
-                    "size": inf.size,
-                    "color": [inf.color[0], inf.color[1], inf.color[2], 255],
-                    "stroke_color": (
-                        [inf.stroke_color[0], inf.stroke_color[1], inf.stroke_color[2], 255]
-                        if inf.stroke_color is not None
-                        else None
-                    ),
-                    "stroke_width": inf.stroke_width,
-                    "writing_mode": inf.writing_mode,
-                }
-            text_entries.append(
-                {
-                    "points": pts,
-                    "bubble_id": item.bubble,
-                    "source": source_texts[t_idx]
-                    if t_idx is not None and t_idx < len(source_texts)
-                    else "",
-                    "translation": (
-                        translations[t_idx]
-                        if t_idx is not None and t_idx < len(translations)
-                        else None
-                    ),
-                    "target_language": language.tag,
-                    "direction": direction,
-                    "typography": typo_dict,
-                }
-            )
-
         scene_json = json.dumps(
-            {
-                "width": width,
-                "height": height,
-                "panels": panel_items,
-                "bubbles": bubble_entries,
-                "texts": text_entries,
-            },
+            build_render_scene(
+                width,
+                height,
+                page,
+                target_language=language.tag,
+                source_texts=source_texts,
+                translations=translations,
+                ocr_targets=ocr_targets,
+                bubbles=bubble_entries,
+            ),
             separators=(",", ":"),
         )
         if stop.is_set():
