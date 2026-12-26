@@ -11,7 +11,7 @@ KOHARU_ACCEPT_DINOV3_LICENSE=1 docker compose up -d
 docker compose logs -f koharu
 ```
 
-[Compose](compose.yaml) binds port 8080 to loopback and keeps downloaded runtimes and weights in the `koharu-cache` volume. The first translation may take longer while models download. Set `KOHARU_ACCEPT_DINOV3_LICENSE=1` (or pass `--accept-dinov3-license`) after reviewing [Meta's DINOv3 License](https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md) to allow downloading the `koharu-layout-3` weights. Use `docker compose down` to stop the server and keep the cache, or `docker compose up --build -d` to build locally.
+[Compose](compose.yaml) binds port 8080 to loopback and keeps downloaded weights and TensorRT-RTX caches in the `koharu-cache` volume. The first translation may take longer while models download and build TensorRT-RTX engines. Set `KOHARU_ACCEPT_DINOV3_LICENSE=1` (or pass `--accept-dinov3-license`) after reviewing [Meta's DINOv3 License](https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md) to allow downloading the `koharu-layout-3` weights. Use `docker compose down` to stop the server and keep the cache, or `docker compose up --build -d` to build locally.
 
 You can also run the published image without a checkout.
 
@@ -35,7 +35,7 @@ Open the [interactive API](http://127.0.0.1:8080/docs/) or submit a page with cu
 curl -i -F image=@page.png -F target_language=en http://127.0.0.1:8080/translations
 ```
 
-Poll the path in the `Location` header on the same server. When the job finishes, download the PNG from `result_url`. Koharu processes one job at a time. Disconnecting leaves the job running. Download results within one hour of completion and before restarting the server.
+Poll the path in the `Location` header on the same server. When the job finishes, download the PNG from `result_url`. Disconnecting leaves the job running. Download results within one hour of completion and before restarting the server.
 
 The [OpenAPI schema](http://127.0.0.1:8080/openapi.json) covers progress events, cancellation, and all request fields.
 
@@ -65,17 +65,17 @@ For DeepLX, uncomment its service in [compose.yaml](compose.yaml) and run `KOHAR
 
 ## Build and develop
 
-Install Rust 1.99 or newer, Clang, libclang, and Fontconfig. These commands assume Ubuntu 24.04 and an existing Rust installation.
+Koharu uses a hybrid architecture: the HTTP server, translation clients, and Torch-free TensorRT-RTX ML pipeline live in Python (`src/koharu/`), while balloon typography layout and headless CPU rasterization (`vello_cpu`) live in a single synchronous Rust PyO3 crate (`crates/koharu-render`).
+
+Install Rust, [uv](https://docs.astral.sh/uv/), and Fontconfig. These commands assume Ubuntu 24.04.
 
 ```sh
-sudo apt-get install clang libclang-dev libfontconfig1
-LIBCLANG_PATH=/usr/lib/llvm-18/lib cargo build --locked -p koharu-server
-./target/debug/koharu-server --accept-dinov3-license --listen 127.0.0.1:8080
+sudo apt-get install libfontconfig1
+uv sync --extra cuda
+uv run koharu-server --accept-dinov3-license --listen 127.0.0.1:8080
 ```
 
-Adjust `LIBCLANG_PATH` for your distribution. For contribution rules and the CI check, see [AGENTS.md](AGENTS.md).
-
-Library callers can use [Pipeline::load](crates/koharu-pipeline/src/lib.rs) for TOML settings in `~/.koharu/config.toml`. To replay recorded detections without running the detectors, use `cargo run -p koharu-pipeline --example production_replay -- --help` for page processing and render audits. Use the same installed fonts and WGPU backend when comparing audits.
+For CPU-only development and tests without CUDA libraries, run `uv sync --dev` and `./scripts/check.sh`. For contribution rules and the CI check, see [AGENTS.md](AGENTS.md).
 
 ## License
 
@@ -87,10 +87,8 @@ Koharu does not bundle model weights in this repository or container image; weig
 
 | Stage | Repository | License |
 | --- | --- | --- |
-| Lettering detection & stroke/outline masks | [`perennialtech/koharu-layout-3-onnx`](https://huggingface.co/perennialtech/koharu-layout-3-onnx) | [DINOv3 License](https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md) (explicit opt-in required via `--accept-dinov3-license`, `KOHARU_ACCEPT_DINOV3_LICENSE=1`, or `accept_dinov3_license = true`) |
+| Lettering detection & stroke/outline masks | [`perennialtech/koharu-layout-3-onnx`](https://huggingface.co/perennialtech/koharu-layout-3-onnx) | [DINOv3 License](https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md) (explicit opt-in required via `--accept-dinov3-license` or `KOHARU_ACCEPT_DINOV3_LICENSE=1`) |
 | Panel detection | [`forkger/manga-panel-rfdetr`](https://huggingface.co/forkger/manga-panel-rfdetr) | Apache 2.0 |
 | Speech-bubble detection | [`perennialtech/comic-text-and-bubble-detector-onnx`](https://huggingface.co/perennialtech/comic-text-and-bubble-detector-onnx) (`ogkalu/comic-text-and-bubble-detector`) | Apache 2.0 |
 | OCR | [`perennialtech/hayai-ocr-v2.7-supernova-zh`](https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-zh) | Apache 2.0 |
 | Inpainting | [`perennialtech/lama-halo`](https://huggingface.co/perennialtech/lama-halo) | Apache 2.0 |
-
-The [LaMa benchmark](crates/koharu-ml/benches/lama.rs) records SHA-256 digests for its fixtures. The [fixture files](crates/koharu-ml/benches/fixtures/inpaint) include the 3840-pixel rendition of [*Landscape*](https://commons.wikimedia.org/wiki/File:MET_LC-51_95_002.jpg), attributed to Kanō Motonobu and contributed by the Metropolitan Museum of Art (CC0 1.0), and a nearest-neighbor resize of [mask_1.png](https://github.com/enesmsahin/simple-lama-inpainting/blob/main/tests/data/mask_1.png) to 3840×2074 (Apache 2.0).
