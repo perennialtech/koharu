@@ -1,7 +1,7 @@
 //! Text layout and direct Vello glyph-run recording.
 
 use anyhow::{Result, bail};
-use kurbo::Affine;
+use kurbo::{Affine, Rect};
 use vello_cpu::Glyph;
 
 use crate::{
@@ -11,7 +11,6 @@ use crate::{
     script::is_chinese_or_japanese_text,
     types::{Bounds, TextAlign},
 };
-use kurbo::Point;
 
 const LINE_HEIGHT: f32 = 1.2;
 
@@ -74,7 +73,7 @@ pub(crate) struct StrokeOptions {
 pub(crate) struct RenderedLayer {
     pub(crate) font_size: f32,
     pub(crate) missing_glyph: bool,
-    pub(crate) bounds: Option<(f64, f64, f64, f64)>,
+    pub(crate) bounds: Option<Rect>,
     pub(crate) runs: Vec<GlyphRun>,
 }
 
@@ -88,22 +87,11 @@ impl TextRenderer {
         descriptor: &TextNodeDescriptor,
         fonts: &Fonts,
         placement: Affine,
-    ) -> Result<Vec<GlyphRun>> {
-        Ok(self
-            .render_descriptor_detailed(descriptor, fonts, placement)?
-            .runs)
-    }
-
-    pub(crate) fn render_descriptor_detailed(
-        &self,
-        descriptor: &TextNodeDescriptor,
-        fonts: &Fonts,
-        placement: Affine,
+        with_bounds: bool,
     ) -> Result<RenderedLayer> {
         let fonts = descriptor.resolve_fonts(fonts)?;
-        let PositionedText {
-            run: layout, x, y, ..
-        } = descriptor.position(&fonts, descriptor.setting)?;
+        let PositionedText { run: layout, x, y } =
+            descriptor.position(&fonts, descriptor.setting)?;
         let transform = placement * Affine::translate((f64::from(x), f64::from(y)));
         let stroke = descriptor.stroke_at(layout.font_size);
         let mut runs = Vec::new();
@@ -119,49 +107,36 @@ impl TextRenderer {
             descriptor.foreground_color,
             0.0,
         );
-        let mut glyph_count = 0usize;
-        let mut has_notdef = false;
-        for line in &layout.lines {
-            glyph_count += line.glyphs.len();
-            if line.glyphs.iter().any(|g| g.glyph_id == 0) {
-                has_notdef = true;
-            }
-        }
-        let raw_bounds = TextLayout::ink_bounds(layout.font_size, &layout.lines)
-            .map(|(x0, y0, x1, y1)| (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)))
-            .or_else(|| {
-                (glyph_count > 0).then_some((
-                    0.0,
-                    0.0,
-                    f64::from(layout.width),
-                    f64::from(layout.height),
-                ))
-            });
-        let bounds = raw_bounds.map(|(x0, y0, x1, y1)| {
-            let stroke_pad = stroke.map_or(0.0, |s| f64::from(s.width_px));
-            let pad = stroke_pad + f64::from(layout.font_size) * 0.25 + 4.0;
-            let corners = [
-                Point::new(x0 - pad, y0 - pad),
-                Point::new(x1 + pad, y0 - pad),
-                Point::new(x1 + pad, y1 + pad),
-                Point::new(x0 - pad, y1 + pad),
-            ]
-            .map(|p| transform * p);
-            let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-            let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-            let max_x = corners
-                .iter()
-                .map(|p| p.x)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let max_y = corners
-                .iter()
-                .map(|p| p.y)
-                .fold(f64::NEG_INFINITY, f64::max);
-            (min_x, min_y, max_x, max_y)
-        });
+        let (missing_glyph, bounds) = if with_bounds {
+            let glyph_count: usize = layout.lines.iter().map(|line| line.glyphs.len()).sum();
+            let missing = glyph_count == 0
+                || layout
+                    .lines
+                    .iter()
+                    .any(|line| line.glyphs.iter().any(|g| g.glyph_id == 0));
+            let bounds = TextLayout::ink_bounds(layout.font_size, &layout.lines)
+                .map(|(x0, y0, x1, y1)| Rect::new(x0.into(), y0.into(), x1.into(), y1.into()))
+                .or_else(|| {
+                    (glyph_count > 0).then_some(Rect::new(
+                        0.0,
+                        0.0,
+                        layout.width.into(),
+                        layout.height.into(),
+                    ))
+                })
+                .map(|rect| {
+                    let pad = stroke.map_or(0.0, |s| f64::from(s.width_px))
+                        + f64::from(layout.font_size) * 0.25
+                        + 4.0;
+                    transform.transform_rect_bbox(rect.inflate(pad, pad))
+                });
+            (missing, bounds)
+        } else {
+            (false, None)
+        };
         Ok(RenderedLayer {
             font_size: layout.font_size,
-            missing_glyph: glyph_count == 0 || has_notdef,
+            missing_glyph,
             bounds,
             runs,
         })

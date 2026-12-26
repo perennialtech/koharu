@@ -87,9 +87,6 @@ impl CpuRasterizer {
             return encode_minimal_png(pixels, width, height, has_alpha);
         }
 
-        let target_w = u16::try_from(width).context("CPU render surface width exceeds u16::MAX")?;
-        let target_h =
-            u16::try_from(height).context("CPU render surface height exceeds u16::MAX")?;
         let rgba_in = if has_alpha {
             pixels.to_vec()
         } else {
@@ -99,58 +96,29 @@ impl CpuRasterizer {
             }
             out
         };
-
-        let rgba = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.get_or_insert_with(|| ReusableContext {
-                ctx: RenderContext::new(target_w, target_h),
-                resources: Resources::new(),
-            });
-            if entry.ctx.width() != target_w || entry.ctx.height() != target_h {
-                entry.ctx.reset_and_resize(target_w, target_h);
-            } else {
-                entry.ctx.reset();
-            }
-
-            draw_rgba(&mut entry.ctx, rgba_in, target_w, target_h, has_alpha);
-            for run in runs {
-                draw_glyph_run(&mut entry.ctx, &mut entry.resources, run, run.transform);
-            }
-
-            let mut target = Pixmap::new(target_w, target_h);
-            entry.ctx.flush();
-            entry.ctx.render_with(
-                &mut target,
-                &mut entry.resources,
-                RasterizerSettings {
-                    render_mode: RenderMode::OptimizeSpeed,
-                    ..Default::default()
-                },
-            );
-            entry.ctx.reset();
-            target.take_rgba8(ImageAlphaType::Alpha)
-        };
-
+        let rgba = self.rasterize_rgba(
+            width,
+            height,
+            Some((rgba_in, has_alpha)),
+            Affine::IDENTITY,
+            runs,
+        )?;
         encode_minimal_png(&rgba, width, height, true)
     }
 
-    /// Rasterizes isolated glyph runs onto a transparent `(left, top, width, height)` canvas.
-    pub(crate) fn rasterize_layer(
+    /// Rasterizes glyph runs (optionally over a base RGBA surface) onto a `width x height` buffer.
+    pub(crate) fn rasterize_rgba(
         &self,
-        left: i32,
-        top: i32,
         width: u32,
         height: u32,
+        base: Option<(Vec<u8>, bool)>,
+        shift: Affine,
         runs: &[GlyphRun],
     ) -> Result<Vec<u8>> {
-        if width == 0 || height == 0 || runs.is_empty() {
-            return Ok(Vec::new());
-        }
         validate_surface(width, height)?;
-        let target_w = u16::try_from(width).context("CPU layer surface width exceeds u16::MAX")?;
+        let target_w = u16::try_from(width).context("CPU render surface width exceeds u16::MAX")?;
         let target_h =
-            u16::try_from(height).context("CPU layer surface height exceeds u16::MAX")?;
-        let shift = Affine::translate((-f64::from(left), -f64::from(top)));
+            u16::try_from(height).context("CPU render surface height exceeds u16::MAX")?;
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get_or_insert_with(|| ReusableContext {
@@ -162,6 +130,10 @@ impl CpuRasterizer {
         } else {
             entry.ctx.reset();
         }
+
+        if let Some((rgba_in, has_alpha)) = base {
+            draw_rgba(&mut entry.ctx, rgba_in, target_w, target_h, has_alpha);
+        }
         for run in runs {
             draw_glyph_run(
                 &mut entry.ctx,
@@ -170,6 +142,7 @@ impl CpuRasterizer {
                 shift * run.transform,
             );
         }
+
         let mut target = Pixmap::new(target_w, target_h);
         entry.ctx.flush();
         entry.ctx.render_with(

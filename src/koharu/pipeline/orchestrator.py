@@ -36,7 +36,7 @@ from koharu.pipeline.inpainting import (
     fill_uniform_regions,
     inpaint_remaining,
 )
-from koharu.pipeline.ocr import normalize_ocr_text, prepare_ocr_targets
+from koharu.pipeline.ocr import PreparedOcrTarget, normalize_ocr_text, prepare_ocr_targets
 from koharu.pipeline.translator import (
     LanguageInfo,
     Provider,
@@ -172,62 +172,31 @@ def _noop_emit(_progress: StageProgress) -> None:
 
 
 def build_render_scene(
-    width: int,
-    height: int,
     page: ProcessedDetectionPage,
     *,
     target_language: str,
-    source_texts: Sequence[str] | None = None,
     translations: Sequence[str | None] | None = None,
-    ocr_targets: Sequence[Any] | None = None,
-    bubbles: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON scene dict consumed by `koharu._render.PageRenderer`."""
-    panel_items = [
+    height, width = page.page_text_mask.shape[:2]
+    panels = [
         {"points": rectangle_points(d.bbox)}
         for item in page.layout
         if (d := page.detections[item.index]).label == "panel"
     ]
-    bubble_entries = (
-        list(bubbles)
-        if bubbles is not None
-        else [
-            {"id": item.index, "points": bubble_points(d)}
-            for item in page.layout
-            if (d := page.detections[item.index]).label == "bubble"
-        ]
-    )
-    target_by_pos = (
-        {t.layout_pos: i for i, t in enumerate(ocr_targets)} if ocr_targets is not None else None
-    )
-    text_entries: list[dict[str, Any]] = []
-    text_seq_idx = 0
-    for pos, (item, inf) in enumerate(zip(page.layout, page.inferred, strict=True)):
+    bubbles = [
+        {"id": item.index, "points": bubble_points(d)}
+        for item in page.layout
+        if (d := page.detections[item.index]).label == "bubble"
+    ]
+    texts: list[dict[str, Any]] = []
+    for item, inf in zip(page.layout, page.inferred, strict=True):
         det = page.detections[item.index]
         if det.label != "text":
             continue
-        if target_by_pos is not None:
-            t_idx: int | None = target_by_pos.get(pos)
-            assert ocr_targets is not None
-            pts = (
-                ocr_targets[t_idx].points
-                if t_idx is not None
-                else text_points(det, inf.angle_degrees if inf is not None else None)
-            )
-            direction = (
-                ocr_targets[t_idx].direction
-                if t_idx is not None
-                else (inf.writing_mode if inf is not None else None)
-            )
-        else:
-            t_idx = text_seq_idx
-            pts = text_points(det, inf.angle_degrees if inf is not None else None)
-            direction = inf.writing_mode if inf is not None else None
-        text_seq_idx += 1
-
-        typo_dict = None
-        if inf is not None:
-            typo_dict = {
+        t_idx = len(texts)
+        typo = (
+            {
                 "size": inf.size,
                 "color": [inf.color[0], inf.color[1], inf.color[2], 255],
                 "stroke_color": (
@@ -238,33 +207,30 @@ def build_render_scene(
                 "stroke_width": inf.stroke_width,
                 "writing_mode": inf.writing_mode,
             }
-        source_val = (
-            source_texts[t_idx]
-            if source_texts is not None and t_idx is not None and t_idx < len(source_texts)
-            else ""
-        )
-        translation_val = (
-            translations[t_idx]
-            if translations is not None and t_idx is not None and t_idx < len(translations)
+            if inf is not None
             else None
         )
-        text_entries.append(
+        texts.append(
             {
-                "points": pts,
+                "points": text_points(det, inf.angle_degrees if inf is not None else None),
                 "bubble_id": item.bubble,
-                "source": source_val,
-                "translation": translation_val,
+                "source": "",
+                "translation": (
+                    translations[t_idx]
+                    if translations is not None and t_idx < len(translations)
+                    else None
+                ),
                 "target_language": target_language,
-                "direction": direction,
-                "typography": typo_dict,
+                "direction": inf.writing_mode if inf is not None else None,
+                "typography": typo,
             }
         )
     return {
         "width": width,
         "height": height,
-        "panels": panel_items,
-        "bubbles": bubble_entries,
-        "texts": text_entries,
+        "panels": panels,
+        "bubbles": bubbles,
+        "texts": texts,
     }
 
 
@@ -285,12 +251,12 @@ class Pipeline:
     def __init__(
         self,
         config: PipelineConfig,
-        providers: ProvidersConfig,
+        providers: ProvidersConfig | None = None,
         device: int = 0,
     ) -> None:
         self.config = config
         self.device = device
-        self.translator = Translator(providers)
+        self.translator = Translator(providers or ProvidersConfig())
         self.gate = AcceleratorGate()
         # Single dedicated CUDA thread keeps thread-local CUDA context state bound cleanly.
         self._cuda_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="koharu-cuda")
@@ -454,14 +420,13 @@ class Pipeline:
     async def detect_page(
         self,
         source_img: Image.Image,
-        source_rgb: np.ndarray,
+        source_rgb: np.ndarray | None = None,
         *,
         stop: asyncio.Event | None = None,
-        emit: Callable[[StageProgress], None] | None = None,
+        emit: Callable[[StageProgress], None] = _noop_emit,
     ) -> ProcessedDetectionPage | None:
         """Run Stage 1 (GPU detection models + CPU postprocessing) on one page."""
         stop_ev = stop or asyncio.Event()
-        emit_fn = emit or _noop_emit
         det_started = time.monotonic()
 
         def _detect_gpu() -> tuple[Any, Any, Any]:
@@ -476,20 +441,25 @@ class Pipeline:
             Stage.DETECTION,
             "koharu-layout-3",
             stop_ev,
-            emit_fn,
+            emit,
             _detect_gpu,
             emit_completed=False,
         )
         if raw_det is None or stop_ev.is_set():
             return None
         layout, panels, comic = raw_det
+        rgb = (
+            source_rgb
+            if source_rgb is not None
+            else np.asarray(source_img.convert("RGB"), dtype=np.uint8)
+        )
         page = await asyncio.to_thread(
             lambda: postprocess_page(
-                source_rgb,
-                combine_detections(source_rgb, layout, panels, comic, RECOMMENDED_BUBBLE_THRESHOLD),
+                rgb,
+                combine_detections(rgb, layout, panels, comic, RECOMMENDED_BUBBLE_THRESHOLD),
             )
         )
-        emit_fn(
+        emit(
             StageProgress(
                 stage=Stage.DETECTION,
                 status=StageStatus.COMPLETED,
@@ -504,20 +474,14 @@ class Pipeline:
         source_rgb: np.ndarray,
         page: ProcessedDetectionPage,
         *,
-        ocr_targets: Sequence[Any] | None = None,
         stop: asyncio.Event | None = None,
-        emit: Callable[[StageProgress], None] | None = None,
-    ) -> tuple[list[Any], list[str]] | None:
+        emit: Callable[[StageProgress], None] = _noop_emit,
+    ) -> tuple[list[PreparedOcrTarget], list[str]] | None:
         """Run Stage 2 (Hayai OCR + normalization) on one detected page."""
         stop_ev = stop or asyncio.Event()
-        emit_fn = emit or _noop_emit
-        targets = (
-            list(ocr_targets)
-            if ocr_targets is not None
-            else await asyncio.to_thread(prepare_ocr_targets, source_rgb, page)
-        )
+        targets = await asyncio.to_thread(prepare_ocr_targets, source_rgb, page)
         if not targets:
-            emit_fn(StageProgress(stage=Stage.OCR, status=StageStatus.SKIPPED))
+            emit(StageProgress(stage=Stage.OCR, status=StageStatus.SKIPPED))
             return [], []
 
         crops = [t.crop for t in targets]
@@ -526,7 +490,7 @@ class Pipeline:
             assert self._ocr_model is not None
             return [normalize_ocr_text(t) for t in self._ocr_model.inference(crops)]
 
-        source_texts = await self._run_gpu_stage(Stage.OCR, "hayai-ocr", stop_ev, emit_fn, _run_ocr)
+        source_texts = await self._run_gpu_stage(Stage.OCR, "hayai-ocr", stop_ev, emit, _run_ocr)
         if source_texts is None or stop_ev.is_set():
             return None
         return targets, source_texts
@@ -551,31 +515,27 @@ class Pipeline:
         if page is None:
             return None
 
-        # Precompute geometry for bubbles and OCR targets on CPU.
-        bubble_entries: list[dict[str, Any]] = []
-        flat_fill_regions: list[FlatFillRegion] = []
-        for item in page.layout:
-            d = page.detections[item.index]
-            if d.label == "bubble":
-                pts = bubble_points(d)
-                bubble_entries.append({"id": item.index, "points": pts})
-                ff = FlatFillRegion.from_points(pts, width, height)
-                if ff is not None:
-                    flat_fill_regions.append(ff)
-
-        ocr_targets = await asyncio.to_thread(prepare_ocr_targets, source_rgb, page)
+        # Precompute scene geometry once and share bubble polygons with flat-fill inpainting.
+        scene = await asyncio.to_thread(build_render_scene, page, target_language=language.tag)
+        if stop.is_set():
+            return None
+        flat_fill_regions = [
+            ff
+            for b in scene["bubbles"]
+            if (ff := FlatFillRegion.from_points(b["points"], width, height)) is not None
+        ]
 
         # Stage 2+3 (OCR -> Translation) and Stage 4 (Inpainting) run concurrently.
-        async def _ocr_and_translate() -> tuple[list[str], list[str | None]]:
-            ocr_res = await self.ocr_page(
-                source_rgb, page, ocr_targets=ocr_targets, stop=stop, emit=emit
-            )
+        async def _ocr_and_translate() -> tuple[
+            list[PreparedOcrTarget], list[str], list[str | None]
+        ]:
+            ocr_res = await self.ocr_page(source_rgb, page, stop=stop, emit=emit)
             if ocr_res is None or stop.is_set():
-                return [], []
-            _, source_texts = ocr_res
+                return [], [], []
+            ocr_targets, source_texts = ocr_res
             if not source_texts:
                 emit(StageProgress(stage=Stage.TRANSLATION, status=StageStatus.SKIPPED))
-                return [], []
+                return [], [], []
 
             tr_started = time.monotonic()
             emit(
@@ -615,7 +575,7 @@ class Pipeline:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
             if stop.is_set():
-                return [], []
+                return [], [], []
             try:
                 tr_res = tr_task.result()
             except Exception as exc:
@@ -636,7 +596,7 @@ class Pipeline:
                     elapsed_ms=int((time.monotonic() - tr_started) * 1000),
                 )
             )
-            return source_texts, translations
+            return ocr_targets, source_texts, translations
 
         async def _inpaint() -> np.ndarray | None:
             mask = page.page_text_mask
@@ -684,23 +644,22 @@ class Pipeline:
             raise eg.exceptions[0] from None
         if stop.is_set():
             return None
-        source_texts, translations = ocr_tr_task.result()
+        ocr_targets, source_texts, translations = ocr_tr_task.result()
         cleaned_rgb = inpaint_task.result()
 
-        # Build scene JSON for Rust `koharu-render` (`vello_cpu`).
-        scene_json = json.dumps(
-            build_render_scene(
-                width,
-                height,
-                page,
-                target_language=language.tag,
-                source_texts=source_texts,
-                translations=translations,
-                ocr_targets=ocr_targets,
-                bubbles=bubble_entries,
-            ),
-            separators=(",", ":"),
-        )
+        text_positions = [
+            pos
+            for pos, item in enumerate(page.layout)
+            if page.detections[item.index].label == "text"
+        ]
+        entry_by_pos = dict(zip(text_positions, scene["texts"], strict=True))
+        for target, src, tr in zip(ocr_targets, source_texts, translations, strict=True):
+            entry = entry_by_pos[target.layout_pos]
+            entry["source"] = src
+            entry["translation"] = tr
+            entry["direction"] = target.direction
+
+        scene_json = json.dumps(scene, separators=(",", ":"))
         if stop.is_set():
             return None
 

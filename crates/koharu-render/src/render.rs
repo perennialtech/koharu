@@ -100,31 +100,36 @@ impl PageRenderer {
         }
     }
 
+    fn coordinate(&self, scene: &RenderSceneInput) -> Result<Vec<TextDraft>> {
+        validate_surface(scene.width, scene.height)?;
+        let compiled = self.compile(scene)?;
+        if compiled.texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fonts
+            .prepare(self.font_families.first().map(String::as_str))?;
+        Ok(lettering::coordinate(compiled, &self.fonts)?.texts)
+    }
+
     pub fn render_page(
         &self,
         pixels: &[u8],
         has_alpha: bool,
         scene: &RenderSceneInput,
     ) -> Result<Vec<u8>> {
-        validate_surface(scene.width, scene.height)?;
-
-        let compiled = self.compile(scene)?;
-        let glyph_runs: Vec<GlyphRun> = if compiled.texts.is_empty() {
-            Vec::new()
-        } else {
-            self.fonts
-                .prepare(self.font_families.first().map(String::as_str))?;
-            let coordinated = lettering::coordinate(compiled, &self.fonts)?;
-            let per_layer: Vec<Vec<GlyphRun>> = coordinated
-                .texts
-                .par_iter()
-                .map(|draft| {
-                    let placement = text_placement(draft.frame);
-                    TextRenderer.render_descriptor(&draft.descriptor, &self.fonts, placement)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            per_layer.into_iter().flatten().collect()
-        };
+        let glyph_runs: Vec<GlyphRun> = self
+            .coordinate(scene)?
+            .par_iter()
+            .map(|draft| {
+                let placement = text_placement(draft.frame);
+                Ok(TextRenderer
+                    .render_descriptor(&draft.descriptor, &self.fonts, placement, false)?
+                    .runs)
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
 
         self.rasterizer
             .rasterize_png(scene.width, scene.height, pixels, has_alpha, &glyph_runs)
@@ -132,59 +137,60 @@ impl PageRenderer {
 
     /// Runs page-level lettering coordination and returns each text layer rasterized in isolation.
     pub fn render_layers(&self, scene: &RenderSceneInput) -> Result<Vec<RenderedTextLayer>> {
-        validate_surface(scene.width, scene.height)?;
-
-        let compiled = self.compile(scene)?;
-        if compiled.texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.fonts
-            .prepare(self.font_families.first().map(String::as_str))?;
-        let coordinated = lettering::coordinate(compiled, &self.fonts)?;
-        let shaped = coordinated
-            .texts
+        let shaped = self
+            .coordinate(scene)?
             .par_iter()
             .map(|draft| {
                 let placement = text_placement(draft.frame);
                 Ok((
                     draft.text_index,
-                    TextRenderer.render_descriptor_detailed(
+                    TextRenderer.render_descriptor(
                         &draft.descriptor,
                         &self.fonts,
                         placement,
+                        true,
                     )?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut layers = Vec::with_capacity(shaped.len());
-        for (text_index, layer) in shaped {
-            let (left, top, width, height, rgba) = if let Some((x0, y0, x1, y1)) = layer.bounds {
-                let left = x0.floor() as i32;
-                let top = y0.floor() as i32;
-                let right = x1.ceil() as i32;
-                let bottom = y1.ceil() as i32;
-                let width = u32::try_from((right - left).max(0)).unwrap_or(0);
-                let height = u32::try_from((bottom - top).max(0)).unwrap_or(0);
-                let rgba =
-                    self.rasterizer
-                        .rasterize_layer(left, top, width, height, &layer.runs)?;
-                (left, top, width, height, rgba)
-            } else {
-                (0, 0, 0, 0, Vec::new())
-            };
-            layers.push(RenderedTextLayer {
-                text_index,
-                font_size: layer.font_size,
-                missing_glyph: layer.missing_glyph,
-                left,
-                top,
-                width,
-                height,
-                rgba,
-            });
-        }
-        Ok(layers)
+        shaped
+            .into_iter()
+            .map(|(text_index, layer)| {
+                let (left, top, width, height, rgba) = if let Some(rect) = layer.bounds {
+                    let left = rect.x0.floor() as i32;
+                    let top = rect.y0.floor() as i32;
+                    let width = u32::try_from((rect.x1.ceil() as i32).saturating_sub(left).max(0))
+                        .unwrap_or(0);
+                    let height = u32::try_from((rect.y1.ceil() as i32).saturating_sub(top).max(0))
+                        .unwrap_or(0);
+                    let rgba = if width == 0 || height == 0 || layer.runs.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.rasterizer.rasterize_rgba(
+                            width,
+                            height,
+                            None,
+                            Affine::translate((-f64::from(left), -f64::from(top))),
+                            &layer.runs,
+                        )?
+                    };
+                    (left, top, width, height, rgba)
+                } else {
+                    (0, 0, 0, 0, Vec::new())
+                };
+                Ok(RenderedTextLayer {
+                    text_index,
+                    font_size: layer.font_size,
+                    missing_glyph: layer.missing_glyph,
+                    left,
+                    top,
+                    width,
+                    height,
+                    rgba,
+                })
+            })
+            .collect()
     }
 
     fn compile(&self, scene: &RenderSceneInput) -> Result<CompiledPage> {

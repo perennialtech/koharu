@@ -312,82 +312,74 @@ def test_oom_detection_and_ocr_stroke_noise() -> None:
     assert not is_ocr_stroke_noise("待って")
 
 
-def test_page_renderer_render_layers_returns_coordinated_per_layer_rgba() -> None:
+def test_build_render_scene_and_render_layers_parity() -> None:
+    import io
     import json
 
     from koharu._render import PageRenderer
+    from PIL import Image
+
+    from koharu.pipeline.orchestrator import build_render_scene
 
     renderer = PageRenderer()
     assert renderer.render_layers(json.dumps({"width": 160, "height": 120})) == []
 
-    scene = {
-        "width": 160,
-        "height": 120,
-        "panels": [{"points": [[0.0, 0.0], [160.0, 0.0], [160.0, 120.0], [0.0, 120.0]]}],
-        "bubbles": [
-            {"id": 0, "points": [[20.0, 20.0], [140.0, 20.0], [140.0, 100.0], [20.0, 100.0]]}
-        ],
-        "texts": [
-            {
-                "points": [[40.0, 35.0], [120.0, 35.0], [120.0, 85.0], [40.0, 85.0]],
-                "bubble_id": 0,
-                "source": "",
-                "translation": "Hello!",
-                "target_language": "en",
-                "direction": "horizontal",
-                "typography": {
-                    "size": 20.0,
-                    "color": [0, 0, 0, 255],
-                    "stroke_color": None,
-                    "stroke_width": None,
-                    "writing_mode": "horizontal",
-                },
-            }
-        ],
-    }
-    layers = renderer.render_layers(json.dumps(scene))
-    assert len(layers) == 1
-    layer = layers[0]
-    assert layer["text_index"] == 0
-    assert layer["font_size"] > 0.0
-    assert layer["missing_glyph"] is False
-    w, h = layer["width"], layer["height"]
-    assert w > 0 and h > 0
-    rgba = np.frombuffer(layer["rgba"], dtype=np.uint8).reshape(h, w, 4)
-    assert np.any(rgba[:, :, 3] > 16)
-
-
-def test_build_render_scene_matches_renderer_schema() -> None:
-    import json
-
-    from koharu._render import PageRenderer
-
-    from koharu.pipeline.orchestrator import build_render_scene
-
-    img = np.full((120, 200, 3), 255, dtype=np.uint8)
+    w, h = 240, 160
+    img = np.full((h, w, 3), 240, dtype=np.uint8)
     layout = LayoutDetections(
-        200,
-        120,
-        [LayoutDetection("text", 0.92, (20.0, 20.0, 80.0, 70.0), 3000, _full_mask(20, 20, 60, 50))],
+        w,
+        h,
+        [
+            LayoutDetection(
+                "text", 0.92, (140.0, 20.0, 220.0, 70.0), 4000, _full_mask(140, 20, 80, 50)
+            ),
+            LayoutDetection(
+                "text", 0.91, (20.0, 20.0, 100.0, 70.0), 4000, _full_mask(20, 20, 80, 50)
+            ),
+        ],
     )
-    panels = [MangaPanelDetection(0.95, (0.0, 0.0, 200.0, 120.0))]
-    comic = [ComicTextBubbleDetection(ComicTextBubbleLabel.BUBBLE, 0.9, (10.0, 10.0, 95.0, 85.0))]
+    panels = [MangaPanelDetection(0.95, (0.0, 0.0, float(w), float(h)))]
+    comic = [ComicTextBubbleDetection(ComicTextBubbleLabel.BUBBLE, 0.9, (10.0, 10.0, 115.0, 85.0))]
     page = postprocess_page(img, combine_detections(img, layout, panels, comic, 0.5))
 
-    scene = build_render_scene(
-        200,
-        120,
-        page,
-        target_language="en",
-        translations=["OK!"],
-    )
+    # Leave text 0 untranslated to verify `text_index` stays aligned to `scene["texts"]`.
+    scene = build_render_scene(page, target_language="en", translations=[None, "Hello!"])
+    assert (scene["width"], scene["height"]) == (w, h)
     assert len(scene["panels"]) == 1
     assert len(scene["bubbles"]) == 1
-    assert len(scene["texts"]) == 1
-    assert scene["texts"][0]["translation"] == "OK!"
-    layers = PageRenderer().render_layers(json.dumps(scene))
+    assert len(scene["texts"]) == 2
+    scene_json = json.dumps(scene)
+
+    layers = renderer.render_layers(scene_json)
     assert len(layers) == 1
-    assert layers[0]["text_index"] == 0
+    layer = layers[0]
+    assert layer["text_index"] == 1
+    assert layer["font_size"] > 0.0
+    assert layer["missing_glyph"] is False
+
+    lw, lh = layer["width"], layer["height"]
+    rgba = np.frombuffer(layer["rgba"], dtype=np.uint8).reshape(lh, lw, 4)
+    assert np.any(rgba[:, :, 3] > 16)
+    assert (
+        max(rgba[0, :, 3].max(), rgba[-1, :, 3].max(), rgba[:, 0, 3].max(), rgba[:, -1, 3].max())
+        == 0
+    )
+
+    # Compositing isolated layers onto the page background must match `render_page`.
+    page_rgb = np.asarray(
+        Image.open(io.BytesIO(renderer.render_page(img.tobytes(), False, scene_json))).convert(
+            "RGB"
+        )
+    )
+    comp = img.astype(np.float64)
+    x0, y0 = layer["left"], layer["top"]
+    sx0, sy0 = max(0, -x0), max(0, -y0)
+    dx0, dy0 = max(0, x0), max(0, y0)
+    dx1, dy1 = min(w, x0 + lw), min(h, y0 + lh)
+    sub = rgba[sy0 : sy0 + (dy1 - dy0), sx0 : sx0 + (dx1 - dx0)]
+    alpha = sub[:, :, 3:4].astype(np.float64) / 255.0
+    comp[dy0:dy1, dx0:dx1] = comp[dy0:dy1, dx0:dx1] * (1.0 - alpha) + sub[:, :, :3] * alpha
+    assert int(np.max(np.abs(page_rgb.astype(np.int16) - np.rint(comp).astype(np.int16)))) <= 2
 
 
 @pytest.mark.asyncio
@@ -397,12 +389,11 @@ async def test_pipeline_detect_page_and_ocr_page_stage_methods() -> None:
     from PIL import Image
 
     from koharu.pipeline.orchestrator import Pipeline, PipelineConfig
-    from koharu.pipeline.translator import ProvidersConfig
 
     img_rgb = np.full((120, 200, 3), 255, dtype=np.uint8)
     pil_img = Image.fromarray(img_rgb, mode="RGB")
 
-    pipe = Pipeline(PipelineConfig(accept_dinov3_license=True), ProvidersConfig())
+    pipe = Pipeline(PipelineConfig(accept_dinov3_license=True))
     pipe._stream = SimpleNamespace(close=lambda: None)  # type: ignore[assignment]
     pipe._det_models = SimpleNamespace(
         layout=SimpleNamespace(
@@ -431,7 +422,7 @@ async def test_pipeline_detect_page_and_ocr_page_stage_methods() -> None:
         close=lambda: None,
     )  # type: ignore[assignment]
     try:
-        page = await pipe.detect_page(pil_img, img_rgb)
+        page = await pipe.detect_page(pil_img)
         assert page is not None
         assert any(d.label == "text" for d in page.detections)
         ocr_res = await pipe.ocr_page(img_rgb, page)
