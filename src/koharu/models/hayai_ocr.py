@@ -489,17 +489,11 @@ class HayaiOcr:
                 ShapeRange("write_pos", (1, 1), (b_opt, q_opt), (b_max, q_max)),
             )
 
-        self._decoder_prefill = TrtSession(
+        self._decoder = TrtSession(
             decoder_path,
-            tensorrt_cache_dir("hayai-ocr-decoder-static-prefill"),
+            tensorrt_cache_dir("hayai-ocr-decoder-static"),
             device=device,
-            ranges=_decoder_ranges(65, MAX_PREFILL_Q),
-        )
-        self._decoder_step = TrtSession(
-            decoder_path,
-            tensorrt_cache_dir("hayai-ocr-decoder-static-step"),
-            device=device,
-            ranges=_decoder_ranges(1, 1),
+            profiles=(_decoder_ranges(65, MAX_PREFILL_Q), _decoder_ranges(1, 1)),
         )
 
     def inference(self, images: Sequence[Image.Image]) -> list[str]:
@@ -617,7 +611,7 @@ class HayaiOcr:
             mask_buf = upload(prefill_mask)
             wp_buf = upload(prefill_wp)
             kv_shape = (N_LAYERS, rows, KV_HEADS, cap, HEAD_DIM)
-            self._decoder_prefill.run(
+            self._decoder.run(
                 inputs={
                     "hidden_in": (prefill_hidden, (rows, q_prefill, D_MODEL)),
                     "depth_residuals": (depth_residuals, (N_LAYERS, rows, q_prefill, D_MODEL)),
@@ -630,6 +624,7 @@ class HayaiOcr:
                 },
                 outputs={"next_token_id": next_id_buf, "present_k": k_b, "present_v": v_b},
                 stream=self._stream,
+                profile=0,
             )
             prefill_hidden.free()
             depth_residuals.free()
@@ -678,7 +673,7 @@ class HayaiOcr:
                 wp_buf.upload(step_wp, self._stream)
 
                 pk, pv, nk, nv = (k_b, v_b, k_a, v_a) if use_b_as_past else (k_a, v_a, k_b, v_b)
-                self._decoder_step.run(
+                self._decoder.run(
                     inputs={
                         "hidden_in": (step_hidden, (rows, 1, D_MODEL)),
                         "depth_residuals": (zero_depth, (N_LAYERS, rows, 1, D_MODEL)),
@@ -691,6 +686,7 @@ class HayaiOcr:
                     },
                     outputs={"next_token_id": next_id_buf, "present_k": nk, "present_v": nv},
                     stream=self._stream,
+                    profile=1,
                 )
                 use_b_as_past = not use_b_as_past
                 next_id_buf.download(next_ids, self._stream)
@@ -711,7 +707,6 @@ class HayaiOcr:
 
     def close(self) -> None:
         self._vision.close()
-        self._decoder_prefill.close()
-        self._decoder_step.close()
+        self._decoder.close()
         if self._owns_stream:
             self._stream.close()

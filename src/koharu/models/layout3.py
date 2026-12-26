@@ -1,8 +1,7 @@
 """Manga lettering detection & stroke/outline segmentation with `koharu-layout-3` (`apexM7`).
 
-Uses orientation-split `ink_coarse` TensorRT-RTX sessions (keeping activation scratch
-<= 488.5 MiB) and GPU-resident NVRTC kernels for 8-strip upsampling, box projection,
-and `ink_prior` packing.
+Uses a 2-profile (portrait/landscape) `ink_coarse` TensorRT-RTX session and GPU-resident
+NVRTC kernels for 8-strip upsampling, box projection, and `ink_prior` packing.
 """
 
 from __future__ import annotations
@@ -633,14 +632,11 @@ def _upsample_box_masks(
     )
 
 
-def _open_ink_coarse_trt(
-    device: int,
-    onnx_path,
-    name: str,
+def _ink_coarse_ranges(
     min_hw: tuple[int, int],
     opt_hw: tuple[int, int],
     max_hw: tuple[int, int],
-) -> TrtSession:
+) -> tuple[ShapeRange, ...]:
     def d4(c: int, div: int, hw: tuple[int, int]) -> tuple[int, int, int, int]:
         return (1, c, hw[0] // div, hw[1] // div)
 
@@ -648,7 +644,7 @@ def _open_ink_coarse_trt(
         _, _, hv, wv = vit_grid_for(hw[0], hw[1], 0.5625)
         return (1, 1024, hv, wv)
 
-    ranges = (
+    return (
         ShapeRange("y", d4(3, 1, min_hw), d4(3, 1, opt_hw), d4(3, 1, max_hw)),
         ShapeRange("m0", d4(96, 4, min_hw), d4(96, 4, opt_hw), d4(96, 4, max_hw)),
         ShapeRange("m1", d4(192, 8, min_hw), d4(192, 8, opt_hw), d4(192, 8, max_hw)),
@@ -658,7 +654,6 @@ def _open_ink_coarse_trt(
         ShapeRange("v1", vd(min_hw), vd(opt_hw), vd(max_hw)),
         ShapeRange("v2", vd(min_hw), vd(opt_hw), vd(max_hw)),
     )
-    return TrtSession(onnx_path, tensorrt_cache_dir(name), device=device, ranges=ranges)
 
 
 class KoharuLayout3:
@@ -717,21 +712,14 @@ class KoharuLayout3:
                 ShapeRange("anc2", (1, 27, 24, 5), (1, 48, 34, 5), (1, 48, 48, 5)),
             ),
         )
-        self._ink_coarse_portrait = _open_ink_coarse_trt(
-            device,
+        self._ink_coarse = TrtSession(
             inkc_path,
-            f"koharu-layout-3-ink-coarse-portrait-{tag}",
-            (1280, 768),
-            (1536, 1088),
-            (1536, 1280),
-        )
-        self._ink_coarse_landscape = _open_ink_coarse_trt(
-            device,
-            inkc_path,
-            f"koharu-layout-3-ink-coarse-landscape-{tag}",
-            (864, 1280),
-            (1088, 1536),
-            (1280, 1536),
+            tensorrt_cache_dir(f"koharu-layout-3-ink-coarse-{tag}"),
+            device=device,
+            profiles=(
+                _ink_coarse_ranges((1280, 768), (1536, 1088), (1536, 1280)),
+                _ink_coarse_ranges((864, 1280), (1088, 1536), (1280, 1536)),
+            ),
         )
         self._ink_strip = TrtSession(
             inks_path,
@@ -855,15 +843,15 @@ class KoharuLayout3:
                 read_all[[p.index for p in selected.proposals]], dtype=np.float32
             )
 
-            # Stage 2: orientation-split ink_coarse (keep ink_x4 & context resident on GPU)
+            # Stage 2: 2-profile ink_coarse (keep ink_x4 & context resident on GPU)
             y_buf = upload(page.y_half)
             ink_x4_buf = alloc(96 * (bh // 4) * (bw // 4) * 2)
             context_buf = alloc(1792 * (bh // 16) * (bw // 16) * 2)
-            coarse_sess = self._ink_coarse_portrait if bh >= bw else self._ink_coarse_landscape
-            coarse_sess.run(
+            self._ink_coarse.run(
                 inputs={"y": (y_buf, (1, 3, bh, bw)), **feats},
                 outputs={"ink_x4": ink_x4_buf, "context": context_buf},
                 stream=self._stream,
+                profile=0 if bh >= bw else 1,
             )
             for buf, _ in feats.values():
                 buf.free()
@@ -1071,8 +1059,7 @@ class KoharuLayout3:
     def close(self) -> None:
         for sess in (
             self._encode_detect,
-            self._ink_coarse_portrait,
-            self._ink_coarse_landscape,
+            self._ink_coarse,
             self._ink_strip,
             self._detail,
         ):

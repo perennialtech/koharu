@@ -294,8 +294,8 @@ class ShapeRange:
     max: tuple[int, ...]
 
 
-def _model_key(onnx_path: Path, ranges: Sequence[ShapeRange]) -> str:
-    """Fast cache key from resolved ONNX/external-data path + stat metadata + shape ranges."""
+def _model_key(onnx_path: Path, profiles: Sequence[Sequence[ShapeRange]]) -> str:
+    """Fast cache key from resolved ONNX/external-data path + stat metadata + profile bounds."""
     if not onnx_path.is_file():
         raise FileNotFoundError(f"{onnx_path} does not exist")
     h = hashlib.blake2b(digest_size=16)
@@ -304,10 +304,13 @@ def _model_key(onnx_path: Path, ranges: Sequence[ShapeRange]) -> str:
             resolved = path.resolve()
             st = resolved.stat()
             h.update(f"{resolved}:{st.st_size}:{st.st_mtime_ns}\0".encode())
-    for r in ranges:
-        h.update(r.name.encode("utf-8"))
-        for dims in (r.min, r.opt, r.max):
-            h.update(struct.pack(f"<Q{len(dims)}q", len(dims), *dims))
+    h.update(struct.pack("<Q", len(profiles)))
+    for prof_idx, ranges in enumerate(profiles):
+        h.update(struct.pack("<QQ", prof_idx, len(ranges)))
+        for r in ranges:
+            h.update(r.name.encode("utf-8"))
+            for dims in (r.min, r.opt, r.max):
+                h.update(struct.pack(f"<Q{len(dims)}q", len(dims), *dims))
     return h.hexdigest()[:16]
 
 
@@ -367,7 +370,13 @@ class TrtSession:
         cache_dir: Path,
         device: int = 0,
         ranges: Sequence[ShapeRange] = (),
+        profiles: Sequence[Sequence[ShapeRange]] = (),
     ) -> None:
+        if ranges and profiles:
+            raise ValueError("specify either ranges or profiles, not both")
+        effective_profiles: tuple[tuple[ShapeRange, ...], ...] = (
+            tuple(tuple(p) for p in profiles) if profiles else ((tuple(ranges),) if ranges else ())
+        )
         trt = _trt()
         set_device(device)
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -375,8 +384,10 @@ class TrtSession:
         self._closed = False
         self._logger, self._runtime = _shared_trt_logger_and_runtime()
 
-        key = f"{onnx_path.stem}-{_model_key(onnx_path, ranges)}-rtx{trt.__version__}"
-        self._engine = self._load_or_build_engine(onnx_path, ranges, cache_dir / f"{key}.engine")
+        key = f"{onnx_path.stem}-{_model_key(onnx_path, effective_profiles)}-rtx{trt.__version__}"
+        self._engine = self._load_or_build_engine(
+            onnx_path, effective_profiles, cache_dir / f"{key}.engine"
+        )
 
         gpu_info = probe_gpu(device)
         if gpu_info is None:
@@ -398,14 +409,16 @@ class TrtSession:
         if self._context is None:
             raise RuntimeError(f"failed to create TensorRT-RTX execution context for {onnx_path}")
 
-        self._device_memory_size = int(self._engine.device_memory_size_v2)
+        static_mem = int(self._engine.device_memory_size_v2)
+        self._num_profiles = max(1, int(self._engine.num_optimization_profiles))
         logger.info(
-            "created TensorRT-RTX execution context model=%s elapsed_ms=%d cached=%s "
-            "device_memory_bytes=%d",
+            "created TensorRT-RTX execution context model=%s profiles=%d elapsed_ms=%d cached=%s "
+            "max_device_memory_bytes=%d",
             onnx_path.name,
+            self._num_profiles,
             int((time.monotonic() - t0) * 1000),
             bool(cached_bytes),
-            self._device_memory_size,
+            static_mem,
         )
         self._save_runtime_cache()
 
@@ -423,7 +436,12 @@ class TrtSession:
                 if any(d < 0 for d in shape):
                     is_dynamic = True
 
-        self._seen_shapes: set[tuple[tuple[int, ...], ...]] | None = set() if is_dynamic else None
+        self._is_dynamic = is_dynamic
+        self._needed_bytes = 0 if is_dynamic else static_mem
+        self._active_profile = 0
+        self._seen_shapes: set[tuple[int, tuple[tuple[int, ...], ...]]] | None = (
+            set() if is_dynamic else None
+        )
         self._last_shapes: tuple[tuple[int, ...], ...] | None = None
         self._resolved_req_bytes: dict[str, int] = {}
         self._bound_memory: tuple[int, int, int] | None = None
@@ -432,7 +450,10 @@ class TrtSession:
             _SCRATCH.sessions += 1
 
     def _load_or_build_engine(
-        self, onnx_path: Path, ranges: Sequence[ShapeRange], engine_path: Path
+        self,
+        onnx_path: Path,
+        profiles: Sequence[Sequence[ShapeRange]],
+        engine_path: Path,
     ) -> Any:
         if engine_path.is_file():
             try:
@@ -453,9 +474,9 @@ class TrtSession:
             errs = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
             raise RuntimeError(f"TensorRT-RTX ONNX parse failed for {onnx_path}: {errs}")
         config = builder.create_builder_config()
-        if ranges:
+        for prof_ranges in profiles:
             profile = builder.create_optimization_profile()
-            for r in ranges:
+            for r in prof_ranges:
                 profile.set_shape(r.name, r.min, r.opt, r.max)
             config.add_optimization_profile(profile)
         plan = builder.build_serialized_network(network, config)
@@ -463,8 +484,9 @@ class TrtSession:
             raise RuntimeError(f"TensorRT-RTX failed to build engine for {onnx_path}")
         plan_bytes = bytes(plan)
         logger.info(
-            "built TensorRT-RTX engine model=%s elapsed_ms=%d bytes=%d",
+            "built TensorRT-RTX engine model=%s profiles=%d elapsed_ms=%d bytes=%d",
             onnx_path.name,
+            max(1, len(profiles)),
             int((time.monotonic() - t0) * 1000),
             len(plan_bytes),
         )
@@ -480,28 +502,26 @@ class TrtSession:
         outputs: Mapping[str, DeviceBuffer],
         stream: Stream,
         *,
+        profile: int = 0,
         sync: bool = False,
     ) -> None:
         set_device(self.device)
-        needed = max(self._device_memory_size, 0)
         with _SCRATCH.lock:
-            if needed == 0:
-                mem_key = (_SCRATCH.generation, 0, 0)
-            else:
-                if _SCRATCH.buffer is None or _SCRATCH.buffer.nbytes < needed:
-                    if _SCRATCH.buffer is not None:
-                        _SCRATCH.buffer.free()
-                        _SCRATCH.buffer = None
-                    _SCRATCH.generation += 1
-                    _SCRATCH.buffer = DeviceBuffer.new_sync(self.device, needed)
-                mem_key = (_SCRATCH.generation, _SCRATCH.buffer.ptr, _SCRATCH.buffer.nbytes)
-
             if self._context is None:
                 raise RuntimeError("TensorRT-RTX session is closed")
-            if self._bound_memory != mem_key:
-                _, ptr, size = mem_key
-                self._context.set_device_memory(ptr, size)
-                self._bound_memory = mem_key
+            if not (0 <= profile < self._num_profiles):
+                raise ValueError(
+                    f"invalid optimization profile {profile} (engine has {self._num_profiles})"
+                )
+
+            profile_changed = profile != self._active_profile
+            if profile_changed:
+                if not self._context.set_optimization_profile_async(profile, stream.ptr):
+                    raise RuntimeError(
+                        f"TensorRT-RTX failed to select optimization profile {profile}"
+                    )
+                self._active_profile = profile
+                self._last_shapes = None
 
             input_shapes = tuple(
                 tuple(int(d) for d in inputs[name][1]) for name in self._input_names
@@ -523,7 +543,34 @@ class TrtSession:
                         raise RuntimeError(f"tensor {name} has unresolved shape {resolved}")
                     req_bytes[name] = math.prod(resolved) * self._tensor_itemsize[name]
                 self._resolved_req_bytes = req_bytes
+                if self._is_dynamic:
+                    # Size activation scratch for the actual bound shapes rather than the
+                    # static worst-case profile corners (e.g. impossible 1536x1536 buckets).
+                    needed = int(self._context.update_device_memory_size_for_shapes())
+                    if needed < 0:
+                        raise RuntimeError(
+                            "TensorRT-RTX update_device_memory_size_for_shapes failed"
+                        )
+                    self._needed_bytes = needed
                 self._last_shapes = input_shapes
+
+            needed = max(self._needed_bytes, 0)
+            if needed == 0:
+                mem_key = (_SCRATCH.generation, 0, 0)
+            else:
+                if _SCRATCH.buffer is None or _SCRATCH.buffer.nbytes < needed:
+                    if _SCRATCH.buffer is not None:
+                        stream.synchronize()
+                        _SCRATCH.buffer.free()
+                        _SCRATCH.buffer = None
+                    _SCRATCH.generation += 1
+                    _SCRATCH.buffer = DeviceBuffer.new_sync(self.device, needed)
+                mem_key = (_SCRATCH.generation, _SCRATCH.buffer.ptr, _SCRATCH.buffer.nbytes)
+
+            if self._bound_memory != mem_key or profile_changed or shapes_changed:
+                _, ptr, size = mem_key
+                self._context.set_device_memory(ptr, size)
+                self._bound_memory = mem_key
 
             for name in self._tensor_names:
                 buf = inputs[name][0] if name in inputs else outputs[name]
@@ -536,11 +583,12 @@ class TrtSession:
 
             if not self._context.execute_async_v3(stream.ptr):
                 raise RuntimeError("TensorRT-RTX execute_async_v3 failed")
-            new_shape = self._seen_shapes is not None and input_shapes not in self._seen_shapes
+            shape_key = (profile, input_shapes)
+            new_shape = self._seen_shapes is not None and shape_key not in self._seen_shapes
             if sync or new_shape:
                 stream.synchronize()
             if new_shape and self._seen_shapes is not None:
-                self._seen_shapes.add(input_shapes)
+                self._seen_shapes.add(shape_key)
                 self._save_runtime_cache()
 
     def run_numpy(
@@ -548,6 +596,8 @@ class TrtSession:
         inputs: Mapping[str, np.ndarray],
         outputs: Mapping[str, tuple[tuple[int, ...], Any]],
         stream: Stream,
+        *,
+        profile: int = 0,
     ) -> dict[str, np.ndarray]:
         """Upload host NumPy inputs, execute on `stream`, download outputs, and free buffers."""
         with contextlib.ExitStack() as stack:
@@ -567,7 +617,7 @@ class TrtSession:
                 out_bufs[name] = buf
                 out_arrays[name] = arr
 
-            self.run(inputs=in_bufs, outputs=out_bufs, stream=stream)
+            self.run(inputs=in_bufs, outputs=out_bufs, stream=stream, profile=profile)
             names = list(out_arrays)
             for idx, name in enumerate(names):
                 out_bufs[name].download(out_arrays[name], stream, sync=(idx == len(names) - 1))
