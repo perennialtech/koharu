@@ -12,9 +12,9 @@ from koharu.runtime.hf import HuggingFaceFile, tensorrt_cache_dir
 from koharu.runtime.trt import Stream, TrtSession
 
 MODEL_FILE = HuggingFaceFile(
-    repository="8q0sb/koharu-onnx",
-    revision="cec37c235522ad542fe6e8e5bbedff9fcf0cfcb7",
-    filename="comic-text-and-bubble-detector/comic-text-and-bubble-detector-fp16.onnx",
+    repository="perennialtech/comic-text-and-bubble-detector-onnx",
+    revision="5e60da09a209a0955cdc3df8eef9910ab692e1a5",
+    filename="comic-text-and-bubble-detector-fp16.onnx",
 )
 
 NUM_LABELS = 3

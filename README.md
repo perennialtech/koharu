@@ -89,6 +89,6 @@ Koharu does not bundle model weights in this repository or container image; weig
 | --- | --- | --- |
 | Lettering detection & stroke/outline masks | [`perennialtech/koharu-layout-3-onnx`](https://huggingface.co/perennialtech/koharu-layout-3-onnx) | [DINOv3 License](https://huggingface.co/perennialtech/koharu-layout-3-onnx/blob/bf784f89ca38e0bb7e4307698d297e3c650a161a/licenses/DINOv3.md) (explicit opt-in required via `--accept-dinov3-license` or `KOHARU_ACCEPT_DINOV3_LICENSE=1`) |
 | Panel detection | [`forkger/manga-panel-rfdetr`](https://huggingface.co/forkger/manga-panel-rfdetr) | Apache 2.0 |
-| Speech-bubble detection | [`8q0sb/koharu-onnx`](https://huggingface.co/8q0sb/koharu-onnx) (`ogkalu/comic-text-and-bubble-detector`) | Apache 2.0 |
+| Speech-bubble detection | [`perennialtech/comic-text-and-bubble-detector-onnx`](https://huggingface.co/perennialtech/comic-text-and-bubble-detector-onnx) (`ogkalu/comic-text-and-bubble-detector`) | Apache 2.0 |
 | OCR | [`perennialtech/hayai-ocr-v2.7-supernova-zh`](https://huggingface.co/perennialtech/hayai-ocr-v2.7-supernova-zh) | Apache 2.0 |
 | Inpainting | [`perennialtech/lama-halo`](https://huggingface.co/perennialtech/lama-halo) | Apache 2.0 |
