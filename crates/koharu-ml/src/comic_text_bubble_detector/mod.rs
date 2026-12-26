@@ -17,9 +17,9 @@ use self::model::Model;
 // ONNX exports of the checkpoint's model.safetensors; koharu-lab holds the
 // export scripts. TENSORRT_MODEL uses FP16 Conv/MatMul with FP32 LayerNorm,
 // GridSample, Sigmoid, and I/O.
-crate::model_repository!("8q0sb/koharu-onnx" @ "cec37c235522ad542fe6e8e5bbedff9fcf0cfcb7" {
-    MODEL = "comic-text-and-bubble-detector/comic-text-and-bubble-detector.onnx",
-    TENSORRT_MODEL = "comic-text-and-bubble-detector/comic-text-and-bubble-detector-fp16.onnx",
+crate::model_repository!("perennialtech/comic-text-and-bubble-detector-onnx" @ "5e60da09a209a0955cdc3df8eef9910ab692e1a5" {
+    MODEL = "comic-text-and-bubble-detector.onnx",
+    TENSORRT_MODEL = "comic-text-and-bubble-detector-fp16.onnx",
 });
 
 #[derive(Debug)]
