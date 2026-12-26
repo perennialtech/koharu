@@ -1,7 +1,7 @@
 //! Text layout and direct Vello glyph-run recording.
 
 use anyhow::{Result, bail};
-use kurbo::Affine;
+use kurbo::{Affine, Rect};
 use vello_cpu::Glyph;
 
 use crate::{
@@ -70,6 +70,13 @@ pub(crate) struct StrokeOptions {
     pub(crate) width_px: f32,
 }
 
+pub(crate) struct RenderedLayer {
+    pub(crate) font_size: f32,
+    pub(crate) missing_glyph: bool,
+    pub(crate) bounds: Option<Rect>,
+    pub(crate) runs: Vec<GlyphRun>,
+}
+
 /// Shapes text and emits Vello `GlyphRun`s directly.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TextRenderer;
@@ -80,11 +87,11 @@ impl TextRenderer {
         descriptor: &TextNodeDescriptor,
         fonts: &Fonts,
         placement: Affine,
-    ) -> Result<Vec<GlyphRun>> {
+        with_bounds: bool,
+    ) -> Result<RenderedLayer> {
         let fonts = descriptor.resolve_fonts(fonts)?;
-        let PositionedText {
-            run: layout, x, y, ..
-        } = descriptor.position(&fonts, descriptor.setting)?;
+        let PositionedText { run: layout, x, y } =
+            descriptor.position(&fonts, descriptor.setting)?;
         let transform = placement * Affine::translate((f64::from(x), f64::from(y)));
         let stroke = descriptor.stroke_at(layout.font_size);
         let mut runs = Vec::new();
@@ -100,7 +107,39 @@ impl TextRenderer {
             descriptor.foreground_color,
             0.0,
         );
-        Ok(runs)
+        let (missing_glyph, bounds) = if with_bounds {
+            let glyph_count: usize = layout.lines.iter().map(|line| line.glyphs.len()).sum();
+            let missing = glyph_count == 0
+                || layout
+                    .lines
+                    .iter()
+                    .any(|line| line.glyphs.iter().any(|g| g.glyph_id == 0));
+            let bounds = TextLayout::ink_bounds(layout.font_size, &layout.lines)
+                .map(|(x0, y0, x1, y1)| Rect::new(x0.into(), y0.into(), x1.into(), y1.into()))
+                .or_else(|| {
+                    (glyph_count > 0).then_some(Rect::new(
+                        0.0,
+                        0.0,
+                        layout.width.into(),
+                        layout.height.into(),
+                    ))
+                })
+                .map(|rect| {
+                    let pad = stroke.map_or(0.0, |s| f64::from(s.width_px))
+                        + f64::from(layout.font_size) * 0.25
+                        + 4.0;
+                    transform.transform_rect_bbox(rect.inflate(pad, pad))
+                });
+            (missing, bounds)
+        } else {
+            (false, None)
+        };
+        Ok(RenderedLayer {
+            font_size: layout.font_size,
+            missing_glyph,
+            bounds,
+            runs,
+        })
     }
 
     /// Lays free text out so its block covers at most `area` inside `bounds`.

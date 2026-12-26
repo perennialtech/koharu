@@ -87,9 +87,6 @@ impl CpuRasterizer {
             return encode_minimal_png(pixels, width, height, has_alpha);
         }
 
-        let target_w = u16::try_from(width).context("CPU render surface width exceeds u16::MAX")?;
-        let target_h =
-            u16::try_from(height).context("CPU render surface height exceeds u16::MAX")?;
         let rgba_in = if has_alpha {
             pixels.to_vec()
         } else {
@@ -99,39 +96,65 @@ impl CpuRasterizer {
             }
             out
         };
-
-        let rgba = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.get_or_insert_with(|| ReusableContext {
-                ctx: RenderContext::new(target_w, target_h),
-                resources: Resources::new(),
-            });
-            if entry.ctx.width() != target_w || entry.ctx.height() != target_h {
-                entry.ctx.reset_and_resize(target_w, target_h);
-            } else {
-                entry.ctx.reset();
-            }
-
-            draw_rgba(&mut entry.ctx, rgba_in, target_w, target_h, has_alpha);
-            for run in runs {
-                draw_glyph_run(&mut entry.ctx, &mut entry.resources, run);
-            }
-
-            let mut target = Pixmap::new(target_w, target_h);
-            entry.ctx.flush();
-            entry.ctx.render_with(
-                &mut target,
-                &mut entry.resources,
-                RasterizerSettings {
-                    render_mode: RenderMode::OptimizeSpeed,
-                    ..Default::default()
-                },
-            );
-            entry.ctx.reset();
-            target.take_rgba8(ImageAlphaType::Alpha)
-        };
-
+        let rgba = self.rasterize_rgba(
+            width,
+            height,
+            Some((rgba_in, has_alpha)),
+            Affine::IDENTITY,
+            runs,
+        )?;
         encode_minimal_png(&rgba, width, height, true)
+    }
+
+    /// Rasterizes glyph runs (optionally over a base RGBA surface) onto a `width x height` buffer.
+    pub(crate) fn rasterize_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        base: Option<(Vec<u8>, bool)>,
+        shift: Affine,
+        runs: &[GlyphRun],
+    ) -> Result<Vec<u8>> {
+        validate_surface(width, height)?;
+        let target_w = u16::try_from(width).context("CPU render surface width exceeds u16::MAX")?;
+        let target_h =
+            u16::try_from(height).context("CPU render surface height exceeds u16::MAX")?;
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_or_insert_with(|| ReusableContext {
+            ctx: RenderContext::new(target_w, target_h),
+            resources: Resources::new(),
+        });
+        if entry.ctx.width() != target_w || entry.ctx.height() != target_h {
+            entry.ctx.reset_and_resize(target_w, target_h);
+        } else {
+            entry.ctx.reset();
+        }
+
+        if let Some((rgba_in, has_alpha)) = base {
+            draw_rgba(&mut entry.ctx, rgba_in, target_w, target_h, has_alpha);
+        }
+        for run in runs {
+            draw_glyph_run(
+                &mut entry.ctx,
+                &mut entry.resources,
+                run,
+                shift * run.transform,
+            );
+        }
+
+        let mut target = Pixmap::new(target_w, target_h);
+        entry.ctx.flush();
+        entry.ctx.render_with(
+            &mut target,
+            &mut entry.resources,
+            RasterizerSettings {
+                render_mode: RenderMode::OptimizeSpeed,
+                ..Default::default()
+            },
+        );
+        entry.ctx.reset();
+        Ok(target.take_rgba8(ImageAlphaType::Alpha))
     }
 }
 
@@ -168,7 +191,12 @@ fn draw_rgba(
     ));
 }
 
-fn draw_glyph_run(ctx: &mut RenderContext, resources: &mut Resources, run: &GlyphRun) {
+fn draw_glyph_run(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    run: &GlyphRun,
+    transform: Affine,
+) {
     let [r, g, b, a] = run.color;
     let color = Color::from_rgba8(r, g, b, a);
     let alpha = color.components[3];
@@ -179,13 +207,20 @@ fn draw_glyph_run(ctx: &mut RenderContext, resources: &mut Resources, run: &Glyp
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_opacity_layer(alpha);
             }
-            draw_glyphs(ctx, resources, run, (opaque, None), glyphs);
-            draw_glyphs(ctx, resources, run, (opaque, Some(stroke)), glyphs);
+            draw_glyphs(ctx, resources, run, transform, (opaque, None), glyphs);
+            draw_glyphs(
+                ctx,
+                resources,
+                run,
+                transform,
+                (opaque, Some(stroke)),
+                glyphs,
+            );
             if alpha < 1.0 {
                 ctx.pop_layer();
             }
         } else {
-            draw_glyphs(ctx, resources, run, (color, None), glyphs);
+            draw_glyphs(ctx, resources, run, transform, (color, None), glyphs);
         }
     });
 }
@@ -236,13 +271,14 @@ fn draw_glyphs(
     ctx: &mut RenderContext,
     resources: &mut Resources,
     run: &GlyphRun,
+    transform: Affine,
     (color, stroke): (Color, Option<&Stroke>),
     glyphs: &[Glyph],
 ) {
     if glyphs.is_empty() {
         return;
     }
-    ctx.set_transform(run.transform);
+    ctx.set_transform(transform);
     ctx.reset_paint_transform();
     ctx.set_paint(color);
     if let Some(stroke) = stroke {

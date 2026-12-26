@@ -44,10 +44,23 @@ pub(crate) struct FlowShare {
 }
 
 pub(crate) struct TextDraft {
+    pub(crate) text_index: usize,
     pub(crate) geometry: Vec<[f64; 2]>,
     pub(crate) frame: GeometryFrame,
     pub(crate) descriptor: TextNodeDescriptor,
     pub(crate) intent: LetteringIntent,
+}
+
+/// Isolated rasterized text layer produced after page-level lettering coordination.
+pub struct RenderedTextLayer {
+    pub text_index: usize,
+    pub font_size: f32,
+    pub missing_glyph: bool,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 pub(crate) struct CompiledPage {
@@ -87,34 +100,97 @@ impl PageRenderer {
         }
     }
 
+    fn coordinate(&self, scene: &RenderSceneInput) -> Result<Vec<TextDraft>> {
+        validate_surface(scene.width, scene.height)?;
+        let compiled = self.compile(scene)?;
+        if compiled.texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fonts
+            .prepare(self.font_families.first().map(String::as_str))?;
+        Ok(lettering::coordinate(compiled, &self.fonts)?.texts)
+    }
+
     pub fn render_page(
         &self,
         pixels: &[u8],
         has_alpha: bool,
         scene: &RenderSceneInput,
     ) -> Result<Vec<u8>> {
-        validate_surface(scene.width, scene.height)?;
-
-        let compiled = self.compile(scene)?;
-        let glyph_runs: Vec<GlyphRun> = if compiled.texts.is_empty() {
-            Vec::new()
-        } else {
-            self.fonts
-                .prepare(self.font_families.first().map(String::as_str))?;
-            let coordinated = lettering::coordinate(compiled, &self.fonts)?;
-            let per_layer: Vec<Vec<GlyphRun>> = coordinated
-                .texts
-                .par_iter()
-                .map(|draft| {
-                    let placement = text_placement(draft.frame);
-                    TextRenderer.render_descriptor(&draft.descriptor, &self.fonts, placement)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            per_layer.into_iter().flatten().collect()
-        };
+        let glyph_runs: Vec<GlyphRun> = self
+            .coordinate(scene)?
+            .par_iter()
+            .map(|draft| {
+                let placement = text_placement(draft.frame);
+                Ok(TextRenderer
+                    .render_descriptor(&draft.descriptor, &self.fonts, placement, false)?
+                    .runs)
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
 
         self.rasterizer
             .rasterize_png(scene.width, scene.height, pixels, has_alpha, &glyph_runs)
+    }
+
+    /// Runs page-level lettering coordination and returns each text layer rasterized in isolation.
+    pub fn render_layers(&self, scene: &RenderSceneInput) -> Result<Vec<RenderedTextLayer>> {
+        let shaped = self
+            .coordinate(scene)?
+            .par_iter()
+            .map(|draft| {
+                let placement = text_placement(draft.frame);
+                Ok((
+                    draft.text_index,
+                    TextRenderer.render_descriptor(
+                        &draft.descriptor,
+                        &self.fonts,
+                        placement,
+                        true,
+                    )?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        shaped
+            .into_iter()
+            .map(|(text_index, layer)| {
+                let (left, top, width, height, rgba) = if let Some(rect) = layer.bounds {
+                    let left = rect.x0.floor() as i32;
+                    let top = rect.y0.floor() as i32;
+                    let width = u32::try_from((rect.x1.ceil() as i32).saturating_sub(left).max(0))
+                        .unwrap_or(0);
+                    let height = u32::try_from((rect.y1.ceil() as i32).saturating_sub(top).max(0))
+                        .unwrap_or(0);
+                    let rgba = if width == 0 || height == 0 || layer.runs.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.rasterizer.rasterize_rgba(
+                            width,
+                            height,
+                            None,
+                            Affine::translate((-f64::from(left), -f64::from(top))),
+                            &layer.runs,
+                        )?
+                    };
+                    (left, top, width, height, rgba)
+                } else {
+                    (0, 0, 0, 0, Vec::new())
+                };
+                Ok(RenderedTextLayer {
+                    text_index,
+                    font_size: layer.font_size,
+                    missing_glyph: layer.missing_glyph,
+                    left,
+                    top,
+                    width,
+                    height,
+                    rgba,
+                })
+            })
+            .collect()
     }
 
     fn compile(&self, scene: &RenderSceneInput) -> Result<CompiledPage> {
@@ -328,6 +404,7 @@ impl PageRenderer {
                 setting: TextSetting::default(),
             };
             texts.push(TextDraft {
+                text_index: text_idx,
                 geometry: placement.geometry,
                 frame: placement.frame,
                 descriptor,
@@ -787,5 +864,15 @@ mod tests {
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!((info.width, info.height), (160, 120));
         assert!(buf[..info.buffer_size()].iter().any(|&v| v < 128));
+
+        assert!(renderer.render_layers(&empty_scene).unwrap().is_empty());
+        let layers = renderer.render_layers(&scene).unwrap();
+        assert_eq!(layers.len(), 1);
+        let layer = &layers[0];
+        assert_eq!(layer.text_index, 0);
+        assert!(layer.font_size > 0.0);
+        assert!(!layer.missing_glyph);
+        assert_eq!(layer.rgba.len(), (layer.width * layer.height * 4) as usize);
+        assert!(layer.rgba.chunks_exact(4).any(|px| px[3] > 16));
     }
 }
