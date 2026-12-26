@@ -310,3 +310,48 @@ def test_oom_detection_and_ocr_stroke_noise() -> None:
     assert not is_ocr_stroke_noise("I")
     assert not is_ocr_stroke_noise("Hello")
     assert not is_ocr_stroke_noise("待って")
+
+
+def test_page_renderer_render_layers_returns_coordinated_per_layer_rgba() -> None:
+    import json
+
+    from koharu._render import PageRenderer
+
+    renderer = PageRenderer()
+    assert renderer.render_layers(json.dumps({"width": 160, "height": 120})) == []
+
+    scene = {
+        "width": 160,
+        "height": 120,
+        "panels": [{"points": [[0.0, 0.0], [160.0, 0.0], [160.0, 120.0], [0.0, 120.0]]}],
+        "bubbles": [
+            {"id": 0, "points": [[20.0, 20.0], [140.0, 20.0], [140.0, 100.0], [20.0, 100.0]]}
+        ],
+        "texts": [
+            {
+                "points": [[40.0, 35.0], [120.0, 35.0], [120.0, 85.0], [40.0, 85.0]],
+                "bubble_id": 0,
+                "source": "",
+                "translation": "Hello!",
+                "target_language": "en",
+                "direction": "horizontal",
+                "typography": {
+                    "size": 20.0,
+                    "color": [0, 0, 0, 255],
+                    "stroke_color": None,
+                    "stroke_width": None,
+                    "writing_mode": "horizontal",
+                },
+            }
+        ],
+    }
+    layers = renderer.render_layers(json.dumps(scene))
+    assert len(layers) == 1
+    layer = layers[0]
+    assert layer["text_index"] == 0
+    assert layer["font_size"] > 0.0
+    assert layer["missing_glyph"] is False
+    w, h = layer["width"], layer["height"]
+    assert w > 0 and h > 0
+    rgba = np.frombuffer(layer["rgba"], dtype=np.uint8).reshape(h, w, 4)
+    assert np.any(rgba[:, :, 3] > 16)

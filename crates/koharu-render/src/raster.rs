@@ -114,7 +114,7 @@ impl CpuRasterizer {
 
             draw_rgba(&mut entry.ctx, rgba_in, target_w, target_h, has_alpha);
             for run in runs {
-                draw_glyph_run(&mut entry.ctx, &mut entry.resources, run);
+                draw_glyph_run(&mut entry.ctx, &mut entry.resources, run, run.transform);
             }
 
             let mut target = Pixmap::new(target_w, target_h);
@@ -132,6 +132,56 @@ impl CpuRasterizer {
         };
 
         encode_minimal_png(&rgba, width, height, true)
+    }
+
+    /// Rasterizes isolated glyph runs onto a transparent `(left, top, width, height)` canvas.
+    pub(crate) fn rasterize_layer(
+        &self,
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        runs: &[GlyphRun],
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 || runs.is_empty() {
+            return Ok(Vec::new());
+        }
+        validate_surface(width, height)?;
+        let target_w = u16::try_from(width).context("CPU layer surface width exceeds u16::MAX")?;
+        let target_h =
+            u16::try_from(height).context("CPU layer surface height exceeds u16::MAX")?;
+        let shift = Affine::translate((-f64::from(left), -f64::from(top)));
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_or_insert_with(|| ReusableContext {
+            ctx: RenderContext::new(target_w, target_h),
+            resources: Resources::new(),
+        });
+        if entry.ctx.width() != target_w || entry.ctx.height() != target_h {
+            entry.ctx.reset_and_resize(target_w, target_h);
+        } else {
+            entry.ctx.reset();
+        }
+        for run in runs {
+            draw_glyph_run(
+                &mut entry.ctx,
+                &mut entry.resources,
+                run,
+                shift * run.transform,
+            );
+        }
+        let mut target = Pixmap::new(target_w, target_h);
+        entry.ctx.flush();
+        entry.ctx.render_with(
+            &mut target,
+            &mut entry.resources,
+            RasterizerSettings {
+                render_mode: RenderMode::OptimizeSpeed,
+                ..Default::default()
+            },
+        );
+        entry.ctx.reset();
+        Ok(target.take_rgba8(ImageAlphaType::Alpha))
     }
 }
 
@@ -168,7 +218,12 @@ fn draw_rgba(
     ));
 }
 
-fn draw_glyph_run(ctx: &mut RenderContext, resources: &mut Resources, run: &GlyphRun) {
+fn draw_glyph_run(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    run: &GlyphRun,
+    transform: Affine,
+) {
     let [r, g, b, a] = run.color;
     let color = Color::from_rgba8(r, g, b, a);
     let alpha = color.components[3];
@@ -179,13 +234,20 @@ fn draw_glyph_run(ctx: &mut RenderContext, resources: &mut Resources, run: &Glyp
                 ctx.set_transform(Affine::IDENTITY);
                 ctx.push_opacity_layer(alpha);
             }
-            draw_glyphs(ctx, resources, run, (opaque, None), glyphs);
-            draw_glyphs(ctx, resources, run, (opaque, Some(stroke)), glyphs);
+            draw_glyphs(ctx, resources, run, transform, (opaque, None), glyphs);
+            draw_glyphs(
+                ctx,
+                resources,
+                run,
+                transform,
+                (opaque, Some(stroke)),
+                glyphs,
+            );
             if alpha < 1.0 {
                 ctx.pop_layer();
             }
         } else {
-            draw_glyphs(ctx, resources, run, (color, None), glyphs);
+            draw_glyphs(ctx, resources, run, transform, (color, None), glyphs);
         }
     });
 }
@@ -236,13 +298,14 @@ fn draw_glyphs(
     ctx: &mut RenderContext,
     resources: &mut Resources,
     run: &GlyphRun,
+    transform: Affine,
     (color, stroke): (Color, Option<&Stroke>),
     glyphs: &[Glyph],
 ) {
     if glyphs.is_empty() {
         return;
     }
-    ctx.set_transform(run.transform);
+    ctx.set_transform(transform);
     ctx.reset_paint_transform();
     ctx.set_paint(color);
     if let Some(stroke) = stroke {

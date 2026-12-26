@@ -11,6 +11,7 @@ use crate::{
     script::is_chinese_or_japanese_text,
     types::{Bounds, TextAlign},
 };
+use kurbo::Point;
 
 const LINE_HEIGHT: f32 = 1.2;
 
@@ -70,6 +71,13 @@ pub(crate) struct StrokeOptions {
     pub(crate) width_px: f32,
 }
 
+pub(crate) struct RenderedLayer {
+    pub(crate) font_size: f32,
+    pub(crate) missing_glyph: bool,
+    pub(crate) bounds: Option<(f64, f64, f64, f64)>,
+    pub(crate) runs: Vec<GlyphRun>,
+}
+
 /// Shapes text and emits Vello `GlyphRun`s directly.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TextRenderer;
@@ -81,6 +89,17 @@ impl TextRenderer {
         fonts: &Fonts,
         placement: Affine,
     ) -> Result<Vec<GlyphRun>> {
+        Ok(self
+            .render_descriptor_detailed(descriptor, fonts, placement)?
+            .runs)
+    }
+
+    pub(crate) fn render_descriptor_detailed(
+        &self,
+        descriptor: &TextNodeDescriptor,
+        fonts: &Fonts,
+        placement: Affine,
+    ) -> Result<RenderedLayer> {
         let fonts = descriptor.resolve_fonts(fonts)?;
         let PositionedText {
             run: layout, x, y, ..
@@ -100,7 +119,52 @@ impl TextRenderer {
             descriptor.foreground_color,
             0.0,
         );
-        Ok(runs)
+        let mut glyph_count = 0usize;
+        let mut has_notdef = false;
+        for line in &layout.lines {
+            glyph_count += line.glyphs.len();
+            if line.glyphs.iter().any(|g| g.glyph_id == 0) {
+                has_notdef = true;
+            }
+        }
+        let raw_bounds = TextLayout::ink_bounds(layout.font_size, &layout.lines)
+            .map(|(x0, y0, x1, y1)| (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1)))
+            .or_else(|| {
+                (glyph_count > 0).then_some((
+                    0.0,
+                    0.0,
+                    f64::from(layout.width),
+                    f64::from(layout.height),
+                ))
+            });
+        let bounds = raw_bounds.map(|(x0, y0, x1, y1)| {
+            let stroke_pad = stroke.map_or(0.0, |s| f64::from(s.width_px));
+            let pad = stroke_pad + f64::from(layout.font_size) * 0.25 + 4.0;
+            let corners = [
+                Point::new(x0 - pad, y0 - pad),
+                Point::new(x1 + pad, y0 - pad),
+                Point::new(x1 + pad, y1 + pad),
+                Point::new(x0 - pad, y1 + pad),
+            ]
+            .map(|p| transform * p);
+            let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let max_x = corners
+                .iter()
+                .map(|p| p.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let max_y = corners
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            (min_x, min_y, max_x, max_y)
+        });
+        Ok(RenderedLayer {
+            font_size: layout.font_size,
+            missing_glyph: glyph_count == 0 || has_notdef,
+            bounds,
+            runs,
+        })
     }
 
     /// Lays free text out so its block covers at most `area` inside `bounds`.

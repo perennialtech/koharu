@@ -44,10 +44,23 @@ pub(crate) struct FlowShare {
 }
 
 pub(crate) struct TextDraft {
+    pub(crate) text_index: usize,
     pub(crate) geometry: Vec<[f64; 2]>,
     pub(crate) frame: GeometryFrame,
     pub(crate) descriptor: TextNodeDescriptor,
     pub(crate) intent: LetteringIntent,
+}
+
+/// Isolated rasterized text layer produced after page-level lettering coordination.
+pub struct RenderedTextLayer {
+    pub text_index: usize,
+    pub font_size: f32,
+    pub missing_glyph: bool,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 pub(crate) struct CompiledPage {
@@ -115,6 +128,63 @@ impl PageRenderer {
 
         self.rasterizer
             .rasterize_png(scene.width, scene.height, pixels, has_alpha, &glyph_runs)
+    }
+
+    /// Runs page-level lettering coordination and returns each text layer rasterized in isolation.
+    pub fn render_layers(&self, scene: &RenderSceneInput) -> Result<Vec<RenderedTextLayer>> {
+        validate_surface(scene.width, scene.height)?;
+
+        let compiled = self.compile(scene)?;
+        if compiled.texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fonts
+            .prepare(self.font_families.first().map(String::as_str))?;
+        let coordinated = lettering::coordinate(compiled, &self.fonts)?;
+        let shaped = coordinated
+            .texts
+            .par_iter()
+            .map(|draft| {
+                let placement = text_placement(draft.frame);
+                Ok((
+                    draft.text_index,
+                    TextRenderer.render_descriptor_detailed(
+                        &draft.descriptor,
+                        &self.fonts,
+                        placement,
+                    )?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut layers = Vec::with_capacity(shaped.len());
+        for (text_index, layer) in shaped {
+            let (left, top, width, height, rgba) = if let Some((x0, y0, x1, y1)) = layer.bounds {
+                let left = x0.floor() as i32;
+                let top = y0.floor() as i32;
+                let right = x1.ceil() as i32;
+                let bottom = y1.ceil() as i32;
+                let width = u32::try_from((right - left).max(0)).unwrap_or(0);
+                let height = u32::try_from((bottom - top).max(0)).unwrap_or(0);
+                let rgba =
+                    self.rasterizer
+                        .rasterize_layer(left, top, width, height, &layer.runs)?;
+                (left, top, width, height, rgba)
+            } else {
+                (0, 0, 0, 0, Vec::new())
+            };
+            layers.push(RenderedTextLayer {
+                text_index,
+                font_size: layer.font_size,
+                missing_glyph: layer.missing_glyph,
+                left,
+                top,
+                width,
+                height,
+                rgba,
+            });
+        }
+        Ok(layers)
     }
 
     fn compile(&self, scene: &RenderSceneInput) -> Result<CompiledPage> {
@@ -328,6 +398,7 @@ impl PageRenderer {
                 setting: TextSetting::default(),
             };
             texts.push(TextDraft {
+                text_index: text_idx,
                 geometry: placement.geometry,
                 frame: placement.frame,
                 descriptor,
@@ -787,5 +858,15 @@ mod tests {
         let info = reader.next_frame(&mut buf).unwrap();
         assert_eq!((info.width, info.height), (160, 120));
         assert!(buf[..info.buffer_size()].iter().any(|&v| v < 128));
+
+        assert!(renderer.render_layers(&empty_scene).unwrap().is_empty());
+        let layers = renderer.render_layers(&scene).unwrap();
+        assert_eq!(layers.len(), 1);
+        let layer = &layers[0];
+        assert_eq!(layer.text_index, 0);
+        assert!(layer.font_size > 0.0);
+        assert!(!layer.missing_glyph);
+        assert_eq!(layer.rgba.len(), (layer.width * layer.height * 4) as usize);
+        assert!(layer.rgba.chunks_exact(4).any(|px| px[3] > 16));
     }
 }

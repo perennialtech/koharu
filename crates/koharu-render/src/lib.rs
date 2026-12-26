@@ -13,16 +13,20 @@ mod text_renderer;
 mod types;
 
 pub use fonts::FontResolver;
-pub use render::PageRenderer;
+pub use render::{PageRenderer, RenderedTextLayer};
 pub use types::{BubbleInput, PanelInput, RenderSceneInput, TextInput, TypographyInput};
 
 #[cfg(feature = "python")]
 mod py {
     use std::{path::PathBuf, sync::Arc};
 
-    use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyBytes};
+    use pyo3::{
+        exceptions::PyRuntimeError,
+        prelude::*,
+        types::{PyBytes, PyDict, PyList},
+    };
 
-    use crate::{FontResolver, RenderSceneInput, render};
+    use crate::{FontResolver, RenderSceneInput, RenderedTextLayer, render};
 
     /// Reusable synchronous headless page renderer backed by HarfRust/Skrifa and Vello CPU.
     #[pyclass]
@@ -67,6 +71,36 @@ mod py {
                 })
                 .map_err(|err| PyRuntimeError::new_err(format!("{err:#}")))?;
             Ok(PyBytes::new(py, &png))
+        }
+
+        /// Renders each coordinated text layer in isolation for layout/overflow auditing.
+        #[pyo3(signature = (scene_json))]
+        fn render_layers<'py>(
+            &self,
+            py: Python<'py>,
+            scene_json: &str,
+        ) -> PyResult<Bound<'py, PyList>> {
+            let json = scene_json.to_owned();
+            let layers: Vec<RenderedTextLayer> = py
+                .detach(|| -> anyhow::Result<Vec<RenderedTextLayer>> {
+                    let scene: RenderSceneInput = serde_json::from_str(&json)?;
+                    self.inner.render_layers(&scene)
+                })
+                .map_err(|err| PyRuntimeError::new_err(format!("{err:#}")))?;
+            let out = PyList::empty(py);
+            for layer in layers {
+                let d = PyDict::new(py);
+                d.set_item("text_index", layer.text_index)?;
+                d.set_item("font_size", layer.font_size)?;
+                d.set_item("missing_glyph", layer.missing_glyph)?;
+                d.set_item("left", layer.left)?;
+                d.set_item("top", layer.top)?;
+                d.set_item("width", layer.width)?;
+                d.set_item("height", layer.height)?;
+                d.set_item("rgba", PyBytes::new(py, &layer.rgba))?;
+                out.append(d)?;
+            }
+            Ok(out)
         }
     }
 
