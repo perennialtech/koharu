@@ -11,7 +11,7 @@ from koharu.runtime.trt import ShapeRange, Stream, TrtSession
 
 MODEL_FILE = HuggingFaceFile(
     repository="perennialtech/lama-halo",
-    revision="1f49b078a2619229ce7f1d398c24689e58e778be",
+    revision="0507c28db628eb86c302c5f32aa0390179c91ede",
     filename="onnx/lama-halo-dynamic.onnx",
 )
 
