@@ -100,6 +100,7 @@ def test_choose_and_filter_applies_second_chance_nms_and_dialogue_first() -> Non
     assert sel.n_text == 1
     assert [p.index for p in sel.proposals] == [1, 0, 3]
     assert [p.is_text for p in sel.proposals] == [True, False, False]
+    assert [p.check_logit for p in sel.proposals] == pytest.approx([0.0, 2.0, 3.0])
 
 
 def test_panel_decode_and_preprocess() -> None:
@@ -261,7 +262,12 @@ def test_vertical_window_slicing_and_merge() -> None:
     assert wins_edge[0] == (0, 1600) and wins_edge[-1] == (1041, 2641)
     assert wins_edge[1][0] > 400 and wins_edge[2][0] - wins_edge[1][0] > 400
 
-    def _det(label: str, score: float, bbox: tuple[float, float, float, float]) -> LayoutDetection:
+    def _det(
+        label: str,
+        score: float,
+        bbox: tuple[float, float, float, float],
+        check_logit: float | None = None,
+    ) -> LayoutDetection:
         x0, y0, x1, y1 = (int(v) for v in bbox)
         px = np.full((max(1, y1 - y0), max(1, x1 - x0)), 255, dtype=np.uint8)
         m = LayoutMask(x=x0, y=y0, width=px.shape[1], height=px.shape[0], pixels=px)
@@ -273,6 +279,7 @@ def test_vertical_window_slicing_and_merge() -> None:
             mask=m,
             stroke_mask=m,
             outline_mask=m,
+            check_logit=check_logit,
         )
 
     # Window 0 [0, 800), Window 1 [520, 1320) on a 400x1320 strip.
@@ -285,23 +292,26 @@ def test_vertical_window_slicing_and_merge() -> None:
         400,
         800,
         [
-            _det("text", 0.85, (20.0, 600.0, 120.0, 660.0)),
-            _det("text", 0.99, (150.0, 720.0, 250.0, 800.0)),
-            _det("onomatopoeia", 0.88, (300.0, 480.0, 360.0, 800.0)),
+            _det("text", 0.85, (20.0, 600.0, 120.0, 660.0), check_logit=4.0),
+            _det("text", 0.99, (150.0, 720.0, 250.0, 800.0), check_logit=5.0),
+            _det("onomatopoeia", 0.88, (300.0, 480.0, 360.0, 800.0), check_logit=6.2),
         ],
     )
     w1 = LayoutDetections(
         400,
         800,
         [
-            _det("text", 0.95, (20.0, 80.0, 120.0, 140.0)),
-            _det("text", 0.90, (150.0, 200.0, 250.0, 310.0)),
-            _det("onomatopoeia", 0.91, (300.0, 0.0, 360.0, 340.0)),
+            _det("text", 0.95, (20.0, 80.0, 120.0, 140.0), check_logit=7.5),
+            _det("text", 0.90, (150.0, 200.0, 250.0, 310.0), check_logit=None),
+            _det("onomatopoeia", 0.91, (300.0, 0.0, 360.0, 340.0), check_logit=8.1),
         ],
     )
     merged = merge_vertical_window_detections(400, 1320, [(0, 800, w0), (520, 1320, w1)])
     assert len(merged.detections) == 3
     assert [d.label for d in merged.detections] == ["text", "text", "onomatopoeia"]
+    assert merged.detections[0].check_logit == pytest.approx(7.5)
+    assert merged.detections[1].check_logit is None
+    assert merged.detections[2].check_logit == pytest.approx(8.1)
     assert merged.detections[0].bbox == (20.0, 600.0, 120.0, 660.0)
     assert merged.detections[0].score == pytest.approx(0.95)
     assert merged.detections[0].mask.y == 600

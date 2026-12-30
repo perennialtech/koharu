@@ -28,7 +28,8 @@ from koharu.runtime.trt import DeviceBuffer, ShapeRange, Stream, TrtSession, pro
 logger = logging.getLogger(__name__)
 
 REPO = "perennialtech/koharu-layout-3-onnx"
-REV = "bf784f89ca38e0bb7e4307698d297e3c650a161a"
+REV = "0aa70988f6600a034a0502fae866be6a7c9c3558"
+BRIDGE_GATE_FILE = HuggingFaceFile(REPO, REV, "bridge_gate_v1.json.gz")
 
 
 def _hf(tag: str, suffix: str) -> HuggingFaceFile:
@@ -135,6 +136,7 @@ class LayoutDetection:
     mask: LayoutMask
     stroke_mask: LayoutMask | None = None
     outline_mask: LayoutMask | None = None
+    check_logit: float | None = None
 
 
 @dataclass(slots=True)
@@ -368,6 +370,7 @@ class Proposal:
     bbox: tuple[float, float, float, float]
     is_text: bool
     score: float
+    check_logit: float | None = None
 
 
 @dataclass(slots=True)
@@ -529,6 +532,7 @@ def merge_vertical_window_detections(
                 mask=shifted_mask,
                 stroke_mask=_shift_mask(det.stroke_mask, y0),
                 outline_mask=_shift_mask(det.outline_mask, y0),
+                check_logit=det.check_logit,
             )
             candidates.append(
                 _WindowCandidate(
@@ -600,6 +604,13 @@ def merge_vertical_window_detections(
             comb_mask, area = _union_masks(cur.det.mask, cj.det.mask)
             comb_stroke, _ = _union_masks(cur.det.stroke_mask, cj.det.stroke_mask)
             comb_outline, _ = _union_masks(cur.det.outline_mask, cj.det.outline_mask)
+            comb_check: float | None
+            if cur.det.check_logit is not None and cj.det.check_logit is not None:
+                comb_check = max(cur.det.check_logit, cj.det.check_logit)
+            else:
+                comb_check = (
+                    cur.det.check_logit if cur.det.check_logit is not None else cj.det.check_logit
+                )
             stitched_det = LayoutDetection(
                 label=cur.det.label,
                 score=max(cur.det.score, cj.det.score),
@@ -608,6 +619,7 @@ def merge_vertical_window_detections(
                 mask=comb_mask if comb_mask is not None else LayoutMask(),
                 stroke_mask=comb_stroke,
                 outline_mask=comb_outline,
+                check_logit=comb_check,
             )
             cur = _WindowCandidate(
                 det=stitched_det,
@@ -715,6 +727,7 @@ def choose_and_filter(
                 bbox=(float(b[0]), float(b[1]), float(b[2]), float(b[3])),
                 is_text=is_text,
                 score=s,
+                check_logit=float(check_1d[idx]),
             )
         )
 
@@ -818,6 +831,7 @@ def decode_detections(
                 mask=mask,
                 stroke_mask=stroke_mask,
                 outline_mask=outline_mask,
+                check_logit=prop.check_logit,
             )
         )
     return LayoutDetections(image_width=orig_w, image_height=orig_h, detections=detections)
@@ -932,6 +946,7 @@ class KoharuLayout3:
         inkc_path = _hf(tag, f"koharu-layout-3-ink-coarse-{tag}.onnx").resolve()
         inks_path = _hf(tag, f"koharu-layout-3-ink-strip-{tag}.onnx").resolve()
         det_path = _hf(tag, f"koharu-layout-3-detail-{tag}.onnx").resolve()
+        BRIDGE_GATE_FILE.resolve()
 
         raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         c = raw_cfg["config"]

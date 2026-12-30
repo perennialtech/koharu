@@ -13,6 +13,7 @@ from koharu.models.bubbles import ComicTextBubbleDetection, ComicTextBubbleLabel
 from koharu.models.layout3 import LayoutDetection, LayoutDetections, LayoutMask
 from koharu.models.panels import MangaPanelDetection
 from koharu.models.typography import measure_typography
+from koharu.pipeline.bridge_gate import suppress_bridge_wrappers
 
 COLOR_SNAP_DARK = 88
 COLOR_SNAP_LIGHT = 191
@@ -313,13 +314,14 @@ def _neighbouring_lines(a: Box, b: Box) -> bool:
     return gap <= line * TEXT_BLOCK_GAP and shared >= shorter * NEIGHBOURING_LINE_MIN_SHARED
 
 
-def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection]:
-    texts = [i for i, d in enumerate(detections) if d.label == "text"]
+def _assign_text_bubbles(
+    detections: Sequence[LayoutDetection], text_indices: Sequence[int]
+) -> list[int | None]:
+    """Assign each text detection to its containing bubble using mask-first containment."""
     bubbles = [i for i, d in enumerate(detections) if d.label == "bubble"]
     bubble_fg = {i: _has_fg(detections[i].mask) for i in bubbles}
-
     containers: list[int | None] = []
-    for idx in texts:
+    for idx in text_indices:
         text = detections[idx]
         best_bubble: int | None = None
         best_key: tuple[float, float] | None = None
@@ -335,6 +337,12 @@ def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection
                 if best_key is None or key > best_key:
                     best_key, best_bubble = key, b_idx
         containers.append(best_bubble)
+    return containers
+
+
+def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection]:
+    texts = [i for i, d in enumerate(detections) if d.label == "text"]
+    containers = _assign_text_bubbles(detections, texts)
 
     parent = list(range(len(texts)))
 
@@ -747,6 +755,7 @@ def postprocess_page(
     image_rgb: np.ndarray, detections: list[LayoutDetection]
 ) -> ProcessedDetectionPage:
     dets = non_maximum_suppression(detections, DUPLICATE_IOU)
+    dets = suppress_bridge_wrappers(image_rgb, dets)
     dets = merge_text_blocks(dets)
     dets = join_split_bubbles(dets)
     dets = suppress_nested_bubbles(dets)
