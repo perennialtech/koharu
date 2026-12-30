@@ -216,17 +216,30 @@ def test_lama_signed_distance_and_crop_size() -> None:
 
 
 def test_vertical_window_slicing_and_merge() -> None:
+    from PIL import Image
+
+    from koharu.models.layout3 import KoharuLayout3, Layout3Thresholds
+
+    # Empty image validation and narrow strips where win_h >= orig_h.
+    with pytest.raises(ValueError, match="empty image"):
+        compute_vertical_windows(0, 400)
+    with pytest.raises(ValueError, match="empty image"):
+        compute_vertical_windows(400, 0)
+    assert compute_vertical_windows(500, 100) == [(0, 500)]
+
     # Normal pages (AR <= 2.5) stay single-window bit-identical.
     assert compute_vertical_windows(1500, 1000) == [(0, 1500)]
     assert compute_vertical_windows(2500, 1000) == [(0, 2500)]
 
-    # Tall strips (AR > 2.5) produce overlapping 2:1 windows covering [0, orig_h].
+    # Tall strips (AR > 2.5) produce uniformly spaced overlapping 2:1 windows covering [0, orig_h].
     wins = compute_vertical_windows(2000, 400)
-    assert len(wins) >= 3
-    assert wins[0][0] == 0 and wins[-1][1] == 2000
-    for (y0, y1), (ny0, ny1) in zip(wins, wins[1:], strict=False):
-        assert y1 - y0 == 800
-        assert ny0 < y1 and ny1 > y1
+    assert wins == [(0, 800), (400, 1200), (800, 1600), (1200, 2000)]
+
+    # Stride-boundary heights avoid 1-pixel duplicate trailing windows.
+    wins_edge = compute_vertical_windows(2641, 800)
+    assert len(wins_edge) == 3
+    assert wins_edge[0] == (0, 1600) and wins_edge[-1] == (1041, 2641)
+    assert wins_edge[1][0] > 400 and wins_edge[2][0] - wins_edge[1][0] > 400
 
     def _det(label: str, score: float, bbox: tuple[float, float, float, float]) -> LayoutDetection:
         x0, y0, x1, y1 = (int(v) for v in bbox)
@@ -239,14 +252,15 @@ def test_vertical_window_slicing_and_merge() -> None:
             area=int(px.size),
             mask=m,
             stroke_mask=m,
+            outline_mask=m,
         )
 
     # Window 0 [0, 800), Window 1 [520, 1320) on a 400x1320 strip.
-    # 1) Normal overlap duplicate at y=[600, 660]: keep higher-score W1 copy.
+    # 1) Normal overlap duplicate at y=[600, 660]: keep higher-score W1 copy with shifted masks.
     # 2) Box clipped at W0 bottom edge y=[720, 800] vs full W1 y=[200, 310] -> [720, 830]:
     #    unclipped W1 must suppress clipped W0 even if W0 has higher score.
     # 3) Giant SFX spanning the full overlap: W0 [480, 800] + W1 [0, 340] -> [520, 860]
-    #    stitches into [480, 860].
+    #    stitches into [480, 860] with unioned mask/stroke_mask/outline_mask.
     w0 = LayoutDetections(
         400,
         800,
@@ -270,7 +284,140 @@ def test_vertical_window_slicing_and_merge() -> None:
     assert [d.label for d in merged.detections] == ["text", "text", "onomatopoeia"]
     assert merged.detections[0].bbox == (20.0, 600.0, 120.0, 660.0)
     assert merged.detections[0].score == pytest.approx(0.95)
+    assert merged.detections[0].mask.y == 600
+    assert merged.detections[0].outline_mask is not None
+    assert merged.detections[0].outline_mask.y == 600
     assert merged.detections[1].bbox == (150.0, 720.0, 250.0, 830.0)
     assert merged.detections[1].score == pytest.approx(0.90)
     assert merged.detections[2].bbox == (300.0, 480.0, 360.0, 860.0)
     assert merged.detections[2].area == 60 * 380
+    assert merged.detections[2].mask.y == 480 and merged.detections[2].mask.height == 380
+    assert merged.detections[2].stroke_mask is not None
+    assert merged.detections[2].stroke_mask.y == 480
+    assert merged.detections[2].outline_mask is not None
+    assert merged.detections[2].outline_mask.height == 380
+
+    # Regression 1: two legitimately coexisting overlapping boxes near the overlap band must NOT
+    # falsely stitch their covered clipped halves into a truncated box that suppresses both.
+    w0_ov = LayoutDetections(
+        400,
+        800,
+        [
+            _det("onomatopoeia", 0.80, (100.0, 480.0, 200.0, 680.0)),  # Box A unclipped
+            _det("onomatopoeia", 0.90, (100.0, 530.0, 200.0, 800.0)),  # Box B clipped_bottom
+        ],
+    )
+    w1_ov = LayoutDetections(
+        400,
+        800,
+        [
+            _det("onomatopoeia", 0.90, (100.0, 0.0, 200.0, 160.0)),  # Box A clipped_top [520,680]
+            _det("onomatopoeia", 0.80, (100.0, 10.0, 200.0, 330.0)),  # Box B unclipped [530,850]
+        ],
+    )
+    merged_ov = merge_vertical_window_detections(400, 1320, [(0, 800, w0_ov), (520, 1320, w1_ov)])
+    assert [d.bbox for d in merged_ov.detections] == [
+        (100.0, 480.0, 200.0, 680.0),
+        (100.0, 530.0, 200.0, 850.0),
+    ]
+
+    # Regression 2: tall SFX spanning 4 windows [350, 1650] chains cleanly into 1 box.
+    # Also verify a 3-window span [450, 1450] (unclipped top in w1, clipped fragment in w0/w3)
+    # chains w1+w2 and suppresses redundant fragments from w0 and w3.
+    w_chain = [
+        (
+            0,
+            800,
+            LayoutDetections(
+                400,
+                800,
+                [
+                    _det("onomatopoeia", 0.85, (50.0, 350.0, 120.0, 800.0)),
+                    _det("onomatopoeia", 0.82, (220.0, 450.0, 290.0, 800.0)),
+                ],
+            ),
+        ),
+        (
+            400,
+            1200,
+            LayoutDetections(
+                400,
+                800,
+                [
+                    _det("onomatopoeia", 0.86, (50.0, 0.0, 120.0, 800.0)),
+                    _det("onomatopoeia", 0.87, (220.0, 50.0, 290.0, 800.0)),
+                ],
+            ),
+        ),
+        (
+            800,
+            1600,
+            LayoutDetections(
+                400,
+                800,
+                [
+                    _det("onomatopoeia", 0.88, (50.0, 0.0, 120.0, 800.0)),
+                    _det("onomatopoeia", 0.89, (220.0, 0.0, 290.0, 650.0)),
+                ],
+            ),
+        ),
+        (
+            1200,
+            2000,
+            LayoutDetections(
+                400,
+                800,
+                [
+                    _det("onomatopoeia", 0.90, (50.0, 0.0, 120.0, 450.0)),
+                    _det("onomatopoeia", 0.95, (220.0, 0.0, 290.0, 250.0)),
+                ],
+            ),
+        ),
+    ]
+    merged_chain = merge_vertical_window_detections(400, 2000, w_chain)
+    assert [d.bbox for d in merged_chain.detections] == [
+        (50.0, 350.0, 120.0, 1650.0),
+        (220.0, 450.0, 290.0, 1450.0),
+    ]
+    assert merged_chain.detections[0].area == 70 * 1300
+    assert merged_chain.detections[1].area == 70 * 1000
+
+    # Regression 3: a large unclipped SFX in the same or neighboring window must NOT suppress
+    # a dialogue `text` box near a cut edge via clipped containment.
+    w0_xl = LayoutDetections(
+        400,
+        800,
+        [
+            _det("onomatopoeia", 0.95, (50.0, 200.0, 350.0, 790.0)),
+            _det("text", 0.85, (120.0, 750.0, 220.0, 798.0)),
+        ],
+    )
+    w1_xl = LayoutDetections(
+        400,
+        800,
+        [_det("onomatopoeia", 0.96, (50.0, 180.0, 350.0, 400.0))],
+    )
+    merged_xl = merge_vertical_window_detections(400, 1320, [(0, 800, w0_xl), (520, 1320, w1_xl)])
+    assert any(
+        d.label == "text" and d.bbox == (120.0, 750.0, 220.0, 798.0) for d in merged_xl.detections
+    )
+
+    # Dispatch check: KoharuLayout3.inference calls single-window path on AR <= 2.5 and
+    # multi-window slicing on AR > 2.5, converting non-RGB inputs cleanly.
+    seen_shapes: list[tuple[int, int, str]] = []
+    stub = object.__new__(KoharuLayout3)
+
+    def _fake_single(rgb_img: Image.Image, thresholds: object = None) -> LayoutDetections:
+        seen_shapes.append((rgb_img.width, rgb_img.height, rgb_img.mode))
+        return LayoutDetections(rgb_img.width, rgb_img.height, [])
+
+    stub._inference_single = _fake_single  # type: ignore[method-assign]
+    th = Layout3Thresholds(text=0.4)
+    res_norm = stub.inference(Image.new("RGBA", (400, 800)), thresholds=th)
+    assert (res_norm.image_width, res_norm.image_height) == (400, 800)
+    assert seen_shapes == [(400, 800, "RGBA")]
+
+    seen_shapes.clear()
+    res_tall = stub.inference(Image.new("L", (400, 1320)), thresholds=th)
+    assert (res_tall.image_width, res_tall.image_height) == (400, 1320)
+    assert seen_shapes == [(400, 800, "RGB"), (400, 800, "RGB")]

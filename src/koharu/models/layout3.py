@@ -417,17 +417,12 @@ def compute_vertical_windows(orig_h: int, orig_w: int) -> list[tuple[int, int]]:
         max(round(win_h * VERTICAL_SLICE_OVERLAP_FRAC), VERTICAL_SLICE_MIN_OVERLAP_PX),
     )
     stride = max(1, win_h - overlap)
+    n_windows = math.ceil((orig_h - win_h) / stride) + 1
+    span = orig_h - win_h
     windows: list[tuple[int, int]] = []
-    y0 = 0
-    while True:
-        y1 = min(orig_h, y0 + win_h)
-        if y1 - y0 < win_h and y0 > 0:
-            y0 = max(0, orig_h - win_h)
-            y1 = orig_h
-        windows.append((y0, y1))
-        if y1 >= orig_h:
-            break
-        y0 += stride
+    for k in range(n_windows):
+        y0 = round(k * span / (n_windows - 1))
+        windows.append((y0, y0 + win_h))
     return windows
 
 
@@ -443,13 +438,17 @@ def _shift_mask(mask: LayoutMask | None, dy: int) -> LayoutMask | None:
     )
 
 
-def _union_masks(a: LayoutMask | None, b: LayoutMask | None) -> LayoutMask | None:
+def _union_masks(a: LayoutMask | None, b: LayoutMask | None) -> tuple[LayoutMask | None, int]:
     a_valid = a is not None and a.is_valid
     b_valid = b is not None and b.is_valid
     if not a_valid:
-        return b if b_valid else None
+        if b_valid:
+            assert b is not None
+            return b, int(np.count_nonzero(b.pixels))
+        return None, 0
     if not b_valid:
-        return a
+        assert a is not None
+        return a, int(np.count_nonzero(a.pixels))
     assert a is not None and b is not None
     x0 = min(a.x, b.x)
     y0 = min(a.y, b.y)
@@ -459,8 +458,10 @@ def _union_masks(a: LayoutMask | None, b: LayoutMask | None) -> LayoutMask | Non
     buf = np.zeros((h, w), dtype=np.uint8)
     buf[a.y - y0 : a.y - y0 + a.height, a.x - x0 : a.x - x0 + a.width] |= a.pixels
     buf[b.y - y0 : b.y - y0 + b.height, b.x - x0 : b.x - x0 + b.width] |= b.pixels
-    merged, _ = _trim_mask(buf, x0, y0)
-    return merged
+    merged, area = _trim_mask(buf, x0, y0)
+    if not merged.is_valid:
+        return None, 0
+    return merged, area
 
 
 @dataclass(slots=True)
@@ -468,11 +469,32 @@ class _WindowCandidate:
     det: LayoutDetection
     clipped_top: bool
     clipped_bottom: bool
-    win_idx: int
+    head_win_idx: int
+    tail_win_idx: int
+    win_indices: frozenset[int]
 
     @property
     def is_clipped(self) -> bool:
         return self.clipped_top or self.clipped_bottom
+
+
+def _is_covered_by_unclipped(
+    cand: _WindowCandidate, kept_unclipped: list[_WindowCandidate]
+) -> bool:
+    cb = cand.det.bbox
+    for prev in kept_unclipped:
+        pb = prev.det.bbox
+        if _iou_xyxy(cb, pb) >= LETTERING_NMS_IOU:
+            return True
+        if (
+            cand.is_clipped
+            and not prev.is_clipped
+            and cand.det.label == prev.det.label
+            and not (cand.win_indices & prev.win_indices)
+            and _containment_xyxy(cb, pb) >= VERTICAL_SLICE_CLIPPED_CONT_THR
+        ):
+            return True
+    return False
 
 
 def merge_vertical_window_detections(
@@ -482,14 +504,18 @@ def merge_vertical_window_detections(
 ) -> LayoutDetections:
     """Merge detections from overlapping vertical windows back into page coordinates.
 
-    Unclipped detections take priority over neighbor detections clipped by an interior cut
-    edge. Uncovered opposite-edge clipped halves from adjacent windows (for tall lettering
-    spanning an entire overlap band) are stitched by unioning boxes and masks.
+    Unclipped detections take priority over cross-window neighbor detections clipped by an
+    interior cut edge. Uncovered opposite-edge clipped halves from adjacent windows (for tall
+    lettering spanning one or more overlap bands) are chained by unioning boxes and masks.
     """
     candidates: list[_WindowCandidate] = []
+    win_bounds: list[tuple[int, int]] = []
+    win_margins: list[float] = []
     for win_idx, (y0, y1, res) in enumerate(window_results):
         win_h = y1 - y0
         margin = max(4.0, 0.005 * float(win_h))
+        win_bounds.append((y0, y1))
+        win_margins.append(margin)
         for det in res.detections:
             bx0, by0, bx1, by1 = det.bbox
             clipped_top = y0 > 0 and by0 <= margin
@@ -509,87 +535,104 @@ def merge_vertical_window_detections(
                     det=shifted,
                     clipped_top=clipped_top,
                     clipped_bottom=clipped_bottom,
-                    win_idx=win_idx,
+                    head_win_idx=win_idx,
+                    tail_win_idx=win_idx,
+                    win_indices=frozenset({win_idx}),
                 )
             )
 
-    # Stitch adjacent-window opposite-edge clipped halves before NMS so tall boxes spanning
-    # an overlap band become a single unclipped-equivalent candidate.
-    unclipped = [c for c in candidates if not c.is_clipped]
-    clipped = [c for c in candidates if c.is_clipped]
-    win_bounds = [(y0, y1) for y0, y1, _ in window_results]
+    # Phase 1: Greedy NMS over unclipped detections first so full detections establish
+    # coverage before any clipped halves are considered for stitching.
+    unclipped = sorted((c for c in candidates if not c.is_clipped), key=lambda c: -c.det.score)
+    kept_unclipped: list[_WindowCandidate] = []
+    for cand in unclipped:
+        cb = cand.det.bbox
+        if any(_iou_xyxy(cb, prev.det.bbox) >= LETTERING_NMS_IOU for prev in kept_unclipped):
+            continue
+        kept_unclipped.append(cand)
+
+    # Phase 2: Drop clipped detections already covered by a kept unclipped detection.
+    clipped = sorted(
+        (c for c in candidates if c.is_clipped and not _is_covered_by_unclipped(c, kept_unclipped)),
+        key=lambda c: (c.head_win_idx, -c.det.score),
+    )
+
+    # Phase 3: Iteratively chain uncovered opposite-edge clipped halves across 2+ adjacent windows,
+    # requiring both halves to genuinely cross the opposite window's interior cut edge.
     used_clipped: set[int] = set()
     stitched: list[_WindowCandidate] = []
     for i, ci in enumerate(clipped):
         if i in used_clipped or not ci.clipped_bottom:
             continue
-        best_j = -1
-        best_xiou = 0.0
-        bi = ci.det.bbox
-        for j, cj in enumerate(clipped):
-            if j in used_clipped or j == i or not cj.clipped_top:
-                continue
-            if cj.win_idx != ci.win_idx + 1 or cj.det.label != ci.det.label:
-                continue
-            bj = cj.det.bbox
-            ov_h = float(win_bounds[ci.win_idx][1] - win_bounds[cj.win_idx][0])
-            y_inter = min(bi[3], bj[3]) - max(bi[1], bj[1])
-            if y_inter < 0.5 * max(ov_h, 1.0):
-                continue
-            x_inter = max(0.0, min(bi[2], bj[2]) - max(bi[0], bj[0]))
-            x_union = max(bi[2], bj[2]) - min(bi[0], bj[0])
-            x_iou = x_inter / max(x_union, 1e-9)
-            if x_iou >= 0.50 and x_iou > best_xiou:
-                best_xiou = x_iou
-                best_j = j
-        if best_j >= 0:
+        cur = ci
+        chain_indices = [i]
+        while cur.clipped_bottom:
+            best_j = -1
+            best_xiou = 0.0
+            bi = cur.det.bbox
+            _, y1_cur = win_bounds[cur.tail_win_idx]
+            margin_cur = win_margins[cur.tail_win_idx]
+            for j, cj in enumerate(clipped):
+                if j in used_clipped or j in chain_indices or not cj.clipped_top:
+                    continue
+                if cj.head_win_idx != cur.tail_win_idx + 1 or cj.det.label != cur.det.label:
+                    continue
+                bj = cj.det.bbox
+                y0_next, _ = win_bounds[cj.head_win_idx]
+                margin_next = win_margins[cj.head_win_idx]
+                if bi[1] > float(y0_next) + margin_next or bj[3] < float(y1_cur) - margin_cur:
+                    continue
+                ov_h = float(y1_cur - y0_next)
+                y_inter = min(bi[3], bj[3]) - max(bi[1], bj[1])
+                if y_inter < 0.5 * max(ov_h, 1.0):
+                    continue
+                x_inter = max(0.0, min(bi[2], bj[2]) - max(bi[0], bj[0]))
+                x_union = max(bi[2], bj[2]) - min(bi[0], bj[0])
+                x_iou = x_inter / max(x_union, 1e-9)
+                if x_iou >= 0.50 and x_iou > best_xiou:
+                    best_xiou = x_iou
+                    best_j = j
+            if best_j < 0:
+                break
             cj = clipped[best_j]
-            used_clipped.add(i)
-            used_clipped.add(best_j)
+            chain_indices.append(best_j)
             bj = cj.det.bbox
-            comb_mask = _union_masks(ci.det.mask, cj.det.mask) or LayoutMask()
-            area = int(np.count_nonzero(comb_mask.pixels)) if comb_mask.is_valid else 0
+            comb_mask, area = _union_masks(cur.det.mask, cj.det.mask)
+            comb_stroke, _ = _union_masks(cur.det.stroke_mask, cj.det.stroke_mask)
+            comb_outline, _ = _union_masks(cur.det.outline_mask, cj.det.outline_mask)
             stitched_det = LayoutDetection(
-                label=ci.det.label,
-                score=max(ci.det.score, cj.det.score),
+                label=cur.det.label,
+                score=max(cur.det.score, cj.det.score),
                 bbox=(min(bi[0], bj[0]), min(bi[1], bj[1]), max(bi[2], bj[2]), max(bi[3], bj[3])),
                 area=area,
-                mask=comb_mask,
-                stroke_mask=_union_masks(ci.det.stroke_mask, cj.det.stroke_mask),
-                outline_mask=_union_masks(ci.det.outline_mask, cj.det.outline_mask),
+                mask=comb_mask if comb_mask is not None else LayoutMask(),
+                stroke_mask=comb_stroke,
+                outline_mask=comb_outline,
             )
-            stitched.append(
-                _WindowCandidate(
-                    det=stitched_det,
-                    clipped_top=ci.clipped_top,
-                    clipped_bottom=cj.clipped_bottom,
-                    win_idx=ci.win_idx,
-                )
+            cur = _WindowCandidate(
+                det=stitched_det,
+                clipped_top=cur.clipped_top,
+                clipped_bottom=cj.clipped_bottom,
+                head_win_idx=cur.head_win_idx,
+                tail_win_idx=cj.tail_win_idx,
+                win_indices=cur.win_indices | cj.win_indices,
             )
+        if len(chain_indices) > 1:
+            used_clipped.update(chain_indices)
+            stitched.append(cur)
+
+    # Phase 4: Final NMS across kept unclipped, stitched chains, and remaining clipped detections.
     remaining_clipped = [c for idx, c in enumerate(clipped) if idx not in used_clipped]
-    ordered = sorted(
-        [*unclipped, *stitched, *remaining_clipped],
+    tail_ordered = sorted(
+        [*stitched, *remaining_clipped],
         key=lambda c: (c.is_clipped, -c.det.score),
     )
 
-    kept: list[_WindowCandidate] = []
-    for cand in ordered:
-        cb = cand.det.bbox
-        suppressed = False
-        for prev in kept:
-            pb = prev.det.bbox
-            if _iou_xyxy(cb, pb) >= LETTERING_NMS_IOU:
-                suppressed = True
-                break
-            if (
-                cand.is_clipped
-                and not prev.is_clipped
-                and _containment_xyxy(cb, pb) >= VERTICAL_SLICE_CLIPPED_CONT_THR
-            ):
-                suppressed = True
-                break
-        if not suppressed:
-            kept.append(cand)
+    kept: list[_WindowCandidate] = list(kept_unclipped)
+    for cand in tail_ordered:
+        if _is_covered_by_unclipped(cand, kept):
+            continue
+        kept.append(cand)
 
     texts = [c.det for c in kept if c.det.label == "text"]
     onos = [c.det for c in kept if c.det.label != "text"]
