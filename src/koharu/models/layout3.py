@@ -46,6 +46,12 @@ BUCKETS_5: tuple[tuple[int, int], ...] = (
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 LETTERING_NMS_IOU = 0.50
+VERTICAL_SLICE_MIN_AR = 2.5
+VERTICAL_SLICE_WINDOW_AR = 2.0
+VERTICAL_SLICE_MIN_WINDOW_H = 512
+VERTICAL_SLICE_OVERLAP_FRAC = 0.35
+VERTICAL_SLICE_MIN_OVERLAP_PX = 128
+VERTICAL_SLICE_CLIPPED_CONT_THR = 0.70
 N_INK_STRIPS = 8
 INK_HALO = 8
 ROPE_HEAD_DIM = 64
@@ -379,6 +385,217 @@ def _iou_xyxy(a: tuple[float, float, float, float], b: tuple[float, float, float
     ua = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
     ub = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
     return inter / max(ua + ub - inter, 1e-9)
+
+
+def _containment_xyxy(
+    inner: tuple[float, float, float, float], outer: tuple[float, float, float, float]
+) -> float:
+    inter = max(0.0, min(inner[2], outer[2]) - max(inner[0], outer[0])) * max(
+        0.0, min(inner[3], outer[3]) - max(inner[1], outer[1])
+    )
+    if inter <= 0.0:
+        return 0.0
+    area = max(0.0, inner[2] - inner[0]) * max(0.0, inner[3] - inner[1])
+    return inter / max(area, 1e-9)
+
+
+def compute_vertical_windows(orig_h: int, orig_w: int) -> list[tuple[int, int]]:
+    """Compute overlapping vertical slice windows `[y0, y1)` for tall strips (`AR > 2.5`).
+
+    Normal pages (`orig_h <= orig_w * 2.5`) return a single `[(0, orig_h)]` window so they
+    stay bit-identical to whole-page inference.
+    """
+    if orig_w <= 0 or orig_h <= 0:
+        raise ValueError("cannot slice an empty image")
+    if orig_h <= orig_w * VERTICAL_SLICE_MIN_AR:
+        return [(0, orig_h)]
+    win_h = min(orig_h, max(round(orig_w * VERTICAL_SLICE_WINDOW_AR), VERTICAL_SLICE_MIN_WINDOW_H))
+    if win_h >= orig_h:
+        return [(0, orig_h)]
+    overlap = min(
+        win_h // 2,
+        max(round(win_h * VERTICAL_SLICE_OVERLAP_FRAC), VERTICAL_SLICE_MIN_OVERLAP_PX),
+    )
+    stride = max(1, win_h - overlap)
+    windows: list[tuple[int, int]] = []
+    y0 = 0
+    while True:
+        y1 = min(orig_h, y0 + win_h)
+        if y1 - y0 < win_h and y0 > 0:
+            y0 = max(0, orig_h - win_h)
+            y1 = orig_h
+        windows.append((y0, y1))
+        if y1 >= orig_h:
+            break
+        y0 += stride
+    return windows
+
+
+def _shift_mask(mask: LayoutMask | None, dy: int) -> LayoutMask | None:
+    if mask is None or not mask.is_valid:
+        return mask
+    return LayoutMask(
+        x=mask.x,
+        y=mask.y + dy,
+        width=mask.width,
+        height=mask.height,
+        pixels=mask.pixels,
+    )
+
+
+def _union_masks(a: LayoutMask | None, b: LayoutMask | None) -> LayoutMask | None:
+    a_valid = a is not None and a.is_valid
+    b_valid = b is not None and b.is_valid
+    if not a_valid:
+        return b if b_valid else None
+    if not b_valid:
+        return a
+    assert a is not None and b is not None
+    x0 = min(a.x, b.x)
+    y0 = min(a.y, b.y)
+    x1 = max(a.x + a.width, b.x + b.width)
+    y1 = max(a.y + a.height, b.y + b.height)
+    w, h = x1 - x0, y1 - y0
+    buf = np.zeros((h, w), dtype=np.uint8)
+    buf[a.y - y0 : a.y - y0 + a.height, a.x - x0 : a.x - x0 + a.width] |= a.pixels
+    buf[b.y - y0 : b.y - y0 + b.height, b.x - x0 : b.x - x0 + b.width] |= b.pixels
+    merged, _ = _trim_mask(buf, x0, y0)
+    return merged
+
+
+@dataclass(slots=True)
+class _WindowCandidate:
+    det: LayoutDetection
+    clipped_top: bool
+    clipped_bottom: bool
+    win_idx: int
+
+    @property
+    def is_clipped(self) -> bool:
+        return self.clipped_top or self.clipped_bottom
+
+
+def merge_vertical_window_detections(
+    orig_w: int,
+    orig_h: int,
+    window_results: list[tuple[int, int, LayoutDetections]],
+) -> LayoutDetections:
+    """Merge detections from overlapping vertical windows back into page coordinates.
+
+    Unclipped detections take priority over neighbor detections clipped by an interior cut
+    edge. Uncovered opposite-edge clipped halves from adjacent windows (for tall lettering
+    spanning an entire overlap band) are stitched by unioning boxes and masks.
+    """
+    candidates: list[_WindowCandidate] = []
+    for win_idx, (y0, y1, res) in enumerate(window_results):
+        win_h = y1 - y0
+        margin = max(4.0, 0.005 * float(win_h))
+        for det in res.detections:
+            bx0, by0, bx1, by1 = det.bbox
+            clipped_top = y0 > 0 and by0 <= margin
+            clipped_bottom = y1 < orig_h and by1 >= float(win_h) - margin
+            shifted_mask = _shift_mask(det.mask, y0) or LayoutMask()
+            shifted = LayoutDetection(
+                label=det.label,
+                score=det.score,
+                bbox=(bx0, by0 + float(y0), bx1, by1 + float(y0)),
+                area=det.area,
+                mask=shifted_mask,
+                stroke_mask=_shift_mask(det.stroke_mask, y0),
+                outline_mask=_shift_mask(det.outline_mask, y0),
+            )
+            candidates.append(
+                _WindowCandidate(
+                    det=shifted,
+                    clipped_top=clipped_top,
+                    clipped_bottom=clipped_bottom,
+                    win_idx=win_idx,
+                )
+            )
+
+    # Stitch adjacent-window opposite-edge clipped halves before NMS so tall boxes spanning
+    # an overlap band become a single unclipped-equivalent candidate.
+    unclipped = [c for c in candidates if not c.is_clipped]
+    clipped = [c for c in candidates if c.is_clipped]
+    win_bounds = [(y0, y1) for y0, y1, _ in window_results]
+    used_clipped: set[int] = set()
+    stitched: list[_WindowCandidate] = []
+    for i, ci in enumerate(clipped):
+        if i in used_clipped or not ci.clipped_bottom:
+            continue
+        best_j = -1
+        best_xiou = 0.0
+        bi = ci.det.bbox
+        for j, cj in enumerate(clipped):
+            if j in used_clipped or j == i or not cj.clipped_top:
+                continue
+            if cj.win_idx != ci.win_idx + 1 or cj.det.label != ci.det.label:
+                continue
+            bj = cj.det.bbox
+            ov_h = float(win_bounds[ci.win_idx][1] - win_bounds[cj.win_idx][0])
+            y_inter = min(bi[3], bj[3]) - max(bi[1], bj[1])
+            if y_inter < 0.5 * max(ov_h, 1.0):
+                continue
+            x_inter = max(0.0, min(bi[2], bj[2]) - max(bi[0], bj[0]))
+            x_union = max(bi[2], bj[2]) - min(bi[0], bj[0])
+            x_iou = x_inter / max(x_union, 1e-9)
+            if x_iou >= 0.50 and x_iou > best_xiou:
+                best_xiou = x_iou
+                best_j = j
+        if best_j >= 0:
+            cj = clipped[best_j]
+            used_clipped.add(i)
+            used_clipped.add(best_j)
+            bj = cj.det.bbox
+            comb_mask = _union_masks(ci.det.mask, cj.det.mask) or LayoutMask()
+            area = int(np.count_nonzero(comb_mask.pixels)) if comb_mask.is_valid else 0
+            stitched_det = LayoutDetection(
+                label=ci.det.label,
+                score=max(ci.det.score, cj.det.score),
+                bbox=(min(bi[0], bj[0]), min(bi[1], bj[1]), max(bi[2], bj[2]), max(bi[3], bj[3])),
+                area=area,
+                mask=comb_mask,
+                stroke_mask=_union_masks(ci.det.stroke_mask, cj.det.stroke_mask),
+                outline_mask=_union_masks(ci.det.outline_mask, cj.det.outline_mask),
+            )
+            stitched.append(
+                _WindowCandidate(
+                    det=stitched_det,
+                    clipped_top=ci.clipped_top,
+                    clipped_bottom=cj.clipped_bottom,
+                    win_idx=ci.win_idx,
+                )
+            )
+    remaining_clipped = [c for idx, c in enumerate(clipped) if idx not in used_clipped]
+    ordered = sorted(
+        [*unclipped, *stitched, *remaining_clipped],
+        key=lambda c: (c.is_clipped, -c.det.score),
+    )
+
+    kept: list[_WindowCandidate] = []
+    for cand in ordered:
+        cb = cand.det.bbox
+        suppressed = False
+        for prev in kept:
+            pb = prev.det.bbox
+            if _iou_xyxy(cb, pb) >= LETTERING_NMS_IOU:
+                suppressed = True
+                break
+            if (
+                cand.is_clipped
+                and not prev.is_clipped
+                and _containment_xyxy(cb, pb) >= VERTICAL_SLICE_CLIPPED_CONT_THR
+            ):
+                suppressed = True
+                break
+        if not suppressed:
+            kept.append(cand)
+
+    texts = [c.det for c in kept if c.det.label == "text"]
+    onos = [c.det for c in kept if c.det.label != "text"]
+    texts.sort(key=lambda d: (d.bbox[1], d.bbox[0]))
+    onos.sort(key=lambda d: (d.bbox[1], d.bbox[0]))
+    return LayoutDetections(image_width=orig_w, image_height=orig_h, detections=texts + onos)
 
 
 def choose_and_filter(
@@ -757,6 +974,19 @@ class KoharuLayout3:
             if not (math.isfinite(val) and 0.0 <= val <= 1.0):
                 raise ValueError(f"{name} threshold must be between 0 and 1, got {val}")
 
+        orig_w, orig_h = image.size
+        windows = compute_vertical_windows(orig_h, orig_w)
+        if len(windows) == 1:
+            return self._inference_single(image, th)
+
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        window_results: list[tuple[int, int, LayoutDetections]] = []
+        for y0, y1 in windows:
+            crop = rgb.crop((0, y0, orig_w, y1))
+            window_results.append((y0, y1, self._inference_single(crop, th)))
+        return merge_vertical_window_detections(orig_w, orig_h, window_results)
+
+    def _inference_single(self, image: Image.Image, th: Layout3Thresholds) -> LayoutDetections:
         t0 = time.monotonic()
         page = preprocess_layout3(image, self.config.vit_scale, self.precision)
         t_pre = time.monotonic()

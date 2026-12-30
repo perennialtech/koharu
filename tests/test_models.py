@@ -26,10 +26,15 @@ from koharu.models.lama_halo import crop_size, signed_distance
 from koharu.models.layout3 import (
     ChooseRule,
     Layout3Thresholds,
+    LayoutDetection,
+    LayoutDetections,
+    LayoutMask,
     ModelHyperparams,
     choose_and_filter,
+    compute_vertical_windows,
     decode_half,
     encode_half,
+    merge_vertical_window_detections,
     select_bucket,
 )
 from koharu.models.panels import decode_panels, preprocess_panel
@@ -208,3 +213,64 @@ def test_lama_signed_distance_and_crop_size() -> None:
     assert crop_size(700, 500) == (768, 512)
     assert crop_size(700, 700) == (768, 768)
     assert crop_size(800, 500) is None
+
+
+def test_vertical_window_slicing_and_merge() -> None:
+    # Normal pages (AR <= 2.5) stay single-window bit-identical.
+    assert compute_vertical_windows(1500, 1000) == [(0, 1500)]
+    assert compute_vertical_windows(2500, 1000) == [(0, 2500)]
+
+    # Tall strips (AR > 2.5) produce overlapping 2:1 windows covering [0, orig_h].
+    wins = compute_vertical_windows(2000, 400)
+    assert len(wins) >= 3
+    assert wins[0][0] == 0 and wins[-1][1] == 2000
+    for (y0, y1), (ny0, ny1) in zip(wins, wins[1:], strict=False):
+        assert y1 - y0 == 800
+        assert ny0 < y1 and ny1 > y1
+
+    def _det(label: str, score: float, bbox: tuple[float, float, float, float]) -> LayoutDetection:
+        x0, y0, x1, y1 = (int(v) for v in bbox)
+        px = np.full((max(1, y1 - y0), max(1, x1 - x0)), 255, dtype=np.uint8)
+        m = LayoutMask(x=x0, y=y0, width=px.shape[1], height=px.shape[0], pixels=px)
+        return LayoutDetection(
+            label=label,
+            score=score,
+            bbox=bbox,
+            area=int(px.size),
+            mask=m,
+            stroke_mask=m,
+        )
+
+    # Window 0 [0, 800), Window 1 [520, 1320) on a 400x1320 strip.
+    # 1) Normal overlap duplicate at y=[600, 660]: keep higher-score W1 copy.
+    # 2) Box clipped at W0 bottom edge y=[720, 800] vs full W1 y=[200, 310] -> [720, 830]:
+    #    unclipped W1 must suppress clipped W0 even if W0 has higher score.
+    # 3) Giant SFX spanning the full overlap: W0 [480, 800] + W1 [0, 340] -> [520, 860]
+    #    stitches into [480, 860].
+    w0 = LayoutDetections(
+        400,
+        800,
+        [
+            _det("text", 0.85, (20.0, 600.0, 120.0, 660.0)),
+            _det("text", 0.99, (150.0, 720.0, 250.0, 800.0)),
+            _det("onomatopoeia", 0.88, (300.0, 480.0, 360.0, 800.0)),
+        ],
+    )
+    w1 = LayoutDetections(
+        400,
+        800,
+        [
+            _det("text", 0.95, (20.0, 80.0, 120.0, 140.0)),
+            _det("text", 0.90, (150.0, 200.0, 250.0, 310.0)),
+            _det("onomatopoeia", 0.91, (300.0, 0.0, 360.0, 340.0)),
+        ],
+    )
+    merged = merge_vertical_window_detections(400, 1320, [(0, 800, w0), (520, 1320, w1)])
+    assert len(merged.detections) == 3
+    assert [d.label for d in merged.detections] == ["text", "text", "onomatopoeia"]
+    assert merged.detections[0].bbox == (20.0, 600.0, 120.0, 660.0)
+    assert merged.detections[0].score == pytest.approx(0.95)
+    assert merged.detections[1].bbox == (150.0, 720.0, 250.0, 830.0)
+    assert merged.detections[1].score == pytest.approx(0.90)
+    assert merged.detections[2].bbox == (300.0, 480.0, 360.0, 860.0)
+    assert merged.detections[2].area == 60 * 380
