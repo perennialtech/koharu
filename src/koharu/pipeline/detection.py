@@ -13,6 +13,7 @@ from koharu.models.bubbles import ComicTextBubbleDetection, ComicTextBubbleLabel
 from koharu.models.layout3 import LayoutDetection, LayoutDetections, LayoutMask
 from koharu.models.panels import MangaPanelDetection
 from koharu.models.typography import measure_typography
+from koharu.pipeline.bridge_gate import suppress_bridge_wrappers
 
 COLOR_SNAP_DARK = 88
 COLOR_SNAP_LIGHT = 191
@@ -747,6 +748,7 @@ def postprocess_page(
     image_rgb: np.ndarray, detections: list[LayoutDetection]
 ) -> ProcessedDetectionPage:
     dets = non_maximum_suppression(detections, DUPLICATE_IOU)
+    dets = suppress_bridge_wrappers(image_rgb, dets)
     dets = merge_text_blocks(dets)
     dets = join_split_bubbles(dets)
     dets = suppress_nested_bubbles(dets)
