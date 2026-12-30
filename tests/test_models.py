@@ -155,6 +155,10 @@ def test_hayai_v2_multi_tier_budget() -> None:
 
     # Extreme aspect-ratio banners must never let merged vision RoPE coords collide with
     # TEXT_ROPE_OFFSET (64.0): max merged side <= 64 (coords 0..63 < 64.0).
+    assert target_size(75, 1637, 1024) == (96, 2048)
+    assert target_size(40, 2400, 512) == (48, 2048)
+    assert budget(100, 2500) == 768
+    assert target_size(100, 2500, 768) == (96, 2048)
     for h, w in ((75, 1637), (1637, 75), (40, 2400), (2400, 40), (16, 4000)):
         for lim in (512, 768, 1024):
             th, tw = target_size(h, w, lim)
