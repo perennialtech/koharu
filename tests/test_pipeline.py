@@ -434,11 +434,30 @@ async def test_pipeline_detect_page_and_ocr_page_stage_methods() -> None:
         await pipe.close()
 
 
-def test_bridge_gate_model_and_wrapper_suppression() -> None:
-    from koharu.pipeline.bridge_gate import BridgeGateModel, suppress_bridge_wrappers
+def test_bridge_gate_model_and_wrapper_suppression(monkeypatch: pytest.MonkeyPatch) -> None:
+    from koharu.pipeline.bridge_gate import (
+        BridgeGateModel,
+        _pixel_features,
+        suppress_bridge_wrappers,
+    )
 
-    model = BridgeGateModel.load_default()
-    assert (len(model.columns), len(model.trees)) == (26, 150)
+    # Offline 1-tree gate: drops bridges with dark divider (>0.5) & high bg contrast (>0.3).
+    model = BridgeGateModel.from_dict(
+        {
+            "columns": ["gap_line_dark_max", "bg_rgb_dist_max"],
+            "tau_drop": 0.5,
+            "lgbm_trees": [
+                {
+                    "f": [0, -1, 1, -1, -1],
+                    "t": [0.5, 0.0, 0.3, 0.0, 0.0],
+                    "l": [1, -1, 3, -1, -1],
+                    "r": [2, -1, 4, -1, -1],
+                    "v": [0.0, 2.0, 0.0, 1.5, -2.5],
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(BridgeGateModel, "load_default", classmethod(lambda _cls: model))
 
     # Synthetic 3-cell stat card (white header + black divider + dark blue value cells)
     img_split = np.full((360, 400, 3), 245, dtype=np.uint8)
@@ -480,6 +499,8 @@ def test_bridge_gate_model_and_wrapper_suppression() -> None:
         LayoutDetection("text", d.score, d.bbox, d.area, d.mask) for d in (c1, c2, c3, wrap_bad)
     ]
     assert len(suppress_bridge_wrappers(img_split, no_logit, model=model)) == 4
+    # Mixed child check_logit=None still gates wrapper with check_logit.
+    assert len(suppress_bridge_wrappers(img_split, [*no_logit[:3], wrap_bad], model=model)) == 3
     assert len(suppress_bridge_wrappers(img_split, [c1, c2, c3, wrap_bad], model=model)) == 3
     assert (
         len(
@@ -491,26 +512,33 @@ def test_bridge_gate_model_and_wrapper_suppression() -> None:
         )
         == 3
     )
+    assert len(suppress_bridge_wrappers(img_split, [c1, c2], model=model, tau=1.0)) == 2
 
-    # Uniform speech-bubble 2-line cohesive paragraph with strong wrapper is preserved & merged.
+    # Cohesive 2-line paragraph with gap > 0.6*line_h (30px > 21px) so model.predict_proba runs.
     img_para = np.full((360, 400, 3), 250, dtype=np.uint8)
     img_para[90:115, 80:280] = (20, 20, 20)
-    img_para[135:160, 80:280] = (20, 20, 20)
+    img_para[155:180, 80:280] = (20, 20, 20)
     p1 = LayoutDetection(
         "text", 0.86, (75.0, 85.0, 285.0, 120.0), 1000, _full_mask(75, 85, 210, 35), check_logit=8.0
     )
     p2 = LayoutDetection(
         "text",
         0.87,
-        (75.0, 130.0, 285.0, 165.0),
+        (75.0, 150.0, 285.0, 185.0),
         1000,
-        _full_mask(75, 130, 210, 35),
+        _full_mask(75, 150, 210, 35),
         check_logit=8.1,
     )
     wrap_good = LayoutDetection(
-        "text", 0.96, (72.0, 82.0, 288.0, 168.0), 2000, _full_mask(72, 82, 216, 86), check_logit=9.4
+        "text",
+        0.96,
+        (72.0, 82.0, 288.0, 188.0),
+        2000,
+        _full_mask(72, 82, 216, 106),
+        check_logit=9.4,
     )
     assert len(suppress_bridge_wrappers(img_para, [p1, p2, wrap_good], model=model)) == 3
+    assert len(suppress_bridge_wrappers(img_para, [p1, p2, wrap_good], model=model, tau=1.0)) == 2
     assert (
         len(
             [
@@ -521,4 +549,42 @@ def test_bridge_gate_model_and_wrapper_suppression() -> None:
         )
         == 1
     )
-    assert len(suppress_bridge_wrappers(img_split, [c1, c2], model=model, tau=1.0)) == 2
+
+    # Regression 1: unresized crop in 0.99<=sc<=1.01 band (width=1290) keeps exact alignment.
+    wide = np.full((420, 1290, 3), 245, dtype=np.uint8)
+    wide[:, 1020:1025] = 0
+    pf_wide = _pixel_features(
+        wide,
+        (50.0, 50.0, 1240.0, 360.0),
+        [(60.0, 60.0, 1010.0, 350.0), (1035.0, 60.0, 1230.0, 350.0)],
+    )
+    assert pf_wide["gap_line_dark_max"] > 0.9
+
+    # Regression 2: out-of-bounds empty crop returns zeroed pixel features cleanly.
+    pf_oob = _pixel_features(
+        img_split,
+        (900.0, 900.0, 1100.0, 1100.0),
+        [(910.0, 910.0, 980.0, 980.0), (1010.0, 910.0, 1090.0, 980.0)],
+    )
+    assert pf_oob["gap_line_dark_max"] == 0.0
+
+    # Regression 3: mask-first bubble containment (bubble bbox covers both lines, mask only line 1).
+    bmask = np.zeros((200, 300), dtype=np.uint8)
+    bmask[0:60, :] = 255
+    bub = LayoutDetection(
+        "bubble",
+        0.9,
+        (50.0, 40.0, 350.0, 240.0),
+        int(bmask.sum() // 255),
+        LayoutMask(50, 40, 300, 200, bmask),
+    )
+    l1 = LayoutDetection(
+        "text", 0.95, (70.0, 45.0, 230.0, 80.0), 1000, _full_mask(70, 45, 160, 35), check_logit=8.5
+    )
+    l2 = LayoutDetection(
+        "text", 0.95, (70.0, 90.0, 230.0, 125.0), 1000, _full_mask(70, 90, 160, 35), check_logit=8.5
+    )
+    lw = LayoutDetection(
+        "text", 0.45, (65.0, 40.0, 235.0, 130.0), 2000, _full_mask(65, 40, 170, 90), check_logit=1.0
+    )
+    assert len(suppress_bridge_wrappers(img_split, [bub, l1, l2, lw], model=model, tau=1.0)) == 3

@@ -28,7 +28,8 @@ from koharu.runtime.trt import DeviceBuffer, ShapeRange, Stream, TrtSession, pro
 logger = logging.getLogger(__name__)
 
 REPO = "perennialtech/koharu-layout-3-onnx"
-REV = "bf784f89ca38e0bb7e4307698d297e3c650a161a"
+REV = "0aa70988f6600a034a0502fae866be6a7c9c3558"
+BRIDGE_GATE_FILE = HuggingFaceFile(REPO, REV, "bridge_gate_v1.json.gz")
 
 
 def _hf(tag: str, suffix: str) -> HuggingFaceFile:
@@ -945,6 +946,7 @@ class KoharuLayout3:
         inkc_path = _hf(tag, f"koharu-layout-3-ink-coarse-{tag}.onnx").resolve()
         inks_path = _hf(tag, f"koharu-layout-3-ink-strip-{tag}.onnx").resolve()
         det_path = _hf(tag, f"koharu-layout-3-detail-{tag}.onnx").resolve()
+        BRIDGE_GATE_FILE.resolve()
 
         raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         c = raw_cfg["config"]

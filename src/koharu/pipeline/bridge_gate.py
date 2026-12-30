@@ -1,27 +1,28 @@
 """Compact CPU bridge-wrapper gate for `koharu-layout-3` (`apexM7`).
 
 Drops spurious coarse multi-block text wrappers before `merge_text_blocks()` using a
-150-tree pure-NumPy LightGBM evaluator (`bridge_gate_v1.json.gz`, 26 runtime-parity
-features). Runs strictly on `text` boxes bridging `>= 2` mutually disjoint child `text`
-boxes across distinct union-find components; leaf detections are never dropped.
+150-tree pure-Python LightGBM evaluator (`bridge_gate_v1.json.gz` from
+`perennialtech/koharu-layout-3-onnx`, 26 runtime-parity features). Runs strictly on `text`
+boxes bridging `>= 2` mutually disjoint child `text` boxes across distinct union-find
+components; leaf detections are never dropped.
 """
 
 from __future__ import annotations
 
 import functools
 import gzip
-import importlib.resources
 import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from koharu.models.layout3 import LETTERING_NMS_IOU, LayoutDetection
+from koharu.models.layout3 import BRIDGE_GATE_FILE, LETTERING_NMS_IOU, LayoutDetection
 
 Box = tuple[float, float, float, float]
 
@@ -32,7 +33,6 @@ class _Tree:
     t: tuple[float, ...]
     lc: tuple[int, ...]
     rc: tuple[int, ...]
-    d: tuple[int, ...]
     v: tuple[float, ...]
 
 
@@ -43,23 +43,28 @@ class BridgeGateModel:
     trees: tuple[_Tree, ...]
 
     @classmethod
-    @functools.lru_cache(maxsize=1)
-    def load_default(cls) -> BridgeGateModel:
-        res = importlib.resources.files("koharu.pipeline").joinpath("bridge_gate_v1.json.gz")
-        with res.open("rb") as raw, gzip.open(raw, "rb") as fh:
-            data: dict[str, Any] = json.loads(fh.read().decode("utf-8"))
+    def from_dict(cls, data: dict[str, Any]) -> BridgeGateModel:
         trees = tuple(
             _Tree(
                 tuple(t["f"]),
                 tuple(t["t"]),
                 tuple(t["l"]),
                 tuple(t["r"]),
-                tuple(t["d"]),
                 tuple(t["v"]),
             )
             for t in data["lgbm_trees"]
         )
         return cls(tuple(data["columns"]), float(data["tau_drop"]), trees)
+
+    @classmethod
+    def load_file(cls, path: Path) -> BridgeGateModel:
+        with gzip.open(path, "rb") as fh:
+            return cls.from_dict(json.loads(fh.read().decode("utf-8")))
+
+    @classmethod
+    @functools.lru_cache(maxsize=1)
+    def load_default(cls) -> BridgeGateModel:
+        return cls.load_file(BRIDGE_GATE_FILE.resolve())
 
     def predict_proba(self, features: dict[str, float]) -> float:
         x = [val if math.isfinite(val := float(features[c])) else 0.0 for c in self.columns]
@@ -67,9 +72,7 @@ class BridgeGateModel:
         for tr in self.trees:
             node = 0
             while (fi := tr.f[node]) >= 0:
-                xv = x[fi]
-                go_left = bool(tr.d[node]) if math.isnan(xv) else xv <= tr.t[node]
-                node = tr.lc[node] if go_left else tr.rc[node]
+                node = tr.lc[node] if x[fi] <= tr.t[node] else tr.rc[node]
             score += tr.v[node]
         return 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, score))))
 
@@ -148,31 +151,43 @@ def _pixel_features(image_rgb: np.ndarray, wb: Box, cbs: Sequence[Box]) -> dict[
     cx0, cy0 = max(0, math.floor(ux0 - pad)), max(0, math.floor(uy0 - pad))
     sub = image_rgb[cy0 : min(ih, math.ceil(uy1 + pad)), cx0 : min(iw, math.ceil(ux1 + pad))]
     ch, cw = sub.shape[:2]
+    if ch == 0 or cw == 0:
+        return {
+            "gap_line_dark_max": 0.0,
+            "gap_line_edge_max": 0.0,
+            "gap_color_std_med": 0.0,
+            "bg_rgb_dist_max": 0.0,
+            "fg_rgb_dist_max": 0.0,
+            "fg_rgb_dist_med": 0.0,
+            "nonchild_edge_density": 0.0,
+        }
     sc = min(
-        1280.0 / max(1, max(cw, ch)), 384.0 / max(1, min(cw, ch)) if min(cw, ch) < 384 else 1.0
+        1280.0 / max(1, max(cw, ch)),
+        384.0 / max(1, min(cw, ch)) if min(cw, ch) < 384 else 1.0,
     )
     if abs(sc - 1.0) > 0.01:
         nw, nh = max(1, round(cw * sc)), max(1, round(ch * sc))
         rgb = np.asarray(
             Image.fromarray(sub, "RGB").resize((nw, nh), Image.Resampling.LANCZOS), np.uint8
         )
+        sx, sy = nw / float(cw), nh / float(ch)
     else:
         nw, nh, rgb = cw, ch, sub
+        sx = sy = 1.0
 
     def _loc(b: Box) -> list[float]:
         return [
-            round(max(0.0, min(lim, (v - o) * sc)), 2)
-            for v, o, lim in (
-                (b[0], cx0, float(nw)),
-                (b[1], cy0, float(nh)),
-                (b[2], cx0, float(nw)),
-                (b[3], cy0, float(nh)),
-            )
+            round(max(0.0, min(float(nw), (b[0] - cx0) * sx)), 2),
+            round(max(0.0, min(float(nh), (b[1] - cy0) * sy)), 2),
+            round(max(0.0, min(float(nw), (b[2] - cx0) * sx)), 2),
+            round(max(0.0, min(float(nh), (b[3] - cy0) * sy)), 2),
         ]
 
-    wbox, cboxes = np.asarray(_loc(wb), np.float64), np.asarray([_loc(b) for b in cbs], np.float64)
+    wbox = np.asarray(_loc(wb), np.float64)
+    cboxes = np.asarray([_loc(b) for b in cbs], np.float64)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    gx, gy = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     gmag, agx, agy = np.hypot(gx, gy) / 1020.0, np.abs(gx) / 1020.0, np.abs(gy) / 1020.0
 
     ch_rgb = [_bg_fg_rgb(rgb, b) for b in cboxes]
@@ -207,14 +222,10 @@ def _pixel_features(image_rgb: np.ndarray, wb: Box, cbs: Sequence[Box]) -> dict[
     wx1, wy1 = max(wx0 + 1, min(nw, math.ceil(wbox[2]))), max(wy0 + 1, min(nh, math.ceil(wbox[3])))
     nc = np.ones((wy1 - wy0, wx1 - wx0), dtype=bool)
     for b in cboxes:
-        bx0, by0 = (
-            max(0, min(wx1 - wx0, math.floor(b[0]) - wx0)),
-            max(0, min(wy1 - wy0, math.floor(b[1]) - wy0)),
-        )
-        bx1, by1 = (
-            max(0, min(wx1 - wx0, math.ceil(b[2]) - wx0)),
-            max(0, min(wy1 - wy0, math.ceil(b[3]) - wy0)),
-        )
+        bx0 = max(0, min(wx1 - wx0, math.floor(b[0]) - wx0))
+        by0 = max(0, min(wy1 - wy0, math.floor(b[1]) - wy0))
+        bx1 = max(0, min(wx1 - wx0, math.ceil(b[2]) - wx0))
+        by1 = max(0, min(wy1 - wy0, math.ceil(b[3]) - wy0))
         nc[by0:by1, bx0:bx1] = False
     return {
         "gap_line_dark_max": max(dark_l, default=0.0),
@@ -230,21 +241,19 @@ def _pixel_features(image_rgb: np.ndarray, wb: Box, cbs: Sequence[Box]) -> dict[
 def _extract_features(
     image_rgb: np.ndarray,
     wrapper: LayoutDetection,
+    check_logit: float,
     children: Sequence[LayoutDetection],
     area_fn: Any,
     iou_fn: Any,
 ) -> dict[str, float]:
-    assert wrapper.check_logit is not None
     oh, ow = float(max(1, image_rgb.shape[0])), float(max(1, image_rgb.shape[1]))
     cs = [float(c.score) for c in children]
     c_med, c_max = float(np.median(cs)), max(cs)
     wb, cbs = wrapper.bbox, [c.bbox for c in children]
     cboxes = np.asarray(cbs, dtype=np.float64)
     ww, wh = max(1.0, wb[2] - wb[0]), max(1.0, wb[3] - wb[1])
-    cw, ch = (
-        np.maximum(1.0, cboxes[:, 2] - cboxes[:, 0]),
-        np.maximum(1.0, cboxes[:, 3] - cboxes[:, 1]),
-    )
+    cw = np.maximum(1.0, cboxes[:, 2] - cboxes[:, 0])
+    ch = np.maximum(1.0, cboxes[:, 3] - cboxes[:, 1])
     thick_med = float(np.median(np.minimum(cw, ch)))
     log_asp = np.log(cw / ch)
     gaps = np.asarray([e[4] for e in _mst_edges(cboxes)], dtype=np.float64) / max(2.0, thick_med)
@@ -255,7 +264,7 @@ def _extract_features(
         "child_score_max": c_max,
         "score_gap_med": c_med - float(wrapper.score),
         "score_gap_max": c_max - float(wrapper.score),
-        "check_logit": float(wrapper.check_logit),
+        "check_logit": check_logit,
         "n_children": float(len(children)),
         "max_child_iou": float(max(iou_fn(wb, cb) for cb in cbs)),
         "area_ratio_sum_children": float(area_fn(wb) / max(sum(area_fn(cb) for cb in cbs), 1e-9)),
@@ -288,9 +297,9 @@ def suppress_bridge_wrappers(
 ) -> list[LayoutDetection]:
     """Drop spurious coarse multi-block text wrappers before `merge_text_blocks()`."""
     from koharu.pipeline.detection import (
-        MERGE_CONTAINER_CONTAINMENT_THRESHOLD,
         SAME_TEXT_MIN_CONTAINMENT,
         _area,
+        _assign_text_bubbles,
         _containment,
         _inter_area,
         _iou,
@@ -298,20 +307,21 @@ def suppress_bridge_wrappers(
     )
 
     text_idx = [i for i, d in enumerate(detections) if d.label == "text"]
-    if (
-        len(text_idx) < 3
-        or image_rgb.size == 0
-        or any(detections[i].check_logit is None for i in text_idx)
-    ):
+    if len(text_idx) < 3 or image_rgb.size == 0:
+        return detections
+    if all(detections[i].check_logit is None for i in text_idx):
         return detections
 
-    bubbles = [d.bbox for d in detections if d.label == "bubble"]
     t_boxes = [detections[i].bbox for i in text_idx]
     t_areas = [_area(b) for b in t_boxes]
+    containers = _assign_text_bubbles(detections, text_idx)
     drop: set[int] = set()
     gate, eff_tau = model, tau
 
     for pi, det_i in enumerate(text_idx):
+        chk = detections[det_i].check_logit
+        if chk is None:
+            continue
         bi, ai = t_boxes[pi], t_areas[pi]
         cands = [
             pj
@@ -329,18 +339,7 @@ def suppress_bridge_wrappers(
             continue
 
         c_boxes = [t_boxes[p] for p in disj]
-        c_bubs = [
-            max(hits)[2]
-            if (
-                hits := [
-                    (_containment(bb, cb), -_area(bb), bi_i)
-                    for bi_i, bb in enumerate(bubbles)
-                    if _containment(bb, cb) >= MERGE_CONTAINER_CONTAINMENT_THRESHOLD
-                ]
-            )
-            else None
-            for cb in c_boxes
-        ]
+        c_bubs = [containers[p] for p in disj]
         parent = list(range(len(c_boxes)))
         for a in range(len(c_boxes)):
             for b in range(a + 1, len(c_boxes)):
@@ -349,8 +348,8 @@ def suppress_bridge_wrappers(
                     ca is None
                     or cb is None
                     or ca == cb
-                    or _containment(bubbles[ca], bubbles[cb]) >= 0.5
-                    or _containment(bubbles[cb], bubbles[ca]) >= 0.5
+                    or _containment(detections[ca].bbox, detections[cb].bbox) >= 0.5
+                    or _containment(detections[cb].bbox, detections[ca].bbox) >= 0.5
                 )
                 same_t = (
                     _inter_area(c_boxes[a], c_boxes[b])
@@ -366,7 +365,12 @@ def suppress_bridge_wrappers(
         gate = gate or BridgeGateModel.load_default()
         eff_tau = gate.tau_drop if eff_tau is None else eff_tau
         feats = _extract_features(
-            image_rgb, detections[det_i], [detections[text_idx[p]] for p in disj], _area, _iou
+            image_rgb,
+            detections[det_i],
+            chk,
+            [detections[text_idx[p]] for p in disj],
+            _area,
+            _iou,
         )
         if gate.predict_proba(feats) < eff_tau:
             drop.add(det_i)
