@@ -204,6 +204,135 @@ def test_merge_text_blocks_suppresses_coarse_wrappers_without_splitting_paragrap
     )
     assert merged_far == [(50.0, 50.0, 350.0, 70.0), (50.0, 250.0, 350.0, 270.0)]
 
+    # 7. High-score parent over weaker partial fragments stays kept (not suppressed by sub-boxes),
+    # while a tiny-margin wrapper (0.81 over 0.80) over separate columns is still suppressed.
+    parent_over_fragments = [
+        _box_det("text", 0.65, (264.0, 184.0, 502.0, 218.0)),
+        _box_det("text", 0.60, (425.0, 223.0, 592.0, 258.0)),
+        _box_det("text", 0.96, (263.0, 184.0, 592.0, 258.0)),
+    ]
+    merged_dom = [d.bbox for d in merge_text_blocks(parent_over_fragments) if d.label == "text"]
+    assert merged_dom == [(263.0, 184.0, 592.0, 258.0)]
+
+    thin_margin_wrapper = [
+        _box_det("text", 0.80, (100.0, 200.0, 300.0, 280.0)),
+        _box_det("text", 0.80, (440.0, 200.0, 640.0, 280.0)),
+        _box_det("text", 0.81, (95.0, 195.0, 645.0, 285.0)),
+    ]
+    merged_thin = sorted(
+        (d.bbox for d in merge_text_blocks(thin_margin_wrapper) if d.label == "text"),
+        key=lambda b: b[0],
+    )
+    assert merged_thin == [(100.0, 200.0, 300.0, 280.0), (440.0, 200.0, 640.0, 280.0)]
+
+    # 8. High-score cross-bubble wrapper must NEVER override incompatible bubbles.
+    high_score_cross_bubble = [
+        _box_det("bubble", 0.95, (10.0, 10.0, 150.0, 110.0)),
+        _box_det("bubble", 0.95, (170.0, 10.0, 310.0, 110.0)),
+        _box_det("text", 0.60, (25.0, 30.0, 135.0, 90.0)),
+        _box_det("text", 0.60, (185.0, 30.0, 295.0, 90.0)),
+        _box_det("text", 0.95, (20.0, 25.0, 300.0, 95.0)),
+    ]
+    merged_x_bub = sorted(
+        (d.bbox for d in merge_text_blocks(high_score_cross_bubble) if d.label == "text"),
+        key=lambda b: b[0],
+    )
+    assert merged_x_bub == [(25.0, 30.0, 135.0, 90.0), (185.0, 30.0, 295.0, 90.0)]
+
+    # 9. Valid bubbled text whose AABB clips a tiny box in an adjacent bubble is NOT deleted.
+    adjacent_bubble_clip = [
+        _box_det("bubble", 0.95, (10.0, 10.0, 150.0, 150.0)),
+        _box_det("bubble", 0.95, (140.0, 10.0, 280.0, 150.0)),
+        _box_det("text", 0.85, (30.0, 40.0, 120.0, 80.0)),
+        _box_det("text", 0.85, (145.0, 50.0, 165.0, 70.0)),
+        LayoutDetection(
+            "text",
+            0.90,
+            (25.0, 35.0, 165.0, 120.0),
+            100 * 80,
+            _full_mask(25, 35, 100, 80),
+        ),
+    ]
+    merged_adj = sorted(
+        (d.bbox for d in merge_text_blocks(adjacent_bubble_clip) if d.label == "text"),
+        key=lambda b: b[0],
+    )
+    assert merged_adj == [(25.0, 35.0, 165.0, 120.0), (145.0, 50.0, 165.0, 70.0)]
+
+    # 10. Bubble text must not fuse with an outside free-text block via a wrapper.
+    bubble_plus_free = [
+        _box_det("bubble", 0.95, (10.0, 10.0, 200.0, 200.0)),
+        _box_det("text", 0.94, (30.0, 30.0, 170.0, 150.0)),
+        _box_det("text", 0.93, (30.0, 220.0, 170.0, 250.0)),
+        _box_det("text", 0.65, (25.0, 25.0, 175.0, 255.0)),
+    ]
+    merged_bf = sorted(
+        (d.bbox for d in merge_text_blocks(bubble_plus_free) if d.label == "text"),
+        key=lambda b: b[1],
+    )
+    assert merged_bf == [(30.0, 30.0, 170.0, 150.0), (30.0, 220.0, 170.0, 250.0)]
+
+    # 11. Sparse mask with uncovered middle-line ink is NOT suppressed even when lower-scored.
+    def _sparse_det(
+        score: float, bbox: tuple[float, float, float, float], stripes: list[tuple[int, int]]
+    ) -> LayoutDetection:
+        x0, y0 = math.floor(bbox[0]), math.floor(bbox[1])
+        w = math.ceil(bbox[2]) - x0
+        h = math.ceil(bbox[3]) - y0
+        pix = np.zeros((h, w), dtype=np.uint8)
+        for sy0, sy1 in stripes:
+            pix[sy0 - y0 : sy1 - y0, 4 : w - 4] = 255
+        m = LayoutMask(x=x0, y=y0, width=w, height=h, pixels=pix)
+        return LayoutDetection("text", score, bbox, int(np.count_nonzero(pix)), m, stroke_mask=m)
+
+    missing_mid_line = [
+        _sparse_det(0.90, (50.0, 100.0, 250.0, 120.0), [(104, 116)]),
+        _sparse_det(0.90, (50.0, 220.0, 250.0, 240.0), [(224, 236)]),
+        _sparse_det(0.85, (50.0, 100.0, 250.0, 240.0), [(104, 116), (154, 186), (224, 236)]),
+    ]
+    merged_mid = [d.bbox for d in merge_text_blocks(missing_mid_line) if d.label == "text"]
+    assert merged_mid == [(50.0, 100.0, 250.0, 240.0)]
+
+    # 12. Side-by-side portrait cards and stacked vertical columns must not fuse;
+    # same-line horizontal split and vertical block with short trailing column stay merged.
+    portrait_cards = [
+        _box_det("text", 0.95, (100.0, 200.0, 300.0, 410.0)),
+        _box_det("text", 0.94, (440.0, 200.0, 640.0, 410.0)),
+        _box_det("text", 0.55, (95.0, 195.0, 645.0, 415.0)),
+    ]
+    merged_cards = sorted(
+        (d.bbox for d in merge_text_blocks(portrait_cards) if d.label == "text"),
+        key=lambda b: b[0],
+    )
+    assert merged_cards == [(100.0, 200.0, 300.0, 410.0), (440.0, 200.0, 640.0, 410.0)]
+
+    stacked_vertical_panels = [
+        _box_det("text", 0.95, (100.0, 50.0, 130.0, 250.0)),
+        _box_det("text", 0.94, (100.0, 400.0, 130.0, 600.0)),
+        _box_det("text", 0.55, (95.0, 45.0, 135.0, 605.0)),
+    ]
+    merged_vpanels = sorted(
+        (d.bbox for d in merge_text_blocks(stacked_vertical_panels) if d.label == "text"),
+        key=lambda b: b[1],
+    )
+    assert merged_vpanels == [(100.0, 50.0, 130.0, 250.0), (100.0, 400.0, 130.0, 600.0)]
+
+    same_line_split = [
+        _box_det("text", 0.85, (100.0, 100.0, 200.0, 130.0)),
+        _box_det("text", 0.84, (215.0, 100.0, 315.0, 130.0)),
+        _box_det("text", 0.80, (98.0, 98.0, 317.0, 132.0)),
+    ]
+    merged_sline = [d.bbox for d in merge_text_blocks(same_line_split) if d.label == "text"]
+    assert merged_sline == [(98.0, 98.0, 317.0, 132.0)]
+
+    jp_short_tail_col = [
+        _box_det("text", 0.94, (140.0, 50.0, 165.0, 200.0)),
+        _box_det("text", 0.92, (110.0, 50.0, 135.0, 75.0)),
+        _box_det("text", 0.80, (108.0, 48.0, 167.0, 202.0)),
+    ]
+    merged_jptail = [d.bbox for d in merge_text_blocks(jp_short_tail_col) if d.label == "text"]
+    assert merged_jptail == [(108.0, 48.0, 167.0, 202.0)]
+
 
 def test_typography_tilt_orientation_color_and_neural_outline() -> None:
     assert normalize_text_color((20, 31, 24)) == (0, 0, 0)
