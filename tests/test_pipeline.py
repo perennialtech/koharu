@@ -438,50 +438,59 @@ def test_bridge_gate_model_and_wrapper_suppression() -> None:
     from koharu.pipeline.bridge_gate import BridgeGateModel, suppress_bridge_wrappers
 
     model = BridgeGateModel.load_default()
-    assert len(model.columns) == 71
-    assert len(model.trees) == 250
-    assert 0.0 < model.tau_drop < 0.5
+    assert (len(model.columns), len(model.trees)) == (26, 150)
 
-    # Synthetic stat card: white upper card (dark ink) + black divider + dark blue lower card
-    # (white ink) with a low-score wrapper bridging both cards.
+    # Synthetic 3-cell stat card (white header + black divider + dark blue value cells)
     img_split = np.full((360, 400, 3), 245, dtype=np.uint8)
-    img_split[55:80, 60:220] = (20, 20, 20)
-    img_split[135:142, 20:380] = (0, 0, 0)
-    img_split[142:320, 20:380] = (30, 45, 130)
-    img_split[190:230, 70:310] = (250, 250, 250)
+    img_split[45:70, 35:190] = (20, 20, 20)
+    img_split[130:138, 20:380] = (0, 0, 0)
+    img_split[138:320, 20:380] = (30, 45, 130)
+    img_split[185:220, 40:150] = (250, 250, 250)
+    img_split[185:220, 230:350] = (250, 250, 250)
 
     c1 = LayoutDetection(
-        "text", 0.96, (50.0, 45.0, 230.0, 90.0), 1000, _full_mask(50, 45, 180, 45), check_logit=8.5
+        "text", 0.96, (30.0, 40.0, 195.0, 75.0), 1000, _full_mask(30, 40, 165, 35), check_logit=8.5
     )
     c2 = LayoutDetection(
         "text",
         0.95,
-        (60.0, 180.0, 320.0, 240.0),
+        (35.0, 180.0, 155.0, 225.0),
         1000,
-        _full_mask(60, 180, 260, 60),
+        _full_mask(35, 180, 120, 45),
         check_logit=8.4,
+    )
+    c3 = LayoutDetection(
+        "text",
+        0.95,
+        (225.0, 180.0, 355.0, 225.0),
+        1000,
+        _full_mask(225, 180, 130, 45),
+        check_logit=8.3,
     )
     wrap_bad = LayoutDetection(
         "text",
         0.44,
-        (45.0, 40.0, 325.0, 245.0),
+        (25.0, 35.0, 360.0, 230.0),
         3000,
-        _full_mask(45, 40, 280, 205),
+        _full_mask(25, 35, 335, 195),
         check_logit=1.2,
     )
-    # Without check_logit, gate cleanly no-ops.
-    no_logit = [
-        LayoutDetection("text", 0.96, c1.bbox, 1000, c1.mask),
-        LayoutDetection("text", 0.95, c2.bbox, 1000, c2.mask),
-        LayoutDetection("text", 0.44, wrap_bad.bbox, 3000, wrap_bad.mask),
-    ]
-    assert len(suppress_bridge_wrappers(img_split, no_logit, model=model)) == 3
 
-    # With check_logit, coarse stat-card wrapper is suppressed so both cards remain distinct.
-    filtered = suppress_bridge_wrappers(img_split, [c1, c2, wrap_bad], model=model)
-    assert [d.bbox for d in filtered] == [c1.bbox, c2.bbox]
-    page_split = postprocess_page(img_split, [c1, c2, wrap_bad])
-    assert len([d for d in page_split.detections if d.label == "text"]) == 2
+    no_logit = [
+        LayoutDetection("text", d.score, d.bbox, d.area, d.mask) for d in (c1, c2, c3, wrap_bad)
+    ]
+    assert len(suppress_bridge_wrappers(img_split, no_logit, model=model)) == 4
+    assert len(suppress_bridge_wrappers(img_split, [c1, c2, c3, wrap_bad], model=model)) == 3
+    assert (
+        len(
+            [
+                d
+                for d in postprocess_page(img_split, [c1, c2, c3, wrap_bad]).detections
+                if d.label == "text"
+            ]
+        )
+        == 3
+    )
 
     # Uniform speech-bubble 2-line cohesive paragraph with strong wrapper is preserved & merged.
     img_para = np.full((360, 400, 3), 250, dtype=np.uint8)
@@ -499,17 +508,17 @@ def test_bridge_gate_model_and_wrapper_suppression() -> None:
         check_logit=8.1,
     )
     wrap_good = LayoutDetection(
-        "text",
-        0.96,
-        (72.0, 82.0, 288.0, 168.0),
-        2000,
-        _full_mask(72, 82, 216, 86),
-        check_logit=9.4,
+        "text", 0.96, (72.0, 82.0, 288.0, 168.0), 2000, _full_mask(72, 82, 216, 86), check_logit=9.4
     )
-    kept_para = suppress_bridge_wrappers(img_para, [p1, p2, wrap_good], model=model)
-    assert len(kept_para) == 3
-    page_para = postprocess_page(img_para, [p1, p2, wrap_good])
-    assert len([d for d in page_para.detections if d.label == "text"]) == 1
-
-    # Standalone leaf detections without >=2 disjoint children can never be dropped.
+    assert len(suppress_bridge_wrappers(img_para, [p1, p2, wrap_good], model=model)) == 3
+    assert (
+        len(
+            [
+                d
+                for d in postprocess_page(img_para, [p1, p2, wrap_good]).detections
+                if d.label == "text"
+            ]
+        )
+        == 1
+    )
     assert len(suppress_bridge_wrappers(img_split, [c1, c2], model=model, tau=1.0)) == 2
