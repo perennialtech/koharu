@@ -41,6 +41,8 @@ ROPE_THETA = 10_000.0
 DOWNSCALE = 2
 FLOW_HEADS = 8
 TEXT_ROPE_OFFSET = 64.0
+# Keep ceil(patch_side / DOWNSCALE) <= TEXT_ROPE_OFFSET (vision RoPE coords 0..63 < 64.0).
+MAX_PATCH_SIDE = int(TEXT_ROPE_OFFSET) * DOWNSCALE
 
 MIN_PATCHES = 64
 MAX_SCALE = 4.0
@@ -68,7 +70,7 @@ def select_cap(m_vision: int) -> int:
 
 
 def target_size(height: int, width: int, patch_budget: int) -> tuple[int, int]:
-    """Upstream `_naflex_target_size` binary search."""
+    """Upstream `_naflex_target_size` binary search, clamped below `TEXT_ROPE_OFFSET`."""
     eps = 1e-5
 
     def scaled(scale: float, size: int) -> int:
@@ -77,8 +79,9 @@ def target_size(height: int, width: int, patch_budget: int) -> tuple[int, int]:
     def search(low: float, high: float, limit: int) -> float:
         while high - low >= eps:
             mid = 0.5 * (low + high)
-            patches = (scaled(mid, height) // PATCH_SIZE) * (scaled(mid, width) // PATCH_SIZE)
-            if patches <= limit:
+            ph = scaled(mid, height) // PATCH_SIZE
+            pw = scaled(mid, width) // PATCH_SIZE
+            if ph <= MAX_PATCH_SIDE and pw <= MAX_PATCH_SIDE and ph * pw <= limit:
                 low = mid
             else:
                 high = mid
