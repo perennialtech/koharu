@@ -502,6 +502,55 @@ def _separated_lines(ink: np.ndarray, tilt: float, vertical: bool) -> bool:
     )
 
 
+def _multi_line_breadth(ink: np.ndarray, vertical: bool) -> float | None:
+    ls = _lines(ink, vertical, 0.0)
+    mid = _median_line(ls)
+    if mid is None:
+        return None
+    broad = [ln for ln in ls if 2 * ln.breadth > mid.breadth]
+    if len(broad) < 2:
+        return None
+    line = _median_line(broad)
+    if line is None or line.length < 2.5 * float(line.breadth):
+        return None
+    med_broad = _median_line([ln for ln in broad if ln.breadth >= line.breadth])
+    return float((med_broad or line).breadth)
+
+
+def measure_mask_lines(
+    mask: LayoutMask,
+    bbox: tuple[float, float, float, float],
+    strokes: LayoutMask | None = None,
+) -> tuple[bool | None, float, float]:
+    """Estimate `(vertical, line_height, column_width)` from a sparse mask or bbox.
+
+    `vertical` is `True` for vertical columns, `False` for horizontal lines, or `None`
+    when the mask has no multi-line separation and the bbox is near-square.
+    """
+    w = max(0.0, bbox[2] - bbox[0])
+    h = max(0.0, bbox[3] - bbox[1])
+    src = strokes if (strokes is not None and strokes.is_valid and np.any(strokes.pixels)) else mask
+    if src.is_valid:
+        fg = int(np.count_nonzero(src.pixels))
+        if fg > 0 and not (strokes is None and fg == src.width * src.height):
+            sep_v = 2.0 * h >= w and _separated_lines(src.pixels, 0.0, True)
+            sep_h = _separated_lines(src.pixels, 0.0, False)
+            if sep_v != sep_h:
+                if sep_v:
+                    return True, h, _breadth(src.pixels, True, 0.0)
+                return False, _breadth(src.pixels, False, 0.0), w
+            if h >= w * 1.35:
+                return True, h, _multi_line_breadth(src.pixels, True) or w
+            if w >= h * 1.35:
+                return False, _multi_line_breadth(src.pixels, False) or h, w
+            return None, h, w
+    if h >= w * 1.35:
+        return True, h, w
+    if w >= h * 1.35:
+        return False, h, w
+    return None, h, w
+
+
 def _find_stroke_width(ink: np.ndarray, threshold: float) -> float | None:
     fg = np.pad((ink != 0).astype(np.uint8), 1, mode="constant", constant_values=0)
     dist = np.minimum(np.rint(cv2.distanceTransform(fg, cv2.DIST_C, 3)), 255).astype(np.int32)

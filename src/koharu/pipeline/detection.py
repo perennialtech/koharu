@@ -12,7 +12,7 @@ import numpy as np
 from koharu.models.bubbles import ComicTextBubbleDetection, ComicTextBubbleLabel
 from koharu.models.layout3 import LayoutDetection, LayoutDetections, LayoutMask
 from koharu.models.panels import MangaPanelDetection
-from koharu.models.typography import measure_typography
+from koharu.models.typography import measure_mask_lines, measure_typography
 
 COLOR_SNAP_DARK = 88
 COLOR_SNAP_LIGHT = 191
@@ -22,8 +22,6 @@ MERGE_CONTAINER_CONTAINMENT_THRESHOLD = 0.6
 TEXT_BLOCK_GAP = 0.6
 PARAGRAPH_STACK_GAP = 1.5
 SAME_LINE_GAP = 1.0
-SAME_LINE_MIN_SHARED = 0.6
-SAME_LINE_MAX_HEIGHT_RATIO = 1.6
 NEIGHBOURING_LINE_MIN_SHARED = 0.5
 SAME_TEXT_MIN_CONTAINMENT = 0.5
 SPLIT_BUBBLE_MIN_SHARE = 0.2
@@ -338,25 +336,16 @@ def _bubble_overlap(bubble: LayoutDetection, text: LayoutDetection, bubble_has_f
     return mc if mc is not None else _containment(bubble.bbox, text.bbox)
 
 
-def _sparse_ink_mask(det: LayoutDetection) -> LayoutMask | None:
-    """Return a non-solid lettering mask when available; ignore solid-box fallback masks."""
+def _has_uncovered_ink(det: LayoutDetection, subs: Sequence[LayoutDetection]) -> bool:
+    """True when `det` owns substantial sparse foreground ink absent from all `subs` masks."""
     src = (
         det.stroke_mask if (det.stroke_mask is not None and _has_fg(det.stroke_mask)) else det.mask
     )
     if not src.is_valid:
-        return None
-    fg = int(np.count_nonzero(src.pixels))
-    if fg == 0 or (det.stroke_mask is None and fg == src.width * src.height):
-        return None
-    return src
-
-
-def _has_uncovered_ink(det: LayoutDetection, subs: Sequence[LayoutDetection]) -> bool:
-    """True when `det` owns substantial foreground ink absent from all `subs` masks."""
-    src = _sparse_ink_mask(det)
-    if src is None:
         return False
     fg = int(np.count_nonzero(src.pixels))
+    if fg == 0 or (det.stroke_mask is None and fg == src.width * src.height):
+        return False
     covered = np.zeros((src.height, src.width), dtype=bool)
     for sub in subs:
         if (
@@ -371,170 +360,96 @@ def _has_uncovered_ink(det: LayoutDetection, subs: Sequence[LayoutDetection]) ->
     )
 
 
-def _mask_line_runs(src: LayoutMask, vertical: bool) -> list[int]:
-    prof = np.count_nonzero(src.pixels, axis=0 if vertical else 1)
-    peak = int(prof.max()) if prof.size > 0 else 0
-    if peak == 0:
-        return []
-    above = prof > (peak // 8)
-    edges = np.diff(np.concatenate(([False], above, [False])).astype(np.int8))
-    starts = np.flatnonzero(edges == 1)
-    ends = np.flatnonzero(edges == -1)
-    runs = [int(b - a) for a, b in zip(starts, ends, strict=True)]
-    significant = [r for r in runs if r >= 3]
-    return significant or runs
-
-
-def _line_thickness(det: LayoutDetection, vertical: bool) -> tuple[float, int]:
-    """Estimate single-line/column thickness and run count from a sparse mask or bbox."""
-    src = _sparse_ink_mask(det)
-    if src is not None:
-        runs = _mask_line_runs(src, vertical)
-        if len(runs) >= 2:
-            return float(np.median(runs)), len(runs)
-    b = det.bbox
-    return ((b[2] - b[0]) if vertical else (b[3] - b[1])), 1
-
-
-def _component_line_thickness(dets: Sequence[LayoutDetection], vertical: bool) -> tuple[float, int]:
-    pairs = [_line_thickness(d, vertical) for d in dets]
-    ts = [t for t, _ in pairs]
-    max_runs = max(n for _, n in pairs)
-    hi = max(ts)
-    kept = [t for t in ts if t >= hi * 0.25] or ts
-    return float(np.median(kept)), max_runs
-
-
-def _comps_cross_bubbles(
+def _bubble_compatible(
     detections: Sequence[LayoutDetection],
     touched_ks: Sequence[int],
-    kept_conts: Sequence[int | None],
-) -> bool:
-    bubs = [kept_conts[k] for k in touched_ks if kept_conts[k] is not None]
-    return any(
-        not _containers_compatible(detections, bubs[i], bubs[j])
-        for i in range(len(bubs))
-        for j in range(i + 1, len(bubs))
-    )
-
-
-def _same_paragraph_stack(
-    detections: Sequence[LayoutDetection],
-    touched_comps: Sequence[Sequence[int]],
     kept_texts: Sequence[int],
     kept_conts: Sequence[int | None],
     c_cur: int | None,
     bubble_fg: dict[int, bool],
 ) -> bool:
-    """True when sub-blocks form one aligned line/column stack without crossing bubbles."""
-    touched_ks = [k for comp in touched_comps for k in comp]
-    bubs = [kept_conts[k] for k in touched_ks if kept_conts[k] is not None]
-    if c_cur is not None:
-        bubs.append(c_cur)
-    for i in range(len(bubs)):
-        for j in range(i + 1, len(bubs)):
-            if not _containers_compatible(detections, bubs[i], bubs[j]):
-                return False
-    if bubs:
-        ref_b = c_cur if c_cur is not None else bubs[0]
-        if any(
-            kept_conts[k] is None
-            and _bubble_overlap(detections[ref_b], detections[kept_texts[k]], bubble_fg[ref_b])
-            < BUBBLE_RIM_MIN_CONTAINMENT
-            for k in touched_ks
-        ):
-            return False
-
-    comp_boxes: list[Box] = []
-    comp_dets: list[list[LayoutDetection]] = []
-    for comp in touched_comps:
-        ds = [detections[kept_texts[k]] for k in comp]
-        bs = [d.bbox for d in ds]
-        comp_boxes.append(
-            (
-                min(b[0] for b in bs),
-                min(b[1] for b in bs),
-                max(b[2] for b in bs),
-                max(b[3] for b in bs),
-            )
+    """True when `c_cur` and all touched components belong to at most one compatible bubble."""
+    bubs = list({c for c in (c_cur, *(kept_conts[k] for k in touched_ks)) if c is not None})
+    if any(
+        not _containers_compatible(detections, bubs[i], bubs[j])
+        for i in range(len(bubs))
+        for j in range(i + 1, len(bubs))
+    ):
+        return False
+    if not bubs:
+        return True
+    return all(
+        kept_conts[k] is not None
+        or any(
+            _bubble_overlap(detections[b], detections[kept_texts[k]], bubble_fg[b])
+            >= BUBBLE_RIM_MIN_CONTAINMENT
+            for b in bubs
         )
-        comp_dets.append(ds)
+        for k in touched_ks
+    )
 
-    lt_h = [_component_line_thickness(ds, False) for ds in comp_dets]
-    lt_v = [_component_line_thickness(ds, True) for ds in comp_dets]
 
-    # 1. Same-line horizontal split (words/fragments on one horizontal line).
-    if all((b[2] - b[0]) >= (b[3] - b[1]) for b in comp_boxes):
-        order_x = sorted(range(len(comp_boxes)), key=lambda i: comp_boxes[i][0])
-        ok = True
-        for i1, i2 in zip(order_x, order_x[1:], strict=False):
-            a, b = comp_boxes[i1], comp_boxes[i2]
-            ha, hb = a[3] - a[1], b[3] - b[1]
-            min_h, max_h = min(ha, hb), max(ha, hb)
-            line_h = min(lt_h[i1][0], lt_h[i2][0])
-            shared_y = min(a[3], b[3]) - max(a[1], b[1])
-            gap_x = b[0] - a[2]
-            if not (
-                max_h <= line_h * 1.8
-                and max_h <= min_h * SAME_LINE_MAX_HEIGHT_RATIO
-                and shared_y >= min_h * SAME_LINE_MIN_SHARED
-                and -line_h * 0.5 <= gap_x <= line_h * SAME_LINE_GAP
-            ):
-                ok = False
-                break
-        if ok:
+def _same_text_block(comp_dets: Sequence[Sequence[LayoutDetection]]) -> bool:
+    """True when disconnected sub-components form one aligned line or column stack."""
+    boxes: list[Box] = []
+    layouts: list[tuple[bool | None, float, float]] = []
+    for ds in comp_dets:
+        bs = [d.bbox for d in ds]
+        box: Box = (
+            min(b[0] for b in bs),
+            min(b[1] for b in bs),
+            max(b[2] for b in bs),
+            max(b[3] for b in bs),
+        )
+        boxes.append(box)
+        if len(ds) == 1:
+            layouts.append(measure_mask_lines(ds[0].mask, box, ds[0].stroke_mask))
+        else:
+            strokes = [d.stroke_mask for d in ds if d.stroke_mask is not None]
+            layouts.append(
+                measure_mask_lines(
+                    _union_masks([d.mask for d in ds]) or LayoutMask(),
+                    box,
+                    _union_masks(strokes) if strokes else None,
+                )
+            )
+
+    # 1. Same-line horizontal split (words or trailing punctuation on one horizontal line).
+    if any((b[2] - b[0]) >= (b[3] - b[1]) for b in boxes):
+        order_x = sorted(range(len(boxes)), key=lambda i: boxes[i][0])
+        if all(
+            max(ha, hb) <= line_h * 1.8
+            and max(ha, hb) <= min(ha, hb) * 1.6
+            and (min(a[3], b[3]) - max(a[1], b[1])) >= min(ha, hb) * NEIGHBOURING_LINE_MIN_SHARED
+            and -line_h * 0.5 <= (b[0] - a[2]) <= line_h * SAME_LINE_GAP
+            for i1, i2 in zip(order_x, order_x[1:], strict=False)
+            for a, b in ((boxes[i1], boxes[i2]),)
+            for ha, hb, line_h in ((a[3] - a[1], b[3] - b[1], min(layouts[i1][1], layouts[i2][1])),)
+        ):
             return True
 
     # 2. Stacked horizontal lines (vertical=False) or vertical columns (vertical=True).
     for vertical in (False, True):
         if vertical:
-            # Reject clearly horizontal multi-line masks or side-by-side non-vertical blocks.
-            if any(
-                lt_h[i][1] >= 2
-                and lt_v[i][1] < 2
-                and lt_h[i][0] < (comp_boxes[i][3] - comp_boxes[i][1]) * 0.65
-                for i in range(len(comp_boxes))
+            if not any(orient is True for orient, _, _ in layouts) or any(
+                orient is False for orient, _, _ in layouts
             ):
                 continue
-            all_raw = [d for ds in comp_dets for d in ds]
-            has_tall_raw = any(
-                (d.bbox[3] - d.bbox[1]) >= (d.bbox[2] - d.bbox[0]) * 1.5
-                or _line_thickness(d, True)[1] >= 2
-                for d in all_raw
-            )
-            has_wide_raw = any(
-                (d.bbox[2] - d.bbox[0]) > (d.bbox[3] - d.bbox[1]) * 1.35
-                and _line_thickness(d, True)[1] < 2
-                for d in all_raw
-            )
-            if not has_tall_raw or has_wide_raw:
-                continue
-        else:
-            # Reject stacking tall single-column vertical blocks along Y.
-            if any(
-                (comp_boxes[i][3] - comp_boxes[i][1]) > (comp_boxes[i][2] - comp_boxes[i][0]) * 1.35
-                and lt_h[i][1] < 2
-                for i in range(len(comp_boxes))
-            ):
-                continue
+        elif any(orient is True for orient, _, _ in layouts):
+            continue
 
         across, along = (0, 1) if vertical else (1, 0)
-        lts = lt_v if vertical else lt_h
-        order = sorted(range(len(comp_boxes)), key=lambda i: comp_boxes[i][across])
-        ok = True
-        for i1, i2 in zip(order, order[1:], strict=False):
-            a, b = comp_boxes[i1], comp_boxes[i2]
-            shared = min(a[along + 2], b[along + 2]) - max(a[along], b[along])
-            min_len = min(a[along + 2] - a[along], b[along + 2] - b[along])
-            line_t = min(lts[i1][0], lts[i2][0])
-            gap = b[across] - a[across + 2]
-            if not (
-                shared >= min_len * NEIGHBOURING_LINE_MIN_SHARED
-                and -line_t * 0.5 <= gap <= line_t * PARAGRAPH_STACK_GAP
-            ):
-                ok = False
-                break
-        if ok:
+        order = sorted(range(len(boxes)), key=lambda i: boxes[i][across])
+        if all(
+            (min(a[along + 2], b[along + 2]) - max(a[along], b[along]))
+            >= min(a[along + 2] - a[along], b[along + 2] - b[along]) * NEIGHBOURING_LINE_MIN_SHARED
+            and -line_t * 0.5 <= (b[across] - a[across + 2]) <= line_t * PARAGRAPH_STACK_GAP
+            for i1, i2 in zip(order, order[1:], strict=False)
+            for a, b in ((boxes[i1], boxes[i2]),)
+            for line_t in (
+                min(layouts[i1][2 if vertical else 1], layouts[i2][2 if vertical else 1]),
+            )
+        ):
             return True
     return False
 
@@ -557,8 +472,8 @@ def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection
                     best_key, best_bubble = key, b_idx
         cont_by_idx[idx] = best_bubble
 
-    # Process text proposals bottom-up (smallest area first) so coarse multi-scale D-FINE wrapper
-    # boxes that span >= 2 disconnected blocks or separate speech bubbles are suppressed instead of
+    # Process text proposals bottom-up (smallest area first) so coarse multi-scale wrapper boxes
+    # spanning >= 2 disconnected blocks or separate speech bubbles are suppressed instead of
     # transitively chaining unrelated regions into one mega-box.
     ordered = sorted(texts, key=lambda idx: (_area(detections[idx].bbox), -detections[idx].score))
     kept_texts: list[int] = []
@@ -600,31 +515,20 @@ def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection
                         comps_by_root[rk].append(k)
                 touched_comps = list(comps_by_root.values())
                 touched_ks = [k for comp in touched_comps for k in comp]
-                if _comps_cross_bubbles(detections, touched_ks, kept_conts):
+                if not _bubble_compatible(
+                    detections, touched_ks, kept_texts, kept_conts, c_cur, bubble_fg
+                ):
                     suppressed.add(t_idx)
                     continue
-                in_single_bubble = c_cur is not None and all(
-                    _containers_compatible(detections, c_cur, kept_conts[k])
-                    if kept_conts[k] is not None
-                    else _bubble_overlap(
-                        detections[c_cur], detections[kept_texts[k]], bubble_fg[c_cur]
-                    )
-                    >= BUBBLE_RIM_MIN_CONTAINMENT
-                    for k in touched_ks
-                )
                 max_child_score = max(detections[kept_texts[k]].score for k in touched_ks)
-                score_dominant = (
-                    detections[t_idx].score >= max_child_score + WRAPPER_SCORE_DOMINANCE_MARGIN
-                )
-                has_unique_ink = _has_uncovered_ink(
-                    detections[t_idx], [detections[kept_texts[k]] for k in touched_ks]
-                )
                 if (
-                    not in_single_bubble
-                    and not score_dominant
-                    and not has_unique_ink
-                    and not _same_paragraph_stack(
-                        detections, touched_comps, kept_texts, kept_conts, c_cur, bubble_fg
+                    c_cur is None
+                    and detections[t_idx].score < max_child_score + WRAPPER_SCORE_DOMINANCE_MARGIN
+                    and not _has_uncovered_ink(
+                        detections[t_idx], [detections[kt] for kt in kept_texts]
+                    )
+                    and not _same_text_block(
+                        [[detections[kept_texts[k]] for k in comp] for comp in touched_comps]
                     )
                 ):
                     suppressed.add(t_idx)

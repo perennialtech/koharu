@@ -259,42 +259,38 @@ def test_merge_text_blocks_suppresses_coarse_wrappers_without_splitting_paragrap
     )
     assert merged_adj == [(25.0, 35.0, 165.0, 120.0), (145.0, 50.0, 165.0, 70.0)]
 
-    # 10. Bubble text must not fuse with an outside free-text block via a wrapper.
-    bubble_plus_free = [
+    # 10. Bubble text must not fuse with an outside free-text block, even with a high-score wrapper,
+    # and a bubbled wrapper (`c_cur = B1`) must not merge a component containing an incompatible B2.
+    for w_score in (0.65, 0.96):
+        bubble_plus_free = [
+            _box_det("bubble", 0.95, (10.0, 10.0, 200.0, 200.0)),
+            _box_det("text", 0.70, (30.0, 30.0, 170.0, 150.0)),
+            _box_det("text", 0.70, (30.0, 220.0, 170.0, 250.0)),
+            _box_det("text", w_score, (25.0, 25.0, 175.0, 255.0)),
+        ]
+        merged_bf = sorted(
+            (d.bbox for d in merge_text_blocks(bubble_plus_free) if d.label == "text"),
+            key=lambda b: b[1],
+        )
+        assert merged_bf == [(30.0, 30.0, 170.0, 150.0), (30.0, 220.0, 170.0, 250.0)]
+
+    cross_via_rim = [
         _box_det("bubble", 0.95, (10.0, 10.0, 200.0, 200.0)),
-        _box_det("text", 0.94, (30.0, 30.0, 170.0, 150.0)),
-        _box_det("text", 0.93, (30.0, 220.0, 170.0, 250.0)),
-        _box_det("text", 0.65, (25.0, 25.0, 175.0, 255.0)),
+        _box_det("bubble", 0.95, (210.0, 10.0, 400.0, 200.0)),
+        _box_det("text", 0.70, (220.0, 40.0, 270.0, 100.0)),
+        _box_det("text", 0.70, (165.0, 40.0, 275.0, 100.0)),
+        _box_det("text", 0.70, (-15.0, 40.0, 35.0, 100.0)),
+        _box_det("text", 0.95, (10.0, 35.0, 230.0, 105.0)),
     ]
-    merged_bf = sorted(
-        (d.bbox for d in merge_text_blocks(bubble_plus_free) if d.label == "text"),
-        key=lambda b: b[1],
+    merged_rim = sorted(
+        (d.bbox for d in merge_text_blocks(cross_via_rim) if d.label == "text"),
+        key=lambda b: b[0],
     )
-    assert merged_bf == [(30.0, 30.0, 170.0, 150.0), (30.0, 220.0, 170.0, 250.0)]
+    assert merged_rim == [(-15.0, 40.0, 35.0, 100.0), (165.0, 40.0, 275.0, 100.0)]
 
-    # 11. Sparse mask with uncovered middle-line ink is NOT suppressed even when lower-scored.
-    def _sparse_det(
-        score: float, bbox: tuple[float, float, float, float], stripes: list[tuple[int, int]]
-    ) -> LayoutDetection:
-        x0, y0 = math.floor(bbox[0]), math.floor(bbox[1])
-        w = math.ceil(bbox[2]) - x0
-        h = math.ceil(bbox[3]) - y0
-        pix = np.zeros((h, w), dtype=np.uint8)
-        for sy0, sy1 in stripes:
-            pix[sy0 - y0 : sy1 - y0, 4 : w - 4] = 255
-        m = LayoutMask(x=x0, y=y0, width=w, height=h, pixels=pix)
-        return LayoutDetection("text", score, bbox, int(np.count_nonzero(pix)), m, stroke_mask=m)
-
-    missing_mid_line = [
-        _sparse_det(0.90, (50.0, 100.0, 250.0, 120.0), [(104, 116)]),
-        _sparse_det(0.90, (50.0, 220.0, 250.0, 240.0), [(224, 236)]),
-        _sparse_det(0.85, (50.0, 100.0, 250.0, 240.0), [(104, 116), (154, 186), (224, 236)]),
-    ]
-    merged_mid = [d.bbox for d in merge_text_blocks(missing_mid_line) if d.label == "text"]
-    assert merged_mid == [(50.0, 100.0, 250.0, 240.0)]
-
-    # 12. Side-by-side portrait cards and stacked vertical columns must not fuse;
-    # same-line horizontal split and vertical block with short trailing column stay merged.
+    # 11. Solid-box fallback: side-by-side portrait cards and stacked vertical columns must not
+    # fuse; same-line horizontal split (including narrow trailing punctuation) and vertical block
+    # with short trailing column stay merged.
     portrait_cards = [
         _box_det("text", 0.95, (100.0, 200.0, 300.0, 410.0)),
         _box_det("text", 0.94, (440.0, 200.0, 640.0, 410.0)),
@@ -319,11 +315,11 @@ def test_merge_text_blocks_suppresses_coarse_wrappers_without_splitting_paragrap
 
     same_line_split = [
         _box_det("text", 0.85, (100.0, 100.0, 200.0, 130.0)),
-        _box_det("text", 0.84, (215.0, 100.0, 315.0, 130.0)),
-        _box_det("text", 0.80, (98.0, 98.0, 317.0, 132.0)),
+        _box_det("text", 0.84, (215.0, 100.0, 230.0, 130.0)),
+        _box_det("text", 0.80, (98.0, 98.0, 232.0, 132.0)),
     ]
     merged_sline = [d.bbox for d in merge_text_blocks(same_line_split) if d.label == "text"]
-    assert merged_sline == [(98.0, 98.0, 317.0, 132.0)]
+    assert merged_sline == [(98.0, 98.0, 232.0, 132.0)]
 
     jp_short_tail_col = [
         _box_det("text", 0.94, (140.0, 50.0, 165.0, 200.0)),
@@ -332,6 +328,136 @@ def test_merge_text_blocks_suppresses_coarse_wrappers_without_splitting_paragrap
     ]
     merged_jptail = [d.bbox for d in merge_text_blocks(jp_short_tail_col) if d.label == "text"]
     assert merged_jptail == [(108.0, 48.0, 167.0, 202.0)]
+
+
+def test_merge_text_blocks_sparse_multiglyph_masks() -> None:
+    def _glyph_grid(
+        score: float,
+        x0: int,
+        y0: int,
+        *,
+        cols: int,
+        rows: int,
+        gw: int = 20,
+        gh: int = 20,
+        gx_gap: int = 6,
+        gy_gap: int = 6,
+        pad: int = 2,
+    ) -> LayoutDetection:
+        w = pad * 2 + cols * gw + (cols - 1) * gx_gap
+        h = pad * 2 + rows * gh + (rows - 1) * gy_gap
+        pix = np.zeros((h, w), dtype=np.uint8)
+        for r in range(rows):
+            ry = pad + r * (gh + gy_gap)
+            for c in range(cols):
+                cx = pad + c * (gw + gx_gap)
+                pix[ry : ry + gh, cx : cx + gw] = 255
+        m = LayoutMask(x=x0, y=y0, width=w, height=h, pixels=pix)
+        return LayoutDetection(
+            "text",
+            score,
+            (float(x0), float(y0), float(x0 + w), float(y0 + h)),
+            int(np.count_nonzero(pix)),
+            m,
+            stroke_mask=m,
+        )
+
+    def _wrap_sparse(score: float, subs: list[LayoutDetection]) -> LayoutDetection:
+        x0 = min(d.mask.x for d in subs)
+        y0 = min(d.mask.y for d in subs)
+        x1 = max(d.mask.x + d.mask.width for d in subs)
+        y1 = max(d.mask.y + d.mask.height for d in subs)
+        pix = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        for d in subs:
+            pix[
+                d.mask.y - y0 : d.mask.y - y0 + d.mask.height,
+                d.mask.x - x0 : d.mask.x - x0 + d.mask.width,
+            ] |= d.mask.pixels
+        m = LayoutMask(x=x0, y=y0, width=x1 - x0, height=y1 - y0, pixels=pix)
+        return LayoutDetection(
+            "text",
+            score,
+            (float(x0), float(y0), float(x1), float(y1)),
+            int(np.count_nonzero(pix)),
+            m,
+            stroke_mask=m,
+        )
+
+    # 1. Adjacent vertical CJK columns with separated per-character masks must stay merged
+    # (both equal-height and short trailing column).
+    col_r = _glyph_grid(0.94, 140, 50, cols=1, rows=6)
+    col_l = _glyph_grid(0.93, 96, 50, cols=1, rows=6)
+    col_wrap = _wrap_sparse(0.80, [col_r, col_l])
+    merged_jp = [d.bbox for d in merge_text_blocks([col_r, col_l, col_wrap]) if d.label == "text"]
+    assert merged_jp == [col_wrap.bbox]
+
+    tail_l = _glyph_grid(0.92, 108, 50, cols=1, rows=1)
+    tail_wrap = _wrap_sparse(0.80, [col_r, tail_l])
+    merged_tail = [
+        d.bbox for d in merge_text_blocks([col_r, tail_l, tail_wrap]) if d.label == "text"
+    ]
+    assert merged_tail == [tail_wrap.bbox]
+
+    # 2. Vertically stacked vertical CJK panels (close 30px vertical gap) must NOT merge along Y.
+    v_top = _glyph_grid(0.94, 100, 50, cols=1, rows=5)
+    v_bot = _glyph_grid(0.93, 100, int(v_top.bbox[3]) + 30, cols=1, rows=5)
+    v_wrap = _wrap_sparse(0.55, [v_top, v_bot])
+    merged_vstack = sorted(
+        (d.bbox for d in merge_text_blocks([v_top, v_bot, v_wrap]) if d.label == "text"),
+        key=lambda b: b[1],
+    )
+    assert merged_vstack == [v_top.bbox, v_bot.bbox]
+
+    # 3. Side-by-side multi-line horizontal cards with separated glyph masks (both moderate and
+    # tight line spacing, close 32px X gap) must NOT merge as vertical columns or same-line splits.
+    for line_gap in (16, 8):
+        card_l = _glyph_grid(0.94, 50, 100, cols=6, rows=2, gx_gap=6, gy_gap=line_gap)
+        card_r = _glyph_grid(
+            0.93, int(card_l.bbox[2]) + 32, 100, cols=6, rows=2, gx_gap=6, gy_gap=line_gap
+        )
+        card_wrap = _wrap_sparse(0.55, [card_l, card_r])
+        merged_cards = sorted(
+            (d.bbox for d in merge_text_blocks([card_l, card_r, card_wrap]) if d.label == "text"),
+            key=lambda b: b[0],
+        )
+        assert merged_cards == [card_l.bbox, card_r.bbox]
+
+    # 4. Sparse wrapper with genuine uncovered middle-line ink stays kept, while ink belonging
+    # to a 3rd kept box merely clipped by the wrapper (< 50% containment) must NOT trigger keep.
+    top_line = _glyph_grid(0.90, 50, 100, cols=6, rows=1)
+    mid_line = _glyph_grid(0.85, 50, 160, cols=6, rows=1)
+    bot_line = _glyph_grid(0.90, 50, 220, cols=6, rows=1)
+    mid_wrap = _wrap_sparse(0.85, [top_line, mid_line, bot_line])
+    merged_mid = [
+        d.bbox for d in merge_text_blocks([top_line, bot_line, mid_wrap]) if d.label == "text"
+    ]
+    assert merged_mid == [mid_wrap.bbox]
+
+    c1 = _glyph_grid(0.95, 50, 100, cols=6, rows=1)
+    c2 = _glyph_grid(0.94, 350, 100, cols=6, rows=1)
+    c3 = _glyph_grid(0.94, 550, 100, cols=6, rows=1)
+    clip_x1 = int(c3.bbox[0] + (c3.bbox[2] - c3.bbox[0]) * 0.45)
+    clip_h = int(c1.bbox[3] - c1.bbox[1])
+    clip_pix = np.zeros((clip_h, clip_x1 - 50), dtype=np.uint8)
+    for d in (c1, c2, c3):
+        ov = d.mask.overlap(50, 100, clip_x1 - 50, clip_h)
+        if ov is not None:
+            dy, dx, sy, sx = ov
+            clip_pix[dy, dx] |= d.mask.pixels[sy, sx]
+    clip_m = LayoutMask(50, 100, clip_x1 - 50, clip_h, clip_pix)
+    clip_wrap = LayoutDetection(
+        "text",
+        0.50,
+        (50.0, 100.0, float(clip_x1), float(100 + clip_h)),
+        int(np.count_nonzero(clip_pix)),
+        clip_m,
+        stroke_mask=clip_m,
+    )
+    merged_clip = sorted(
+        (d.bbox for d in merge_text_blocks([c1, c2, c3, clip_wrap]) if d.label == "text"),
+        key=lambda b: b[0],
+    )
+    assert merged_clip == [c1.bbox, c2.bbox, c3.bbox]
 
 
 def test_typography_tilt_orientation_color_and_neural_outline() -> None:
