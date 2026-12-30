@@ -137,6 +137,7 @@ class LayoutDetection:
     stroke_mask: LayoutMask | None = None
     outline_mask: LayoutMask | None = None
     check_logit: float | None = None
+    sub_detections: tuple[LayoutDetection, ...] = ()
 
 
 @dataclass(slots=True)

@@ -588,3 +588,76 @@ def test_bridge_gate_model_and_wrapper_suppression(monkeypatch: pytest.MonkeyPat
         "text", 0.45, (65.0, 40.0, 235.0, 130.0), 2000, _full_mask(65, 40, 170, 90), check_logit=1.0
     )
     assert len(suppress_bridge_wrappers(img_split, [bub, l1, l2, lw], model=model, tau=1.0)) == 3
+
+
+@pytest.mark.asyncio
+async def test_mega_block_sub_crop_ocr_fallback() -> None:
+    from types import SimpleNamespace
+
+    from koharu.pipeline.ocr import _needs_sub_crop_ocr, join_sub_ocr_texts, prepare_ocr_targets
+    from koharu.pipeline.orchestrator import Pipeline, PipelineConfig
+
+    assert not _needs_sub_crop_ocr(300, 400)
+    assert not _needs_sub_crop_ocr(680, 680)
+    assert _needs_sub_crop_ocr(1000, 1000)
+    assert _needs_sub_crop_ocr(200, 2800)
+    assert join_sub_ocr_texts(["Line 1 ", "   ", "•••"]) == "Line 1\n…"
+
+    # Normal-sized merged block (< 1024 patches) keeps single-crop OCR unchanged.
+    small_img = np.full((300, 300, 3), 245, dtype=np.uint8)
+    s1 = LayoutDetection("text", 0.95, (20.0, 20.0, 200.0, 60.0), 1000, _full_mask(20, 20, 180, 40))
+    s2 = LayoutDetection(
+        "text", 0.94, (20.0, 70.0, 200.0, 110.0), 1000, _full_mask(20, 70, 180, 40)
+    )
+    small_page = postprocess_page(small_img, [s1, s2])
+    small_targets = prepare_ocr_targets(small_img, small_page)
+    assert len(small_targets) == 1
+    assert small_targets[0].sub_crops == ()
+
+    # Oversized merged mega-block (1000x1000 -> scale 0.512 < 0.75) with wrapper + 2 disjoint
+    # children (+ a near-duplicate of child 1) prepares 2 reading-ordered crisp child sub_crops.
+    big_img = np.full((1100, 1100, 3), 245, dtype=np.uint8)
+    big_img[100:220, 80:460] = (15, 15, 15)
+    big_img[820:960, 600:1020] = (15, 15, 15)
+    c_top = LayoutDetection(
+        "text", 0.95, (70.0, 90.0, 470.0, 230.0), 5000, _full_mask(70, 90, 400, 140)
+    )
+    c_top_dup = LayoutDetection(
+        "text", 0.70, (72.0, 92.0, 468.0, 228.0), 4800, _full_mask(72, 92, 396, 136)
+    )
+    c_bot = LayoutDetection(
+        "text", 0.94, (590.0, 810.0, 1030.0, 970.0), 5000, _full_mask(590, 810, 440, 160)
+    )
+    mega_wrap = LayoutDetection(
+        "text", 0.88, (50.0, 50.0, 1050.0, 1050.0), 10000, _full_mask(50, 50, 1000, 1000)
+    )
+    big_page = postprocess_page(big_img, [c_bot, mega_wrap, c_top_dup, c_top])
+    text_dets = [d for d in big_page.detections if d.label == "text"]
+    assert len(text_dets) == 1
+    assert [sd.bbox for sd in text_dets[0].sub_detections] == [c_top.bbox, c_bot.bbox]
+
+    big_targets = prepare_ocr_targets(big_img, big_page)
+    assert len(big_targets) == 1
+    assert len(big_targets[0].sub_crops) == 2
+    assert big_targets[0].sub_crops[0].size == (400, 140)
+    assert big_targets[0].sub_crops[1].size == (440, 160)
+
+    # Pipeline.ocr_page dispatches the 2 child crops in one batched call and joins with "\n".
+    seen_sizes: list[tuple[int, int]] = []
+    pipe = Pipeline(PipelineConfig(accept_dinov3_license=True))
+    pipe._stream = SimpleNamespace(close=lambda: None)  # type: ignore[assignment]
+    pipe._ocr_model = SimpleNamespace(
+        inference=lambda crops: (
+            seen_sizes.extend(c.size for c in crops) or ["첫 번째 줄", "두 번째 줄"]
+        ),
+        close=lambda: None,
+    )  # type: ignore[assignment]
+    try:
+        res = await pipe.ocr_page(big_img, big_page)
+        assert res is not None
+        targets, texts = res
+        assert len(targets) == 1
+        assert seen_sizes == [(400, 140), (440, 160)]
+        assert texts == ["첫 번째 줄\n두 번째 줄"]
+    finally:
+        await pipe.close()

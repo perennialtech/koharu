@@ -10,8 +10,11 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from koharu.models.hayai_ocr import MAX_PATCHES, target_size
 from koharu.models.layout3 import LayoutMask
-from koharu.pipeline.detection import ProcessedDetectionPage, text_points
+from koharu.pipeline.detection import ProcessedDetectionPage, rectangle_points, text_points
+
+MEGA_OCR_MIN_SCALE = 0.75
 
 _KEPT_SYMBOLS = frozenset("♡♥❤♩♪♫♬")
 _MIDDLE_DOTS = frozenset("・･·")
@@ -160,6 +163,19 @@ class CropWindow:
         return Image.fromarray(upright)
 
 
+def join_sub_ocr_texts(texts: Sequence[str]) -> str:
+    """Normalize and join child-crop OCR outputs for an oversized merged text block."""
+    parts = [s for t in texts if (s := normalize_ocr_text(t).strip())]
+    return "\n".join(parts)
+
+
+def _needs_sub_crop_ocr(crop_w: int, crop_h: int) -> bool:
+    if crop_w <= 0 or crop_h <= 0:
+        return False
+    th, tw = target_size(crop_h, crop_w, MAX_PATCHES)
+    return min(th / float(crop_h), tw / float(crop_w)) < MEGA_OCR_MIN_SCALE
+
+
 @dataclass(slots=True)
 class PreparedOcrTarget:
     layout_pos: int
@@ -167,6 +183,7 @@ class PreparedOcrTarget:
     points: list[list[float]]
     direction: str
     crop: Image.Image
+    sub_crops: tuple[Image.Image, ...] = ()
 
 
 def prepare_ocr_targets(
@@ -194,13 +211,33 @@ def prepare_ocr_targets(
             if inf is not None
             else ("vertical" if win.height >= win.width * 1.15 else "horizontal")
         )
+        full_crop = win.crop(source_rgb, item.index, masks)
+        sub_crops: tuple[Image.Image, ...] = ()
+        if len(det.sub_detections) >= 2 and _needs_sub_crop_ocr(full_crop.width, full_crop.height):
+            other_masks = [(mid, m) for mid, m in masks if mid != item.index]
+            child_masks = [
+                *other_masks,
+                *[
+                    (-(k + 1), sd.mask)
+                    for k, sd in enumerate(det.sub_detections)
+                    if sd.mask.is_valid
+                ],
+            ]
+            built: list[Image.Image] = []
+            for k, sd in enumerate(det.sub_detections):
+                sub_win = CropWindow.from_points(img_w, img_h, rectangle_points(sd.bbox))
+                if sub_win is not None:
+                    built.append(sub_win.crop(source_rgb, -(k + 1), child_masks))
+            if len(built) >= 2:
+                sub_crops = tuple(built)
         targets.append(
             PreparedOcrTarget(
                 layout_pos=pos,
                 region_index=item.index,
                 points=pts,
                 direction=direction,
-                crop=win.crop(source_rgb, item.index, masks),
+                crop=full_crop,
+                sub_crops=sub_crops,
             )
         )
     return targets

@@ -267,6 +267,43 @@ def _union_masks(masks: Sequence[LayoutMask]) -> LayoutMask | None:
     return LayoutMask(x0, y0, x1 - x0, y1 - y0, canvas)
 
 
+def _disjoint_leaf_children(
+    detections: Sequence[LayoutDetection], group: Sequence[int]
+) -> tuple[LayoutDetection, ...]:
+    """Return reading-ordered disjoint leaf detections inside a merged text group."""
+    if len(group) < 2 or detections[group[0]].label != "text":
+        return ()
+    members = [detections[i] for i in group]
+    areas = [_area(d.bbox) for d in members]
+    # Exclude coarse wrapper boxes that contain >=2 mutually disjoint smaller boxes in the group.
+    leaves: list[LayoutDetection] = []
+    for i, di in enumerate(members):
+        cands = [
+            j
+            for j in range(len(members))
+            if j != i
+            and _containment(di.bbox, members[j].bbox) >= SAME_TEXT_MIN_CONTAINMENT
+            and _iou(di.bbox, members[j].bbox) < DUPLICATE_IOU
+            and areas[i] > areas[j] * 1.15
+        ]
+        disj: list[int] = []
+        for c in sorted(cands, key=lambda idx: -members[idx].score):
+            if all(_iou(members[c].bbox, members[d].bbox) < 0.10 for d in disj):
+                disj.append(c)
+        if len(disj) < 2:
+            leaves.append(di)
+
+    deduped: list[LayoutDetection] = []
+    for cand in sorted(leaves, key=lambda d: -d.score):
+        if any(_iou(cand.bbox, prev.bbox) >= DUPLICATE_IOU for prev in deduped):
+            continue
+        deduped.append(cand)
+    if len(deduped) < 2:
+        return ()
+    order = _gutter_order(deduped, list(range(len(deduped))))
+    return tuple(deduped[i] for i in order)
+
+
 def _union_detection(
     detections: Sequence[LayoutDetection], group: Sequence[int]
 ) -> LayoutDetection:
@@ -288,6 +325,7 @@ def _union_detection(
         mask=mask,
         stroke_mask=_union_masks(strokes) if strokes else None,
         outline_mask=_union_masks(outlines) if outlines else None,
+        sub_detections=_disjoint_leaf_children(detections, group),
     )
 
 

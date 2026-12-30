@@ -36,7 +36,12 @@ from koharu.pipeline.inpainting import (
     fill_uniform_regions,
     inpaint_remaining,
 )
-from koharu.pipeline.ocr import PreparedOcrTarget, normalize_ocr_text, prepare_ocr_targets
+from koharu.pipeline.ocr import (
+    PreparedOcrTarget,
+    join_sub_ocr_texts,
+    normalize_ocr_text,
+    prepare_ocr_targets,
+)
 from koharu.pipeline.translator import (
     LanguageInfo,
     Provider,
@@ -484,11 +489,26 @@ class Pipeline:
             emit(StageProgress(stage=Stage.OCR, status=StageStatus.SKIPPED))
             return [], []
 
-        crops = [t.crop for t in targets]
+        flat_crops: list[Image.Image] = []
+        spans: list[tuple[int, int]] = []
+        for t in targets:
+            start = len(flat_crops)
+            if t.sub_crops:
+                flat_crops.extend(t.sub_crops)
+            else:
+                flat_crops.append(t.crop)
+            spans.append((start, len(flat_crops)))
 
         def _run_ocr() -> list[str]:
             assert self._ocr_model is not None
-            return [normalize_ocr_text(t) for t in self._ocr_model.inference(crops)]
+            raw = self._ocr_model.inference(flat_crops)
+            out: list[str] = []
+            for start, end in spans:
+                if end - start == 1:
+                    out.append(normalize_ocr_text(raw[start]))
+                else:
+                    out.append(join_sub_ocr_texts(raw[start:end]))
+            return out
 
         source_texts = await self._run_gpu_stage(Stage.OCR, "hayai-ocr", stop_ev, emit, _run_ocr)
         if source_texts is None or stop_ev.is_set():
