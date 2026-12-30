@@ -137,6 +137,74 @@ def test_merge_text_blocks_join_bubbles_nms_and_layout_order() -> None:
     assert text_scores == [0.61, 0.62, 0.63]
 
 
+def test_merge_text_blocks_suppresses_coarse_wrappers_without_splitting_paragraphs() -> None:
+    # 1. Coarse unbubbled wrapper spanning two separate columns must not fuse them.
+    side_by_side = [
+        _box_det("text", 0.96, (100.0, 200.0, 300.0, 280.0)),
+        _box_det("text", 0.95, (440.0, 200.0, 640.0, 280.0)),
+        _box_det("text", 0.55, (95.0, 195.0, 645.0, 285.0)),
+    ]
+    merged_cols = sorted(
+        (d.bbox for d in merge_text_blocks(side_by_side) if d.label == "text"),
+        key=lambda b: b[0],
+    )
+    assert merged_cols == [(100.0, 200.0, 300.0, 280.0), (440.0, 200.0, 640.0, 280.0)]
+
+    # 2. Coarse wrapper bridging two distinct speech bubbles must not merge across bubbles.
+    two_bubbles = [
+        _box_det("bubble", 0.95, (10.0, 10.0, 150.0, 110.0)),
+        _box_det("bubble", 0.95, (170.0, 10.0, 310.0, 110.0)),
+        _box_det("text", 0.94, (25.0, 30.0, 135.0, 90.0)),
+        _box_det("text", 0.93, (185.0, 30.0, 295.0, 90.0)),
+        _box_det("text", 0.52, (20.0, 25.0, 300.0, 95.0)),
+    ]
+    merged_bub = sorted(
+        (d.bbox for d in merge_text_blocks(two_bubbles) if d.label == "text"),
+        key=lambda b: b[0],
+    )
+    assert merged_bub == [(25.0, 30.0, 135.0, 90.0), (185.0, 30.0, 295.0, 90.0)]
+
+    # 3. Aligned stacked horizontal paragraph lines (moderate line spacing) stay merged.
+    paragraph = [
+        _box_det("text", 0.94, (50.0, 100.0, 350.0, 120.0)),
+        _box_det("text", 0.93, (50.0, 140.0, 340.0, 160.0)),
+        _box_det("text", 0.80, (48.0, 98.0, 352.0, 162.0)),
+    ]
+    merged_para = [d.bbox for d in merge_text_blocks(paragraph) if d.label == "text"]
+    assert merged_para == [(48.0, 98.0, 352.0, 162.0)]
+
+    # 4. Aligned adjacent vertical columns stay merged.
+    vertical_block = [
+        _box_det("text", 0.94, (100.0, 50.0, 124.0, 260.0)),
+        _box_det("text", 0.93, (144.0, 52.0, 168.0, 255.0)),
+        _box_det("text", 0.80, (98.0, 48.0, 170.0, 262.0)),
+    ]
+    merged_vert = [d.bbox for d in merge_text_blocks(vertical_block) if d.label == "text"]
+    assert merged_vert == [(98.0, 48.0, 170.0, 262.0)]
+
+    # 5. Wrapper cleanly inside a single speech bubble stays merged.
+    in_one_bubble = [
+        _box_det("bubble", 0.95, (10.0, 10.0, 300.0, 260.0)),
+        _box_det("text", 0.92, (40.0, 30.0, 150.0, 70.0)),
+        _box_det("text", 0.91, (40.0, 150.0, 260.0, 230.0)),
+        _box_det("text", 0.81, (38.0, 28.0, 262.0, 232.0)),
+    ]
+    merged_one_bub = [d.bbox for d in merge_text_blocks(in_one_bubble) if d.label == "text"]
+    assert merged_one_bub == [(38.0, 28.0, 262.0, 232.0)]
+
+    # 6. Vertically stacked unbubbled blocks separated by a large empty gap do not merge.
+    far_vertical = [
+        _box_det("text", 0.95, (50.0, 50.0, 350.0, 70.0)),
+        _box_det("text", 0.94, (50.0, 250.0, 350.0, 270.0)),
+        _box_det("text", 0.50, (48.0, 48.0, 352.0, 272.0)),
+    ]
+    merged_far = sorted(
+        (d.bbox for d in merge_text_blocks(far_vertical) if d.label == "text"),
+        key=lambda b: b[1],
+    )
+    assert merged_far == [(50.0, 50.0, 350.0, 70.0), (50.0, 250.0, 350.0, 270.0)]
+
+
 def test_typography_tilt_orientation_color_and_neural_outline() -> None:
     assert normalize_text_color((20, 31, 24)) == (0, 0, 0)
     assert normalize_text_color((230, 240, 250)) == (255, 255, 255)

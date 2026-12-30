@@ -20,6 +20,7 @@ DUPLICATE_IOU = 0.5
 DIALOGUE_MASK_CONTAINMENT_THRESHOLD = 0.9
 MERGE_CONTAINER_CONTAINMENT_THRESHOLD = 0.6
 TEXT_BLOCK_GAP = 0.6
+PARAGRAPH_STACK_GAP = 1.5
 NEIGHBOURING_LINE_MIN_SHARED = 0.5
 SAME_TEXT_MIN_CONTAINMENT = 0.5
 SPLIT_BUBBLE_MIN_SHARE = 0.2
@@ -313,12 +314,73 @@ def _neighbouring_lines(a: Box, b: Box) -> bool:
     return gap <= line * TEXT_BLOCK_GAP and shared >= shorter * NEIGHBOURING_LINE_MIN_SHARED
 
 
+def _containers_compatible(detections: Sequence[LayoutDetection], c1: int, c2: int) -> bool:
+    return (
+        c1 == c2
+        or _containment(detections[c1].bbox, detections[c2].bbox) >= 0.5
+        or _containment(detections[c2].bbox, detections[c1].bbox) >= 0.5
+    )
+
+
+def _same_paragraph_stack(
+    detections: Sequence[LayoutDetection],
+    touched_comps: Sequence[Sequence[int]],
+    kept_texts: Sequence[int],
+    kept_conts: Sequence[int | None],
+) -> bool:
+    """True when sub-blocks form one aligned line/column stack without crossing bubbles."""
+    bubs = [kept_conts[k] for comp in touched_comps for k in comp if kept_conts[k] is not None]
+    for i in range(len(bubs)):
+        for j in range(i + 1, len(bubs)):
+            if not _containers_compatible(detections, bubs[i], bubs[j]):
+                return False
+
+    comp_boxes: list[Box] = []
+    comp_raw: list[list[Box]] = []
+    for comp in touched_comps:
+        bs = [detections[kept_texts[k]].bbox for k in comp]
+        comp_boxes.append(
+            (
+                min(b[0] for b in bs),
+                min(b[1] for b in bs),
+                max(b[2] for b in bs),
+                max(b[3] for b in bs),
+            )
+        )
+        comp_raw.append(bs)
+
+    for vertical in (False, True):
+        if vertical and not all((b[3] - b[1]) > (b[2] - b[0]) for b in comp_boxes):
+            continue
+        across, along = (0, 1) if vertical else (1, 0)
+        order = sorted(range(len(comp_boxes)), key=lambda i: comp_boxes[i][across])
+        ok = True
+        for i1, i2 in zip(order, order[1:], strict=False):
+            a, b = comp_boxes[i1], comp_boxes[i2]
+            shared = min(a[along + 2], b[along + 2]) - max(a[along], b[along])
+            min_len = min(a[along + 2] - a[along], b[along + 2] - b[along])
+            line_t = min(
+                min(rb[across + 2] - rb[across] for rb in comp_raw[i1]),
+                min(rb[across + 2] - rb[across] for rb in comp_raw[i2]),
+            )
+            gap = b[across] - a[across + 2]
+            if not (
+                shared >= min_len * NEIGHBOURING_LINE_MIN_SHARED
+                and gap <= line_t * PARAGRAPH_STACK_GAP
+            ):
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
 def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection]:
     texts = [i for i, d in enumerate(detections) if d.label == "text"]
     bubbles = [i for i, d in enumerate(detections) if d.label == "bubble"]
     bubble_fg = {i: _has_fg(detections[i].mask) for i in bubbles}
 
-    containers: list[int | None] = []
+    cont_by_idx: dict[int, int | None] = {}
     for idx in texts:
         text = detections[idx]
         best_bubble: int | None = None
@@ -334,9 +396,16 @@ def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection
                 key = (share, -_area(detections[b_idx].bbox))
                 if best_key is None or key > best_key:
                     best_key, best_bubble = key, b_idx
-        containers.append(best_bubble)
+        cont_by_idx[idx] = best_bubble
 
-    parent = list(range(len(texts)))
+    # Process text proposals bottom-up (smallest area first) so coarse multi-scale D-FINE wrapper
+    # boxes that span >= 2 disconnected blocks or separate speech bubbles are suppressed instead of
+    # transitively chaining unrelated regions into one mega-box.
+    ordered = sorted(texts, key=lambda idx: (_area(detections[idx].bbox), -detections[idx].score))
+    kept_texts: list[int] = []
+    kept_conts: list[int | None] = []
+    parent: list[int] = []
+    suppressed: set[int] = set()
 
     def root(i: int) -> int:
         while parent[i] != i:
@@ -344,25 +413,61 @@ def merge_text_blocks(detections: list[LayoutDetection]) -> list[LayoutDetection
             i = parent[i]
         return i
 
-    for i in range(len(texts)):
-        for j in range(i + 1, len(texts)):
-            b1, b2 = detections[texts[i]].bbox, detections[texts[j]].bbox
-            c1, c2 = containers[i], containers[j]
-            same_allowed = (
-                c1 is None
-                or c2 is None
-                or c1 == c2
-                or _containment(detections[c1].bbox, detections[c2].bbox) >= 0.5
-                or _containment(detections[c2].bbox, detections[c1].bbox) >= 0.5
-            )
-            same_text = _inter_area(b1, b2) >= min(_area(b1), _area(b2)) * SAME_TEXT_MIN_CONTAINMENT
-            if (same_allowed and same_text) or (c1 == c2 and _neighbouring_lines(b1, b2)):
-                parent[root(j)] = root(i)
+    def can_merge(t1: int, c1: int | None, t2: int, c2: int | None) -> bool:
+        b1, b2 = detections[t1].bbox, detections[t2].bbox
+        same_allowed = c1 is None or c2 is None or _containers_compatible(detections, c1, c2)
+        same_text = _inter_area(b1, b2) >= min(_area(b1), _area(b2)) * SAME_TEXT_MIN_CONTAINMENT
+        return (same_allowed and same_text) or (c1 == c2 and _neighbouring_lines(b1, b2))
+
+    for t_idx in ordered:
+        b_cur = detections[t_idx].bbox
+        c_cur = cont_by_idx[t_idx]
+        if kept_texts:
+            touched_roots: set[int] = set()
+            for k, kt in enumerate(kept_texts):
+                bk = detections[kt].bbox
+                if (
+                    _inter_area(b_cur, bk)
+                    >= min(_area(b_cur), _area(bk)) * SAME_TEXT_MIN_CONTAINMENT
+                ):
+                    touched_roots.add(root(k))
+            if len(touched_roots) >= 2:
+                comps_by_root: dict[int, list[int]] = {r: [] for r in touched_roots}
+                for k in range(len(kept_texts)):
+                    rk = root(k)
+                    if rk in comps_by_root:
+                        comps_by_root[rk].append(k)
+                touched_comps = list(comps_by_root.values())
+                in_single_bubble = c_cur is not None and all(
+                    kept_conts[k] is None
+                    or _containers_compatible(detections, c_cur, kept_conts[k])
+                    for comp in touched_comps
+                    for k in comp
+                )
+                if not in_single_bubble and not _same_paragraph_stack(
+                    detections, touched_comps, kept_texts, kept_conts
+                ):
+                    suppressed.add(t_idx)
+                    continue
+
+        new_k = len(kept_texts)
+        kept_texts.append(t_idx)
+        kept_conts.append(c_cur)
+        parent.append(new_k)
+        for k in range(new_k):
+            if can_merge(t_idx, c_cur, kept_texts[k], kept_conts[k]):
+                parent[root(new_k)] = root(k)
 
     groups_map: dict[int, list[int]] = {}
-    for idx, t_idx in enumerate(texts):
-        groups_map.setdefault(root(idx), []).append(t_idx)
-    return _replace_with_unions(detections, [g for g in groups_map.values() if len(g) > 1])
+    for k, t_idx in enumerate(kept_texts):
+        groups_map.setdefault(root(k), []).append(t_idx)
+    groups = [g for g in groups_map.values() if len(g) > 1]
+    absorbed = suppressed | {i for g in groups for i in g}
+    if not absorbed:
+        return detections
+    return [d for idx, d in enumerate(detections) if idx not in absorbed] + [
+        _union_detection(detections, g) for g in groups
+    ]
 
 
 def join_split_bubbles(detections: list[LayoutDetection]) -> list[LayoutDetection]:
