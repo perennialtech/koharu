@@ -27,7 +27,7 @@ from koharu.runtime.hf import HuggingFaceFile, tensorrt_cache_dir
 from koharu.runtime.trt import DeviceBuffer, ShapeRange, Stream, TrtSession
 
 REPO = "perennialtech/hayai-ocr-v2.8-hypernova-cjk"
-REV = "68fce9bf3bfea944d3ce19cc881be4ae6af255f1"
+REV = "c1ae9749d91074430fcc1a2072db99259fe0d92b"
 
 CONFIG_FILE = HuggingFaceFile(REPO, REV, "config.json")
 TOKENIZER_FILE = HuggingFaceFile(REPO, REV, "tokenizer.json")
