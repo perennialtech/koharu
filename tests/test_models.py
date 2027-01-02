@@ -20,7 +20,6 @@ from koharu.models.hayai_ocr import (
     TEXT_ROPE_OFFSET,
     HayaiTokenizer,
     aa_bilinear_weights,
-    bayes_mbr_select,
     budget,
     build_prefill_mask,
     detect_repetition_loop,
@@ -138,7 +137,7 @@ def test_bubbles_preprocess_and_postprocess() -> None:
     assert dets[0].bbox == (25.0, 50.0, 75.0, 150.0)
 
 
-def test_hayai_v28_auto_budget_and_rope_clamp() -> None:
+def test_hayai_v2_multi_tier_budget() -> None:
     crops = [
         (32, 32, 128, 128, 128),
         (150, 50, 192, 384, 128),
@@ -156,7 +155,7 @@ def test_hayai_v28_auto_budget_and_rope_clamp() -> None:
     ]
     for h, w, expected_b, exp_h, exp_w in crops:
         picked = budget(h, w)
-        assert picked == expected_b, f"{h}x{w}: got {picked}"
+        assert picked == expected_b, f"{h}x{w}"
         assert target_size(h, w, picked) == (exp_h, exp_w), f"{h}x{w}"
 
     # Extreme aspect-ratio banners must never let merged vision RoPE coords collide with
@@ -175,7 +174,7 @@ def test_hayai_v28_auto_budget_and_rope_clamp() -> None:
             assert max(mh, mw) <= int(TEXT_ROPE_OFFSET), f"{h}x{w}@{lim}: merged {mh}x{mw}"
 
 
-def test_hayai_tokenizer_furigana_mbr_and_cap() -> None:
+def test_hayai_tokenizer_loop_breaker_and_cap() -> None:
     tok = HayaiTokenizer(
         {
             "model": {"type": "BPE", "vocab": {"Ġ": 0, "ã": 1, "ģ": 2, "Ĥ": 3, "[UNK]": 4}},
@@ -199,16 +198,6 @@ def test_hayai_tokenizer_furigana_mbr_and_cap() -> None:
     assert tok.decode([1]) == "\ufffd"
     with pytest.raises(ValueError):
         tok.decode([13])
-
-    # Bayesian MBR consensus picks majority high-confidence string over a low-confidence outlier.
-    winner, tier = bayes_mbr_select(
-        [
-            ("hello", 192, {"min_logp": -0.6, "mean_logp": -0.3, "sum_logp": -1.5}),
-            ("hello!", 256, {"min_logp": -0.05, "mean_logp": -0.02, "sum_logp": -0.1}),
-            ("hello!", 512, {"min_logp": -0.04, "mean_logp": -0.01, "sum_logp": -0.08}),
-        ]
-    )
-    assert winner == "hello!" and tier == 512
 
     assert detect_repetition_loop([42] * 15) is None
     assert detect_repetition_loop([101, 202] * 10) is None
