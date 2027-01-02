@@ -140,19 +140,18 @@ def test_bubbles_preprocess_and_postprocess() -> None:
 def test_hayai_v2_multi_tier_budget() -> None:
     crops = [
         (32, 32, 128, 128, 128),
-        (150, 50, 128, 288, 96),
+        (150, 50, 192, 384, 128),
         (200, 60, 192, 384, 128),
         (64, 180, 192, 128, 368),
-        (60, 200, 256, 144, 448),
+        (60, 200, 192, 128, 384),
         (300, 80, 256, 480, 128),
-        (400, 100, 384, 608, 160),
-        (408, 376, 512, 368, 352),
-        (120, 900, 512, 128, 960),
-        (900, 120, 512, 960, 128),
-        (700, 300, 768, 672, 288),
-        (402, 684, 1024, 384, 656),
-        (1024, 1024, 1024, 512, 512),
-        (2000, 2000, 1024, 512, 512),
+        (400, 100, 256, 512, 128),
+        (408, 376, 384, 320, 304),
+        (120, 900, 384, 112, 848),
+        (900, 120, 256, 672, 96),
+        (700, 300, 512, 544, 240),
+        (1024, 1024, 512, 352, 352),
+        (2000, 2000, 512, 352, 352),
     ]
     for h, w, expected_b, exp_h, exp_w in crops:
         picked = budget(h, w)
@@ -163,7 +162,6 @@ def test_hayai_v2_multi_tier_budget() -> None:
     # TEXT_ROPE_OFFSET (64.0): max merged side <= 64 (coords 0..63 < 64.0).
     assert target_size(75, 1637, 1024) == (96, 2048)
     assert target_size(40, 2400, 512) == (48, 2048)
-    assert budget(100, 2500) == 768
     assert target_size(100, 2500, 768) == (96, 2048)
     for h, w in ((75, 1637), (1637, 75), (40, 2400), (2400, 40), (16, 4000)):
         for lim in (512, 768, 1024):
@@ -186,13 +184,20 @@ def test_hayai_tokenizer_loop_breaker_and_cap() -> None:
                 {"id": 5, "content": "<bos>", "special": True},
                 {"id": 6, "content": "<eos>", "special": True},
                 {"id": 7, "content": "<pad>", "special": True},
+                {"id": 8, "content": "<furigana>", "special": True},
+                {"id": 9, "content": "<ruby>", "special": False},
+                {"id": 10, "content": "<rt>", "special": False},
+                {"id": 11, "content": "</rt>", "special": False},
+                {"id": 12, "content": "</ruby>", "special": False},
             ],
         }
     )
+    assert tok.furigana_token_id == 8
     assert tok.decode([5, 0, 1, 2, 3, 4, 6, 7]) == " あ"
+    assert tok.decode([8, 9, 1, 2, 3, 10, 1, 2, 3, 11, 12, 6]) == "<ruby>あ<rt>あ</rt></ruby>"
     assert tok.decode([1]) == "\ufffd"
     with pytest.raises(ValueError):
-        tok.decode([8])
+        tok.decode([13])
 
     assert detect_repetition_loop([42] * 15) is None
     assert detect_repetition_loop([101, 202] * 10) is None
